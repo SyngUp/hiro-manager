@@ -165,3 +165,9 @@ echo "ADMIN_PASSWORD=dev-pass" > .dev.vars
 npx cf dev -- --port 8787
 # Open http://127.0.0.1:8787/admin to add native Apple ID accounts or remote Wrapper bridges
 ```
+
+---
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).

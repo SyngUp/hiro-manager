@@ -1,6 +1,7 @@
 {
   "name": "hiro-manager",
   "version": "0.1.0",
+  "license": "AGPL-3.0-or-later",
   "private": true,
   "type": "module",
   "description": "Cloudflare Worker + SQLite Durable Object Apple Music Wrapper Manager (unified native amcore-hiro-ts accounts & remote bridges, dual aes128cbc / x86_64 white-box output).",
