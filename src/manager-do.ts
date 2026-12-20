@@ -14,6 +14,7 @@ import {
   classifyRelayOutcome,
   extractAffinityKey,
   extractResourceKey,
+  isPlaybackRouteKind,
 } from "./eafp-pool.ts";
 import { L2Cache, type L2CacheOptions } from "./l2-cache.ts";
 import { NativeWrapperEngine, type NativeEngineLike, type NativeImportInput, type NativeLoginInput } from "./native-engine.ts";
@@ -39,15 +40,12 @@ const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
 const DEFAULT_PLAYBACK_TIMEOUT_MS = 10_000;
 const DEFAULT_OTHER_TIMEOUT_MS = 12_000;
+const DEFAULT_PLAYBACK_SLOT_WAIT_MS = 2_000;
 const DEFAULT_MAX_RETRY_ATTEMPTS = 3;
 const DEFAULT_RETRY_BUDGET_MS = 18_000;
 const DEFAULT_ABANDONED_HOLD_MS = 15_000;
 const MAX_IP_WAITERS = 8;
 const MAX_GLOBAL_WAITERS = 64;
-
-function isPlaybackRoute(routeKind: WrapperRouteKind): boolean {
-  return routeKind === "key" || routeKind === "prefetch-key" || routeKind === "m3u8";
-}
 
 type ReleaseFn = (holdMs?: number) => void;
 
@@ -237,6 +235,7 @@ export interface ManagerCoordinatorOptions {
   upstreamTimeoutMs?: number;
   playbackTimeoutMs?: number;
   otherTimeoutMs?: number;
+  playbackSlotWaitMs?: number;
   maxRetryAttempts?: number;
   retryBudgetMs?: number;
   abandonedHoldMs?: number;
@@ -266,6 +265,7 @@ export class HiroManagerCoordinator {
   private readonly now: () => number;
   private readonly playbackTimeoutMs: number;
   private readonly otherTimeoutMs: number;
+  private readonly playbackSlotWaitMs: number;
   private readonly maxRetryAttempts: number;
   private readonly retryBudgetMs: number;
   private readonly abandonedHoldMs: number;
@@ -295,6 +295,7 @@ export class HiroManagerCoordinator {
     this.now = options.now ?? (() => Date.now());
     this.playbackTimeoutMs = options.playbackTimeoutMs ?? options.upstreamTimeoutMs ?? DEFAULT_PLAYBACK_TIMEOUT_MS;
     this.otherTimeoutMs = options.otherTimeoutMs ?? options.upstreamTimeoutMs ?? DEFAULT_OTHER_TIMEOUT_MS;
+    this.playbackSlotWaitMs = Math.max(0, options.playbackSlotWaitMs ?? DEFAULT_PLAYBACK_SLOT_WAIT_MS);
     this.maxRetryAttempts = Math.max(1, options.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS);
     this.retryBudgetMs = Math.max(1_000, options.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS);
     this.abandonedHoldMs = options.abandonedHoldMs ?? DEFAULT_ABANDONED_HOLD_MS;
@@ -701,12 +702,14 @@ export class HiroManagerCoordinator {
       let lastPrimaryRes: RelayResult | null = null;
       const retryDeadline = reqStartMs + this.retryBudgetMs;
 
+      let waitedForPlaybackSlot = false;
+
       for (;;) {
         if (attempts >= this.maxRetryAttempts) break;
         const loopNow = this.now();
         if (attempts > 0 && loopNow >= retryDeadline) break;
 
-        const pick = this.eafp.pickNextCandidate(allSources, {
+        let pick = this.eafp.pickNextCandidate(allSources, {
           strategy: eff.routingStrategy,
           routeKind,
           resourceKey,
@@ -719,6 +722,35 @@ export class HiroManagerCoordinator {
           tried,
           now: loopNow,
         });
+        if (!pick && !waitedForPlaybackSlot && this.playbackSlotWaitMs > 0) {
+          const busyIds = this.eafp.playbackBusySourceIds(
+            allSources,
+            tried,
+            loopNow,
+            routeKind,
+            targetInstance,
+            allowedRegions,
+          );
+          if (busyIds.length > 0) {
+            waitedForPlaybackSlot = true;
+            const waitMs = Math.min(this.playbackSlotWaitMs, Math.max(0, retryDeadline - loopNow));
+            if (waitMs > 0 && (await this.eafp.waitForPlaybackSlot(busyIds, waitMs))) {
+              pick = this.eafp.pickNextCandidate(allSources, {
+                strategy: eff.routingStrategy,
+                routeKind,
+                resourceKey,
+                affinityKey,
+                allowedRegions,
+                region: targetRegion,
+                instance: targetInstance,
+                hasExplicitLanguage,
+                preferPrimary,
+                tried,
+                now: this.now(),
+              });
+            }
+          }
+        }
         if (!pick) break;
 
         const { source, isPeer } = pick;
@@ -726,10 +758,10 @@ export class HiroManagerCoordinator {
         attempts++;
 
         const t0 = this.now();
-        const baseTimeoutMs = isPlaybackRoute(routeKind) ? this.playbackTimeoutMs : this.otherTimeoutMs;
+        const baseTimeoutMs = isPlaybackRouteKind(routeKind) ? this.playbackTimeoutMs : this.otherTimeoutMs;
         const attemptTimeoutMs =
           attempts === 1 ? baseTimeoutMs : Math.max(1_000, Math.min(baseTimeoutMs, retryDeadline - t0));
-        this.eafp.beginAttempt(source.id, t0);
+        this.eafp.beginAttempt(source.id, t0, routeKind);
         let res: RelayResult;
         try {
           res =
@@ -750,7 +782,7 @@ export class HiroManagerCoordinator {
             },
           };
         } finally {
-          this.eafp.endAttempt(source.id);
+          this.eafp.endAttempt(source.id, routeKind);
         }
 
         const nowAfter = this.now();
@@ -837,7 +869,13 @@ export class HiroManagerCoordinator {
       }
 
       // If no candidate could run because remaining eligible sources hit their per-source limits, return 429!
-      const throttledRetry = this.eafp.minThrottleRetryAfter(allSources, tried, this.now(), targetInstance);
+      const throttledRetry = this.eafp.minThrottleRetryAfter(
+        allSources,
+        tried,
+        this.now(),
+        targetInstance,
+        routeKind,
+      );
       if (!lastRes && throttledRetry > 0) {
         this.telemetry.recordEvent({
           nowMs: this.now(),
@@ -1009,7 +1047,7 @@ export class HiroManagerCoordinator {
     source: UnifiedSource,
     upstreamPath: string,
     routeKind: WrapperRouteKind,
-    timeoutMs: number = isPlaybackRoute(routeKind) ? this.playbackTimeoutMs : this.otherTimeoutMs,
+    timeoutMs: number = isPlaybackRouteKind(routeKind) ? this.playbackTimeoutMs : this.otherTimeoutMs,
   ): Promise<RelayResult> {
     const controller = new AbortController();
     let timer: (ReturnType<typeof setTimeout> & { unref?: () => void }) | null = null;
@@ -1066,7 +1104,7 @@ export class HiroManagerCoordinator {
     source: UnifiedSource,
     upstreamPath: string,
     routeKind: WrapperRouteKind,
-    timeoutMs: number = isPlaybackRoute(routeKind) ? this.playbackTimeoutMs : this.otherTimeoutMs,
+    timeoutMs: number = isPlaybackRouteKind(routeKind) ? this.playbackTimeoutMs : this.otherTimeoutMs,
   ): Promise<RelayResult> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs) as ReturnType<typeof setTimeout> & {
@@ -1274,6 +1312,7 @@ export class HiroManagerCoordinator {
       const limits = this.sourceMeta.setLimits(id, {
         maxPerMinute: body.maxPerMinute,
         maxConcurrency: body.maxConcurrency,
+        ...("maxPlaybackConcurrency" in body ? { maxPlaybackConcurrency: body.maxPlaybackConcurrency } : {}),
       });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, { ok: true, id, limits, overview });

@@ -18,6 +18,7 @@ const HARD_DEGRADE_STREAK = 3;
 
 interface SourceHealthRecord {
   inFlight: number;
+  playbackInFlight: number;
   okCount: number;
   failCount: number;
   consecutiveFailures: number;
@@ -25,6 +26,10 @@ interface SourceHealthRecord {
   cooldownUntil: number;
   lastLatencyMs: number | null;
   lastError: string;
+}
+
+export function isPlaybackRouteKind(routeKind: WrapperRouteKind): boolean {
+  return routeKind === "key" || routeKind === "prefetch-key" || routeKind === "m3u8";
 }
 
 export type OutcomeKind =
@@ -193,6 +198,7 @@ export class EafpPoolTracker {
   private readonly resourceDenies = new Map<string, number>();
   private readonly resourceAffinity = new Map<string, AffinityRecord>();
   private readonly blindSuspends = new Map<string, number>();
+  private readonly playbackWaiters = new Map<string, Set<() => void>>();
   private rrCursor = 0;
 
   private ensureRecord(sourceId: string): SourceHealthRecord {
@@ -200,6 +206,7 @@ export class EafpPoolTracker {
     if (!rec) {
       rec = {
         inFlight: 0,
+        playbackInFlight: 0,
         okCount: 0,
         failCount: 0,
         consecutiveFailures: 0,
@@ -224,24 +231,119 @@ export class EafpPoolTracker {
     return list;
   }
 
+  private effectivePlaybackCap(source: UnifiedSource): number | null {
+    const lim = source.limits;
+    if (lim?.maxPlaybackConcurrency !== undefined && lim.maxPlaybackConcurrency !== null) {
+      return lim.maxPlaybackConcurrency;
+    }
+    // Upstream wrapper-lite serializes /key and /m3u8 behind a single playback mutex
+    // (g_playback_mutex). Default remote relay sources to 1 playback slot unless an admin
+    // explicitly configures a higher concurrency cap, while leaving pure-TS native sources unblocked.
+    if (source.kind === "relay") {
+      return lim?.maxConcurrency ?? 1;
+    }
+    return null;
+  }
+
   /**
    * Returns 0 if the source is within its configured per-source rate & concurrency limits,
    * otherwise returns the Retry-After wait duration in seconds (>= 1).
    */
-  sourceThrottleRetrySec(source: UnifiedSource, now: number): number {
+  sourceThrottleRetrySec(source: UnifiedSource, now: number, routeKind?: WrapperRouteKind): number {
     const lim = source.limits;
-    if (!lim) return 0;
     const rec = this.records.get(source.id);
-    if (lim.maxConcurrency !== null && (rec?.inFlight ?? 0) >= lim.maxConcurrency) {
+    if (lim?.maxConcurrency !== null && lim?.maxConcurrency !== undefined && (rec?.inFlight ?? 0) >= lim.maxConcurrency) {
       return 2;
     }
-    if (lim.maxPerMinute !== null) {
+    if (routeKind && isPlaybackRouteKind(routeKind)) {
+      const playbackCap = this.effectivePlaybackCap(source);
+      if (playbackCap !== null && (rec?.playbackInFlight ?? 0) >= playbackCap) {
+        return 2;
+      }
+    }
+    if (lim?.maxPerMinute !== null && lim?.maxPerMinute !== undefined) {
       const list = this.pruneSourceMinute(source.id, now);
       if (list.length >= lim.maxPerMinute) {
         return Math.max(1, Math.ceil((list[0]! + MINUTE_MS - now) / 1000));
       }
     }
     return 0;
+  }
+
+  isOnlyPlaybackBusy(source: UnifiedSource, now: number, routeKind: WrapperRouteKind): boolean {
+    if (!isPlaybackRouteKind(routeKind)) return false;
+    const lim = source.limits;
+    const rec = this.records.get(source.id);
+    if (lim?.maxConcurrency !== null && lim?.maxConcurrency !== undefined && (rec?.inFlight ?? 0) >= lim.maxConcurrency) {
+      return false;
+    }
+    if (lim?.maxPerMinute !== null && lim?.maxPerMinute !== undefined) {
+      if (this.pruneSourceMinute(source.id, now).length >= lim.maxPerMinute) return false;
+    }
+    const playbackCap = this.effectivePlaybackCap(source);
+    return playbackCap !== null && (rec?.playbackInFlight ?? 0) >= playbackCap;
+  }
+
+  playbackBusySourceIds(
+    sources: UnifiedSource[],
+    tried: ReadonlySet<string>,
+    now: number,
+    routeKind: WrapperRouteKind,
+    instance = "",
+    allowedRegions?: ReadonlySet<string> | null,
+  ): string[] {
+    if (!isPlaybackRouteKind(routeKind)) return [];
+    const out: string[] = [];
+    for (const s of sources) {
+      if (!s.enabled || tried.has(s.id)) continue;
+      if (instance && s.id !== instance) continue;
+      if (allowedRegions && !instance) {
+        const isWildcardRelay = s.kind === "relay" && s.regions.length === 0;
+        if (!isWildcardRelay && !s.regions.some((r) => allowedRegions.has(r))) continue;
+      }
+      if (this.isOnlyPlaybackBusy(s, now, routeKind)) {
+        out.push(s.id);
+      }
+    }
+    return out;
+  }
+
+  waitForPlaybackSlot(sourceIds: readonly string[], timeoutMs: number): Promise<boolean> {
+    if (sourceIds.length === 0 || timeoutMs <= 0) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        for (const id of sourceIds) {
+          const set = this.playbackWaiters.get(id);
+          if (set) {
+            set.delete(onRelease);
+            if (set.size === 0) this.playbackWaiters.delete(id);
+          }
+        }
+        clearTimeout(timer);
+      };
+      const onRelease = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(true);
+      };
+      for (const id of sourceIds) {
+        let set = this.playbackWaiters.get(id);
+        if (!set) {
+          set = new Set();
+          this.playbackWaiters.set(id, set);
+        }
+        set.add(onRelease);
+      }
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(false);
+      }, timeoutMs) as ReturnType<typeof setTimeout> & { unref?: () => void };
+      timer.unref?.();
+    });
   }
 
   getHealthView(sourceId: string, now: number): SourceHealthView {
@@ -288,17 +390,28 @@ export class EafpPoolTracker {
     return Boolean(rec && rec.cooldownUntil > now);
   }
 
-  beginAttempt(sourceId: string, now = Date.now()): void {
+  beginAttempt(sourceId: string, now = Date.now(), routeKind?: WrapperRouteKind): void {
     const rec = this.ensureRecord(sourceId);
     rec.inFlight++;
+    if (routeKind && isPlaybackRouteKind(routeKind)) {
+      rec.playbackInFlight++;
+    }
     const list = this.pruneSourceMinute(sourceId, now);
     list.push(now);
     this.sourceMinute.set(sourceId, list);
   }
 
-  endAttempt(sourceId: string): void {
+  endAttempt(sourceId: string, routeKind?: WrapperRouteKind): void {
     const rec = this.records.get(sourceId);
     if (rec && rec.inFlight > 0) rec.inFlight--;
+    if (routeKind && isPlaybackRouteKind(routeKind) && rec && rec.playbackInFlight > 0) {
+      rec.playbackInFlight--;
+      const waiters = this.playbackWaiters.get(sourceId);
+      if (waiters && waiters.size > 0) {
+        const next = waiters.values().next().value;
+        if (next) next();
+      }
+    }
   }
 
   recordSuccess(
@@ -475,12 +588,18 @@ export class EafpPoolTracker {
     }
   }
 
-  minThrottleRetryAfter(sources: UnifiedSource[], tried: ReadonlySet<string>, now: number, instance = ""): number {
+  minThrottleRetryAfter(
+    sources: UnifiedSource[],
+    tried: ReadonlySet<string>,
+    now: number,
+    instance = "",
+    routeKind?: WrapperRouteKind,
+  ): number {
     let minRetry = 0;
     for (const s of sources) {
       if (!s.enabled || tried.has(s.id)) continue;
       if (instance && s.id !== instance) continue;
-      const retry = this.sourceThrottleRetrySec(s, now);
+      const retry = this.sourceThrottleRetrySec(s, now, routeKind);
       if (retry > 0 && (minRetry === 0 || retry < minRetry)) {
         minRetry = retry;
       }
@@ -490,7 +609,7 @@ export class EafpPoolTracker {
 
   pickNextCandidate(sources: UnifiedSource[], opts: SelectCandidateOptions): CandidatePick | null {
     const enabled = sources.filter((s) => {
-      if (!s.enabled || opts.tried.has(s.id) || this.sourceThrottleRetrySec(s, opts.now) !== 0) {
+      if (!s.enabled || opts.tried.has(s.id) || this.sourceThrottleRetrySec(s, opts.now, opts.routeKind) !== 0) {
         return false;
       }
       if (opts.allowedRegions && !opts.instance) {

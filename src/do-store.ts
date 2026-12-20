@@ -385,7 +385,15 @@ export class RelaySourceStore {
 
 export class SourceMetaStore {
   private readonly sql: SqlStorageLike | null;
-  private readonly mem = new Map<string, { enabled: boolean; maxPerMinute: number | null; maxConcurrency: number | null }>();
+  private readonly mem = new Map<
+    string,
+    {
+      enabled: boolean;
+      maxPerMinute: number | null;
+      maxConcurrency: number | null;
+      maxPlaybackConcurrency: number | null;
+    }
+  >();
 
   constructor(sql: SqlStorageLike | null = null) {
     this.sql = sql;
@@ -396,6 +404,7 @@ export class SourceMetaStore {
           enabled INTEGER NOT NULL DEFAULT 1,
           max_per_minute INTEGER,
           max_concurrency INTEGER,
+          max_playback_concurrency INTEGER,
           updated_at INTEGER NOT NULL
         )
       `);
@@ -410,24 +419,42 @@ export class SourceMetaStore {
       } catch {
         // Column already exists.
       }
+      try {
+        this.sql.exec("ALTER TABLE source_meta ADD COLUMN max_playback_concurrency INTEGER");
+      } catch {
+        // Column already exists.
+      }
     }
   }
 
-  private getRow(id: string): { enabled: boolean; maxPerMinute: number | null; maxConcurrency: number | null } {
+  private getRow(id: string): {
+    enabled: boolean;
+    maxPerMinute: number | null;
+    maxConcurrency: number | null;
+    maxPlaybackConcurrency: number | null;
+  } {
     if (!this.sql) {
-      return this.mem.get(id) ?? { enabled: true, maxPerMinute: null, maxConcurrency: null };
+      return (
+        this.mem.get(id) ?? {
+          enabled: true,
+          maxPerMinute: null,
+          maxConcurrency: null,
+          maxPlaybackConcurrency: null,
+        }
+      );
     }
     for (const row of this.sql.exec(
-      "SELECT enabled, max_per_minute, max_concurrency FROM source_meta WHERE id = ?",
+      "SELECT enabled, max_per_minute, max_concurrency, max_playback_concurrency FROM source_meta WHERE id = ?",
       id,
     )) {
       return {
         enabled: Number(row.enabled) !== 0,
         maxPerMinute: parseOptionalPosInt(row.max_per_minute),
         maxConcurrency: parseOptionalPosInt(row.max_concurrency),
+        maxPlaybackConcurrency: parseOptionalPosInt(row.max_playback_concurrency),
       };
     }
-    return { enabled: true, maxPerMinute: null, maxConcurrency: null };
+    return { enabled: true, maxPerMinute: null, maxConcurrency: null, maxPlaybackConcurrency: null };
   }
 
   isEnabled(id: string): boolean {
@@ -436,22 +463,33 @@ export class SourceMetaStore {
 
   getLimits(id: string): SourceRateLimit {
     const row = this.getRow(id);
-    return { maxPerMinute: row.maxPerMinute, maxConcurrency: row.maxConcurrency };
+    return {
+      maxPerMinute: row.maxPerMinute,
+      maxConcurrency: row.maxConcurrency,
+      maxPlaybackConcurrency: row.maxPlaybackConcurrency,
+    };
   }
 
   setEnabled(id: string, enabled: boolean): void {
     const cur = this.getRow(id);
-    this.writeRow(id, enabled, cur.maxPerMinute, cur.maxConcurrency);
+    this.writeRow(id, enabled, cur.maxPerMinute, cur.maxConcurrency, cur.maxPlaybackConcurrency);
   }
 
-  setLimits(id: string, limits: { maxPerMinute?: unknown; maxConcurrency?: unknown }): SourceRateLimit {
+  setLimits(
+    id: string,
+    limits: { maxPerMinute?: unknown; maxConcurrency?: unknown; maxPlaybackConcurrency?: unknown },
+  ): SourceRateLimit {
     const cur = this.getRow(id);
     const maxPerMinute =
       "maxPerMinute" in limits ? parseOptionalPosInt(limits.maxPerMinute) : cur.maxPerMinute;
     const maxConcurrency =
       "maxConcurrency" in limits ? parseOptionalPosInt(limits.maxConcurrency) : cur.maxConcurrency;
-    this.writeRow(id, cur.enabled, maxPerMinute, maxConcurrency);
-    return { maxPerMinute, maxConcurrency };
+    const maxPlaybackConcurrency =
+      "maxPlaybackConcurrency" in limits
+        ? parseOptionalPosInt(limits.maxPlaybackConcurrency)
+        : cur.maxPlaybackConcurrency;
+    this.writeRow(id, cur.enabled, maxPerMinute, maxConcurrency, maxPlaybackConcurrency);
+    return { maxPerMinute, maxConcurrency, maxPlaybackConcurrency };
   }
 
   private writeRow(
@@ -459,18 +497,20 @@ export class SourceMetaStore {
     enabled: boolean,
     maxPerMinute: number | null,
     maxConcurrency: number | null,
+    maxPlaybackConcurrency: number | null,
   ): void {
     if (!this.sql) {
-      this.mem.set(id, { enabled, maxPerMinute, maxConcurrency });
+      this.mem.set(id, { enabled, maxPerMinute, maxConcurrency, maxPlaybackConcurrency });
       return;
     }
     this.sql.exec(
-      `INSERT OR REPLACE INTO source_meta (id, enabled, max_per_minute, max_concurrency, updated_at)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO source_meta (id, enabled, max_per_minute, max_concurrency, max_playback_concurrency, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
       id,
       enabled ? 1 : 0,
       maxPerMinute,
       maxConcurrency,
+      maxPlaybackConcurrency,
       Date.now(),
     );
   }

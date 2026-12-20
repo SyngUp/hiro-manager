@@ -38,12 +38,13 @@ Every **native Apple ID account** and **remote Wrapper / Wrapper Lite bridge** i
 - **Remote Wrapper Bridges (`kind: "relay"`)**:
   - Add any number of upstream Wrapper / Wrapper Lite / Native-Lite endpoints in `/admin` (`relay_sources` table), with automatic URL credential splitting (`https://<token>@host`), optional explicit Bearer tokens, and automatic `/status` region discovery.
 - **Multi-Source Routing (`routingStrategy`)**:
-  - **`round-robin` (EAFP Load Balancing, default)**: follows **EAFP** (*Easier to Ask for Forgiveness than Permission*) — dispatches directly without upfront health or catalog pre-checks, ranks candidates by passive health tier (`healthy` > `cooling down` > `degraded`) → least active in-flight load → round-robin cursor, automatically fails over on `404` / `429` / `5xx` / thrown errors with exponential backoff cooldowns and self-healing, and suspends blind cross-region trials for 60 s after a peer regional `404` without penalizing overall source health.
+  - **`round-robin` (EAFP Load Balancing, default)**: follows **EAFP** (*Easier to Ask for Forgiveness than Permission*) — dispatches directly without upfront health or catalog pre-checks, ranks candidates by positive `adamId` affinity (30 min LRU so follow-up `/key` calls reuse the winning healthy source) and passive health tier (`healthy` > `cooling down` > `degraded`) → least active in-flight load → round-robin cursor, bounds per-request retries (`max 3 attempts`, `18 s` total retry budget), automatically fails over on `404` / `429` / `5xx` / timeouts with exponential backoff cooldowns and self-healing, triggers an on-miss parallel Apple Catalog probe (24 h LRU) on first `/m3u8` or `/lyrics` `404` across multi-region pools to jump straight to matching storefronts or short-circuit lyric-less tracks, and suspends blind cross-region trials for 60 s after a peer regional `404` without penalizing overall source health.
   - **`failover` (Primary-First Failover)**: always prefers the source marked as **Default** (or matching `?region=`), falling over to backup sources in health-ranked order only when the primary returns `404` or `5xx`.
   - Per-request overrides: `?instance=<id>` targets a specific source directly; `?region=<cc>` participates in cross-region EAFP balancing for `/m3u8` and `/key` (immediately jumping to primary-region sources on a peer `404`) and prefers matching storefronts first for `/lyrics` and `failover` mode.
   - `GET /status` aggregates `regions`, `clientCount`, `ready`, and `capabilities.keyFormats` across all enabled sources (when only a single relay bridge is enabled, upstream status metadata is preserved with Hiro Manager's configured `capabilities.keyFormats`).
-- **Independent Per-Source Rate Limiting**:
-  - Each native account or remote bridge supports optional `maxPerMinute` (sliding 60 s window) and `maxConcurrency` caps (`0` = unlimited), editable live in `/admin` (`POST /_admin/sources/limits`).
+- **Independent Per-Source Rate Limiting & Playback Mutex Protection**:
+  - Each native account or remote bridge supports optional `maxPerMinute` (sliding 60 s window), `maxConcurrency`, and `maxPlaybackConcurrency` caps (`0`/blank = unlimited), editable live in `/admin` (`POST /_admin/sources/limits`).
+  - Remote `relay` bridges default to a single playback slot (`1` concurrent `/key` or `/m3u8` request) to match upstream `wrapper-lite`'s internal `g_playback_mutex` without blocking `/lyrics`; when busy, EAFP spills over immediately to healthy peers (or waits up to `2 s` when only busy relays remain).
   - When a candidate reaches its per-source cap, EAFP routing skips it and spills traffic over to healthy peers; only when every eligible candidate is rate-limited does the Worker return `429` with `Retry-After`.
 
 ---
@@ -107,7 +108,7 @@ Input sources and output key formats are completely independent:
 - **Single-flight**: concurrent requests for the same canonical resource coalesce onto a single in-flight upstream/native call; coalesced callers spend **zero** IP/global quota.
 - **Origin-miss quotas** (enforced only when initiating a non-cached, non-exempt upstream/native call):
   - **Per-IP** (IPv4 exact, IPv6 collapsed to `/48` prefix): default `60 req/min`, `1000 req/day`, `4` concurrent (`max 8` waiters).
-  - **Global**: default `12` concurrent (`max 64` waiters), `600 req/min`, with a `15 s` abandoned-slot holdback if an upstream call times out (`25 s` timeout).
+  - **Global**: default `12` concurrent (`max 64` waiters), `600 req/min`, with per-endpoint attempt timeouts (`10 s` for `/key` & `/m3u8`, `12 s` for `/lyrics` & `/status`, `18 s` overall retry budget) and a `15 s` abandoned-slot holdback on timeout.
   - **Per-Source**: optional per-source `maxPerMinute` and `maxConcurrency` caps evaluated during EAFP dispatch.
   - Exhausted quotas return `429` with `Retry-After`. All limits can be tuned live in `/admin`.
 

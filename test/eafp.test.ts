@@ -819,3 +819,105 @@ test("probe-on-miss Apple Catalog lookup narrows multi-region /m3u8 retries, sho
   assert.equal(mv1.status, 200);
   assert.deepEqual(upstreamHits, ["us.example:/m3u8", "jp.example:/m3u8"]);
 });
+
+test("relay playback concurrency isolates /key and /m3u8 from /lyrics, spills over via EAFP, and waits briefly on single-relay contention", async () => {
+  const hits: string[] = [];
+  let releaseSlowKey!: () => void;
+  const slowKeyGate = new Promise<void>((r) => {
+    releaseSlowKey = r;
+  });
+  const compactKey = {
+    code: 0,
+    msg: "SUCCESS",
+    data: {
+      arch: "aes128cbc",
+      key: Buffer.from(new Uint8Array(16).fill(0x55)).toString("base64"),
+      iv: Buffer.from(new Uint8Array(16).fill(0x66)).toString("base64"),
+    },
+  };
+
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      playbackSlotWaitMs: 60,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        hits.push(`${u.hostname}:${u.pathname}:${u.searchParams.get("adamId")}`);
+        if (u.hostname === "relay-a.example" && u.pathname === "/key") {
+          await slowKeyGate;
+        }
+        if (u.pathname === "/key") {
+          return new Response(JSON.stringify(compactKey), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: 0, msg: "SUCCESS", data: { lyrics: "<tt>hi</tt>" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    },
+  );
+  const a = coordinator.relaySources.upsert({ name: "Relay A", url: "https://relay-a.example", regions: ["us"] });
+  coordinator.relaySources.upsert({ name: "Relay B", url: "https://relay-b.example", regions: ["us"] });
+  coordinator.configStore.save({ defaultSourceId: a.id, routingStrategy: "failover" });
+  const env = makeEnv(coordinator);
+
+  // 1. Start slow /key on primary Relay A (occupies its default single playback slot).
+  const pKey1 = handleFetch(
+    new Request("https://hiro.example/key?adamId=6001&uri=skd://itunes.apple.com/P1/s1/e1", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 2. Concurrent /key spills over immediately to Relay B without waiting on Relay A's playback mutex!
+  const rKey2 = await handleFetch(
+    new Request("https://hiro.example/key?adamId=6002&uri=skd://itunes.apple.com/P2/s1/e2", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(rKey2.status, 200);
+  assert.equal(rKey2.headers.get("x-relay-source")?.startsWith("relay:"), true);
+  assert.ok(hits.includes("relay-b.example:/key:6002"));
+
+  // 3. Concurrent /lyrics against pinned Relay A is NOT blocked by Relay A's active /key playback slot!
+  const rLyrics = await handleFetch(
+    new Request(`https://hiro.example/lyrics?adamId=6001&instance=${a.id}`, { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(rLyrics.status, 200);
+  assert.ok(hits.includes("relay-a.example:/lyrics:6001"));
+
+  // 4. Concurrent /key pinned to Relay A waits briefly; if Relay A stays busy past playbackSlotWaitMs, returns 429!
+  const rPinnedBusy = await handleFetch(
+    new Request(`https://hiro.example/key?adamId=6003&uri=skd://itunes.apple.com/P3/s1/e3&instance=${a.id}`, {
+      headers: PUBLIC_HEADERS,
+    }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(rPinnedBusy.status, 429);
+  assert.equal(rPinnedBusy.headers.get("retry-after"), "2");
+
+  // 5. If Relay A finishes within playbackSlotWaitMs, a waiting pinned /key wakes immediately and succeeds!
+  const pWaiting = handleFetch(
+    new Request(`https://hiro.example/key?adamId=6004&uri=skd://itunes.apple.com/P4/s1/e4&instance=${a.id}`, {
+      headers: PUBLIC_HEADERS,
+    }),
+    env,
+    null,
+    { cache: null },
+  );
+  setTimeout(() => releaseSlowKey(), 15);
+  const [rKey1, rKey4] = await Promise.all([pKey1, pWaiting]);
+  assert.equal(rKey1.status, 200);
+  assert.equal(rKey4.status, 200);
+});

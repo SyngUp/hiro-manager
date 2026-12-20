@@ -6,6 +6,7 @@ export type SourceHealthStatus = "healthy" | "cooldown" | "degraded";
 export interface SourceRateLimit {
   maxPerMinute: number | null;
   maxConcurrency: number | null;
+  maxPlaybackConcurrency?: number | null;
 }
 
 export interface SourceHealthView {
