@@ -1,4 +1,5 @@
 import type { StateStore } from "amcore-hiro-ts";
+import { CatalogProbe } from "./catalog-probe.ts";
 import {
   RelaySourceStore,
   RuntimeConfigStore,
@@ -11,6 +12,7 @@ import {
 import {
   EafpPoolTracker,
   classifyRelayOutcome,
+  extractAffinityKey,
   extractResourceKey,
 } from "./eafp-pool.ts";
 import { L2Cache, type L2CacheOptions } from "./l2-cache.ts";
@@ -244,6 +246,7 @@ export interface ManagerCoordinatorOptions {
   tcpConnect?: TcpConnectFn;
   tlsConnect?: TlsConnectFn;
   nativeEngine?: NativeEngineLike;
+  catalogProbe?: CatalogProbe;
 }
 
 interface BridgeProbeSummary {
@@ -273,6 +276,7 @@ export class HiroManagerCoordinator {
   readonly sourceMeta: SourceMetaStore;
   readonly l2: L2Cache;
   readonly eafp: EafpPoolTracker;
+  readonly catalogProbe: CatalogProbe;
   readonly telemetry: TelemetryStore;
   readonly workersHttp: WorkersHttpClient;
   readonly nativeEngine: NativeEngineLike;
@@ -317,6 +321,15 @@ export class HiroManagerCoordinator {
         http: this.workersHttp,
         stateStore: this.stateStore,
         now: this.now,
+      });
+    this.catalogProbe =
+      options.catalogProbe ??
+      new CatalogProbe({
+        fetchImpl: this.fetchImpl,
+        now: this.now,
+        nativeTokenProvider: this.nativeEngine.getDeveloperToken
+          ? (signal) => this.nativeEngine.getDeveloperToken!(signal)
+          : undefined,
       });
 
     const effective = this.effectiveConfig();
@@ -665,17 +678,24 @@ export class HiroManagerCoordinator {
       const targetRegion = (opts.region || "").trim().toLowerCase();
       const targetInstance = (opts.instance || "").trim();
       const resourceKey = extractResourceKey(routeKind, upstreamPath);
+      const affinityKey = extractAffinityKey(routeKind, upstreamPath);
+      let adamId = "";
       let hasExplicitLanguage = false;
-      if (routeKind === "lyrics") {
-        try {
-          hasExplicitLanguage = Boolean(new URL(`https://res.internal${upstreamPath}`).searchParams.get("language"));
-        } catch {
-          hasExplicitLanguage = false;
+      try {
+        const parsedUp = new URL(`https://res.internal${upstreamPath}`);
+        adamId = (parsedUp.searchParams.get("adamId") || "").trim();
+        if (routeKind === "lyrics") {
+          hasExplicitLanguage = Boolean(parsedUp.searchParams.get("language"));
         }
+      } catch {
+        adamId = "";
+        hasExplicitLanguage = false;
       }
 
       const tried = new Set<string>();
       let preferPrimary = false;
+      let catalogProbed = false;
+      let allowedRegions: ReadonlySet<string> | null = null;
       let attempts = 0;
       let lastRes: RelayResult | null = null;
       let lastPrimaryRes: RelayResult | null = null;
@@ -690,6 +710,8 @@ export class HiroManagerCoordinator {
           strategy: eff.routingStrategy,
           routeKind,
           resourceKey,
+          affinityKey,
+          allowedRegions,
           region: targetRegion,
           instance: targetInstance,
           hasExplicitLanguage,
@@ -741,6 +763,7 @@ export class HiroManagerCoordinator {
         this.eafp.recordOutcome(source, outcome, {
           routeKind,
           resourceKey,
+          affinityKey,
           targetRegion,
           isPeer,
           latencyMs,
@@ -773,8 +796,43 @@ export class HiroManagerCoordinator {
           if (!opts.skipL2Write) this.maybeCacheL2(scopedFlightKey, routeKind, res);
           return res;
         }
-        if (outcome.kind === "not-found" && isPeer) {
-          preferPrimary = true;
+        if (outcome.kind === "not-found") {
+          if (isPeer) {
+            preferPrimary = true;
+          }
+          if (
+            !catalogProbed &&
+            !targetInstance &&
+            !(isPeer && targetRegion) &&
+            (routeKind === "m3u8" || routeKind === "lyrics") &&
+            adamId &&
+            adamId !== "0" &&
+            attempts < this.maxRetryAttempts &&
+            nowAfter < retryDeadline
+          ) {
+            const untriedEnabled = allSources.filter((s) => s.enabled && !tried.has(s.id));
+            const untriedRegions = [...new Set(untriedEnabled.flatMap((s) => s.regions))];
+            const allEnabledRegions = [
+              ...new Set(allSources.filter((s) => s.enabled).flatMap((s) => s.regions)),
+            ];
+            if (
+              untriedEnabled.length > 0 &&
+              untriedRegions.length > 0 &&
+              (routeKind === "lyrics" || allEnabledRegions.length > 1)
+            ) {
+              catalogProbed = true;
+              const probeTimeoutMs = Math.max(500, Math.min(4_000, retryDeadline - nowAfter));
+              const probe = await this.catalogProbe.probeMatchingRegions({
+                adamId,
+                regions: untriedRegions,
+                needLyrics: routeKind === "lyrics",
+                timeoutMs: probeTimeoutMs,
+              });
+              if (probe.ok) {
+                allowedRegions = probe.matchedRegions;
+              }
+            }
+          }
         }
       }
 
@@ -1535,6 +1593,7 @@ export class HiroManagerCoordinator {
       if (!sem.busy) this.ipSemaphores.delete(key);
     }
     this.eafp.prune(now);
+    this.catalogProbe.prune(now);
     this.telemetry.sweep(now);
     this.l2.sweep(now);
   }

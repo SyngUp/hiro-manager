@@ -529,7 +529,7 @@ test("EAFP bounds retry attempts, enforces overall retry budget, and aborts hung
       sql: makeDoSqlAdapter(),
       fetchImpl: async (input) => {
         const u = new URL(String(input));
-        hits.push(u.hostname);
+        if (u.hostname.endsWith(".example")) hits.push(u.hostname);
         return new Response(JSON.stringify({ code: 404, msg: "not found" }), { status: 404 });
       },
     },
@@ -640,4 +640,182 @@ test("EAFP bounds retry attempts, enforces overall retry budget, and aborts hung
   assert.equal(rescueRes.status, 200);
   assert.equal(nativeAborted, true);
   assert.equal(rescueRes.headers.get("x-relay-failover"), "1");
+});
+
+test("positive adamId affinity routes follow-up /key requests straight to the winning source without hurting failover", async () => {
+  const hits: string[] = [];
+  const compactKey = {
+    code: 0,
+    msg: "SUCCESS",
+    data: {
+      arch: "aes128cbc",
+      key: Buffer.from(new Uint8Array(16).fill(0x11)).toString("base64"),
+      iv: Buffer.from(new Uint8Array(16).fill(0x22)).toString("base64"),
+    },
+  };
+
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        hits.push(`${u.hostname}:${u.pathname}`);
+        if (u.hostname === "us.example") {
+          return new Response(JSON.stringify({ code: 404, msg: "not in us" }), { status: 404 });
+        }
+        if (u.pathname === "/m3u8") {
+          return new Response(
+            JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId: "88801", m3u8: "https://jp/88801.m3u8" } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (u.pathname === "/key") {
+          return new Response(JSON.stringify(compactKey), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ code: 404, msg: "no lyrics" }), { status: 404 });
+      },
+    },
+  );
+  const us = coordinator.relaySources.upsert({ name: "US", url: "https://us.example", regions: ["us"] });
+  coordinator.relaySources.upsert({ name: "JP", url: "https://jp.example", regions: ["jp"] });
+  coordinator.configStore.save({ defaultSourceId: us.id, routingStrategy: "round-robin" });
+  const env = makeEnv(coordinator);
+
+  // 1. /m3u8 misses on US -> fails over to JP -> learns positive affinity 88801 -> JP.
+  const m3u8 = await handleFetch(
+    new Request("https://hiro.example/m3u8?adamId=88801", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(m3u8.status, 200);
+  assert.deepEqual(hits, ["us.example:/m3u8", "music.apple.com:/", "jp.example:/m3u8"]);
+
+  // 2. Follow-up multi-URI /key calls for the same adamId go straight to JP on attempt #1 (0 wasted US 404s!).
+  hits.length = 0;
+  const k1 = await handleFetch(
+    new Request("https://hiro.example/key?adamId=88801&uri=skd://itunes.apple.com/P1/s1/e1", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  const k2 = await handleFetch(
+    new Request("https://hiro.example/key?adamId=88801&uri=skd://itunes.apple.com/P2/s1/e2", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(k1.status, 200);
+  assert.equal(k2.status, 200);
+  assert.equal(k1.headers.get("x-relay-failover"), null);
+  assert.equal(k2.headers.get("x-relay-failover"), null);
+  assert.deepEqual(hits, ["jp.example:/key", "jp.example:/key"]);
+
+  // 3. A /lyrics 404 on JP uses its own lyrics affinity key and does NOT wipe /m3u8 + /key affinity!
+  hits.length = 0;
+  const lyr = await handleFetch(
+    new Request("https://hiro.example/lyrics?adamId=88801&language=ja", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(lyr.status, 404);
+  hits.length = 0;
+  const k3 = await handleFetch(
+    new Request("https://hiro.example/key?adamId=88801&uri=skd://itunes.apple.com/P3/s1/e3", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(k3.status, 200);
+  assert.deepEqual(hits, ["jp.example:/key"]);
+});
+
+test("probe-on-miss Apple Catalog lookup narrows multi-region /m3u8 retries, short-circuits lyric-less songs, and falls back to music-videos", async () => {
+  const upstreamHits: string[] = [];
+  const catalogHits: string[] = [];
+  const fakeJwt = "eyJhbGciOiJFUzI1NiJ9.eyJleHAiOjQ3OTAwMDAwMDB9.sig";
+
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        if (u.hostname === "music.apple.com") {
+          if (u.pathname === "/") {
+            return new Response('<script src="/assets/index~abc123.js"></script>', { status: 200 });
+          }
+          return new Response(`const token="${fakeJwt}";`, { status: 200 });
+        }
+        if (u.hostname === "amp-api.music.apple.com") {
+          catalogHits.push(u.pathname);
+          // Song 99901: JP exclusive, hasLyrics: false.
+          if (u.pathname === "/v1/catalog/jp/songs/99901") {
+            return new Response(JSON.stringify({ data: [{ id: "99901", attributes: { hasLyrics: false } }] }), { status: 200 });
+          }
+          // MV 99902: not in songs, available in jp/music-videos.
+          if (u.pathname === "/v1/catalog/jp/music-videos/99902") {
+            return new Response(JSON.stringify({ data: [{ id: "99902", attributes: {} }] }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ errors: [{ status: "404", code: "40400" }] }), { status: 404 });
+        }
+
+        upstreamHits.push(`${u.hostname}:${u.pathname}`);
+        const adamId = u.searchParams.get("adamId") || "";
+        if (u.hostname === "jp.example" && u.pathname === "/m3u8" && (adamId === "99901" || adamId === "99902")) {
+          return new Response(
+            JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId, m3u8: `https://jp/${adamId}.m3u8` } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ code: 404, msg: "not found" }), { status: 404 });
+      },
+    },
+  );
+  const us = coordinator.relaySources.upsert({ name: "US", url: "https://us.example", regions: ["us"] });
+  coordinator.relaySources.upsert({ name: "GB", url: "https://gb.example", regions: ["gb"] });
+  coordinator.relaySources.upsert({ name: "CN", url: "https://cn.example", regions: ["cn"] });
+  coordinator.relaySources.upsert({ name: "JP", url: "https://jp.example", regions: ["jp"] });
+  coordinator.configStore.save({ defaultSourceId: us.id, routingStrategy: "failover" });
+  const env = makeEnv(coordinator);
+
+  // 1. /m3u8 for JP-exclusive song 99901: tries US (404) -> probes catalog -> jumps straight to JP (skipping GB & CN!).
+  const m1 = await handleFetch(
+    new Request("https://hiro.example/m3u8?adamId=99901", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(m1.status, 200);
+  assert.deepEqual(upstreamHits, ["us.example:/m3u8", "jp.example:/m3u8"]);
+  assert.equal(catalogHits.length, 3); // gb, cn, jp (skipped already-exhausted us)
+
+  // 2. /lyrics for the same lyric-less song 99901: tries US (404) -> reuses cached catalog (0 new catalog calls!) -> short-circuits immediately with 0 retries!
+  upstreamHits.length = 0;
+  catalogHits.length = 0;
+  const lyr1 = await handleFetch(
+    new Request("https://hiro.example/lyrics?adamId=99901", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(lyr1.status, 404);
+  assert.deepEqual(upstreamHits, ["us.example:/lyrics"]);
+  assert.equal(catalogHits.length, 0);
+
+  // 3. /m3u8 for JP music-video 99902: songs return 404 -> falls back to music-videos probe -> jumps straight to JP!
+  upstreamHits.length = 0;
+  const mv1 = await handleFetch(
+    new Request("https://hiro.example/m3u8?adamId=99902", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(mv1.status, 200);
+  assert.deepEqual(upstreamHits, ["us.example:/m3u8", "jp.example:/m3u8"]);
 });

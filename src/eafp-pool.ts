@@ -11,7 +11,9 @@ const MIN_RATE_LIMIT_COOLDOWN_MS = 5_000;
 const MAX_RATE_LIMIT_COOLDOWN_MS = 120_000;
 const REGIONAL_DENY_TTL_MS = 15 * 60_000;
 const PEER_BLIND_SUSPEND_TTL_MS = 60_000;
+const AFFINITY_TTL_MS = 30 * 60_000;
 const MAX_DENY_ENTRIES = 4096;
+const MAX_AFFINITY_ENTRIES = 8192;
 const HARD_DEGRADE_STREAK = 3;
 
 interface SourceHealthRecord {
@@ -114,6 +116,8 @@ export interface SelectCandidateOptions {
   strategy: RoutingStrategy;
   routeKind: WrapperRouteKind;
   resourceKey: string;
+  affinityKey?: string;
+  allowedRegions?: ReadonlySet<string> | null;
   region: string;
   instance: string;
   hasExplicitLanguage?: boolean;
@@ -161,10 +165,33 @@ export function extractResourceKey(routeKind: WrapperRouteKind, upstreamPath: st
  *   immediately suspended for 60s without penalizing overall source health, and the current
  *   request immediately jumps to untried primary-region sources first.
  */
+export function extractAffinityKey(routeKind: WrapperRouteKind, upstreamPath: string): string {
+  try {
+    const u = new URL(`https://res.internal${upstreamPath}`);
+    const adamId = (u.searchParams.get("adamId") || "").trim();
+    if (!adamId || adamId === "0") return "";
+    if (routeKind === "lyrics") {
+      const resourceKey = extractResourceKey(routeKind, upstreamPath);
+      return resourceKey ? `lyrics|${resourceKey}` : "";
+    }
+    if (routeKind === "m3u8" || routeKind === "key") {
+      return adamId;
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
+interface AffinityRecord {
+  sourceId: string;
+  expiresAt: number;
+}
 export class EafpPoolTracker {
   private readonly records = new Map<string, SourceHealthRecord>();
   private readonly sourceMinute = new Map<string, number[]>();
   private readonly resourceDenies = new Map<string, number>();
+  private readonly resourceAffinity = new Map<string, AffinityRecord>();
   private readonly blindSuspends = new Map<string, number>();
   private rrCursor = 0;
 
@@ -279,6 +306,7 @@ export class EafpPoolTracker {
     opts: {
       routeKind: WrapperRouteKind;
       resourceKey: string;
+      affinityKey?: string;
       targetRegion: string;
       isPeer: boolean;
       latencyMs: number;
@@ -296,6 +324,9 @@ export class EafpPoolTracker {
     if (opts.resourceKey) {
       this.resourceDenies.delete(this.denyKey(source.id, opts.routeKind, opts.resourceKey));
     }
+    if (opts.affinityKey) {
+      this.setAffinity(opts.affinityKey, source.id, opts.now + AFFINITY_TTL_MS);
+    }
     if (opts.isPeer && opts.targetRegion) {
       for (const peerRegion of source.regions) {
         this.blindSuspends.delete(this.suspendKey(opts.targetRegion, peerRegion, opts.routeKind));
@@ -309,6 +340,7 @@ export class EafpPoolTracker {
     opts: {
       routeKind: WrapperRouteKind;
       resourceKey: string;
+      affinityKey?: string;
       targetRegion: string;
       isPeer: boolean;
       latencyMs: number;
@@ -321,6 +353,12 @@ export class EafpPoolTracker {
     }
     if (outcome.kind === "client-error") {
       return;
+    }
+    if (opts.affinityKey) {
+      const existingAffinity = this.resourceAffinity.get(opts.affinityKey);
+      if (existingAffinity?.sourceId === source.id) {
+        this.resourceAffinity.delete(opts.affinityKey);
+      }
     }
     if (outcome.kind === "not-found") {
       // Regional/track 404 does NOT penalize overall source health.
@@ -383,6 +421,7 @@ export class EafpPoolTracker {
         rec.lastError = "";
       }
       this.resourceDenies.clear();
+      this.resourceAffinity.clear();
       this.blindSuspends.clear();
       return;
     }
@@ -396,6 +435,9 @@ export class EafpPoolTracker {
     const prefix = `${sourceId}|`;
     for (const k of this.resourceDenies.keys()) {
       if (k.startsWith(prefix)) this.resourceDenies.delete(k);
+    }
+    for (const [k, entry] of this.resourceAffinity) {
+      if (entry.sourceId === sourceId) this.resourceAffinity.delete(k);
     }
     if (regions && regions.length > 0) {
       const regionSet = new Set(regions.map((r) => r.trim().toLowerCase()).filter(Boolean));
@@ -411,6 +453,11 @@ export class EafpPoolTracker {
   prune(now: number, activeSourceIds?: ReadonlySet<string>): void {
     for (const [k, exp] of this.resourceDenies) {
       if (exp <= now) this.resourceDenies.delete(k);
+    }
+    for (const [k, entry] of this.resourceAffinity) {
+      if (entry.expiresAt <= now || (activeSourceIds && !activeSourceIds.has(entry.sourceId))) {
+        this.resourceAffinity.delete(k);
+      }
     }
     for (const [k, exp] of this.blindSuspends) {
       if (exp <= now) this.blindSuspends.delete(k);
@@ -442,9 +489,18 @@ export class EafpPoolTracker {
   }
 
   pickNextCandidate(sources: UnifiedSource[], opts: SelectCandidateOptions): CandidatePick | null {
-    const enabled = sources.filter(
-      (s) => s.enabled && !opts.tried.has(s.id) && this.sourceThrottleRetrySec(s, opts.now) === 0,
-    );
+    const enabled = sources.filter((s) => {
+      if (!s.enabled || opts.tried.has(s.id) || this.sourceThrottleRetrySec(s, opts.now) !== 0) {
+        return false;
+      }
+      if (opts.allowedRegions && !opts.instance) {
+        const isWildcardRelay = s.kind === "relay" && s.regions.length === 0;
+        if (!isWildcardRelay && !s.regions.some((r) => opts.allowedRegions!.has(r))) {
+          return false;
+        }
+      }
+      return true;
+    });
     if (enabled.length === 0) return null;
 
     if (opts.instance) {
@@ -481,10 +537,23 @@ export class EafpPoolTracker {
       return false;
     };
 
+    const rankPool = (pool: UnifiedSource[], strategy: RoutingStrategy, allowAffinity = true): UnifiedSource | null => {
+      if (allowAffinity && opts.affinityKey) {
+        const preferredId = this.getAffinity(opts.affinityKey, opts.now);
+        if (preferredId) {
+          const pref = pool.find(
+            (s) => s.id === preferredId && !this.isCoolingDown(s.id, opts.now) && !isResourceDenied(s),
+          );
+          if (pref) return pref;
+        }
+      }
+      return this.rankBest(pool, strategy, opts.now);
+    };
+
     if (!opts.region) {
       const eligible = ordered.filter((s) => !isResourceDenied(s));
       const pool = eligible.length > 0 ? eligible : ordered;
-      const chosen = this.rankBest(pool, opts.strategy, opts.now);
+      const chosen = rankPool(pool, opts.strategy, eligible.length > 0);
       return chosen ? { source: chosen, isPeer: false } : null;
     }
 
@@ -511,7 +580,7 @@ export class EafpPoolTracker {
         if (bucket.length === 0) continue;
         const fresh = bucket.filter((s) => !isResourceDenied(s));
         const pool = fresh.length > 0 ? fresh : bucket;
-        const chosen = this.rankBest(pool, opts.strategy, opts.now);
+        const chosen = rankPool(pool, opts.strategy, fresh.length > 0);
         if (chosen) return { source: chosen, isPeer: isPeerId(chosen.id) };
       }
       return null;
@@ -522,7 +591,7 @@ export class EafpPoolTracker {
     if (opts.preferPrimary && primaryAll.length > 0) {
       const freshPrimary = primaryAll.filter((s) => !isResourceDenied(s));
       const pool = freshPrimary.length > 0 ? freshPrimary : primaryAll;
-      const chosen = this.rankBest(pool, "round-robin", opts.now);
+      const chosen = rankPool(pool, "round-robin", freshPrimary.length > 0);
       if (chosen) return { source: chosen, isPeer: false };
     }
 
@@ -535,7 +604,7 @@ export class EafpPoolTracker {
     });
 
     if (eafpEligible.length > 0) {
-      const chosen = this.rankBest(eafpEligible, "round-robin", opts.now);
+      const chosen = rankPool(eafpEligible, "round-robin", true);
       if (chosen) return { source: chosen, isPeer: isPeerId(chosen.id) };
     }
 
@@ -592,6 +661,28 @@ export class EafpPoolTracker {
       }
     }
     return best;
+  }
+
+  private getAffinity(key: string, now: number): string | null {
+    const entry = this.resourceAffinity.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= now) {
+      this.resourceAffinity.delete(key);
+      return null;
+    }
+    this.resourceAffinity.delete(key);
+    this.resourceAffinity.set(key, entry);
+    return entry.sourceId;
+  }
+
+  private setAffinity(key: string, sourceId: string, expiresAt: number): void {
+    if (this.resourceAffinity.has(key)) this.resourceAffinity.delete(key);
+    this.resourceAffinity.set(key, { sourceId, expiresAt });
+    while (this.resourceAffinity.size > MAX_AFFINITY_ENTRIES) {
+      const oldest = this.resourceAffinity.keys().next().value;
+      if (oldest === undefined) break;
+      this.resourceAffinity.delete(oldest);
+    }
   }
 
   private denyKey(sourceId: string, routeKind: WrapperRouteKind, resourceKey: string): string {
