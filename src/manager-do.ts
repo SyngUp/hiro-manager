@@ -1,0 +1,1279 @@
+import type { StateStore } from "amcore-hiro-ts";
+import {
+  RelaySourceStore,
+  RuntimeConfigStore,
+  SourceMetaStore,
+  SqliteStateStore,
+  normalizeRegionsList,
+  resolveEffectiveConfig,
+  resolveTargetKeyFormat,
+} from "./do-store.ts";
+import { L2Cache, type L2CacheOptions } from "./l2-cache.ts";
+import { NativeWrapperEngine, type NativeEngineLike, type NativeImportInput, type NativeLoginInput } from "./native-engine.ts";
+import { cacheTTLsForKind, parseBridgeUrl, parseWrapperRoute, type WrapperRouteKind } from "./policy.ts";
+import { compactKeyResponse } from "./transform.ts";
+import type {
+  EffectiveConfig,
+  KeyFormat,
+  RateLimitsConfig,
+  RelayResult,
+  SqlStorageLike,
+  StoredRuntimeConfig,
+  UnifiedSource,
+  WorkerEnv,
+} from "./types.ts";
+import { decodeCompactAesBytes, synthesizeX86Template } from "./whitebox-rekey.ts";
+import { WorkersHttpClient, type TcpConnectFn, type TlsConnectFn } from "./workers-http.ts";
+
+export { parseBridgeUrl };
+
+const MINUTE_MS = 60_000;
+const DAY_MS = 86_400_000;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 25_000;
+const DEFAULT_ABANDONED_HOLD_MS = 15_000;
+const MAX_IP_WAITERS = 8;
+const MAX_GLOBAL_WAITERS = 64;
+
+type ReleaseFn = (holdMs?: number) => void;
+
+class Semaphore {
+  private max: number;
+  private readonly maxWaiters: number;
+  active = 0;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(max: number, maxWaiters = Infinity) {
+    this.max = Math.max(1, max);
+    this.maxWaiters = maxWaiters;
+  }
+
+  setMax(nextMax: number): void {
+    this.max = Math.max(1, nextMax);
+    while (this.active < this.max && this.queue.length > 0) {
+      this.active++;
+      const next = this.queue.shift();
+      next?.();
+    }
+  }
+
+  acquire(): Promise<ReleaseFn | null> {
+    if (this.active < this.max) {
+      this.active++;
+      return Promise.resolve(this.makeRelease());
+    }
+    if (this.queue.length >= this.maxWaiters) {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      this.queue.push(() => resolve(this.makeRelease()));
+    });
+  }
+
+  private makeRelease(): ReleaseFn {
+    let released = false;
+    return (holdMs = 0) => {
+      if (released) return;
+      released = true;
+      const done = () => {
+        this.active--;
+        if (this.queue.length > 0 && this.active < this.max) {
+          this.active++;
+          const next = this.queue.shift();
+          next?.();
+        }
+      };
+      if (holdMs > 0) {
+        const timer = setTimeout(done, holdMs) as ReturnType<typeof setTimeout> & { unref?: () => void };
+        timer.unref?.();
+      } else {
+        done();
+      }
+    };
+  }
+
+  get busy(): boolean {
+    return this.active > 0 || this.queue.length > 0;
+  }
+}
+
+function pruneWindow(timestamps: number[], cutoff: number): void {
+  let i = 0;
+  while (i < timestamps.length && timestamps[i]! <= cutoff) i++;
+  if (i > 0) timestamps.splice(0, i);
+}
+
+function jsonReply(status: number, body: unknown, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+
+function buildRelayResponse(result: RelayResult): Response {
+  return new Response(result.bodyText, {
+    status: result.status,
+    headers: {
+      "content-type": result.contentType,
+      "cache-control": "no-store",
+      ...result.extraHeaders,
+    },
+  });
+}
+
+function safeParseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function renderKeyResultForFormat(canonicalResult: RelayResult, targetFormat: KeyFormat): RelayResult {
+  if (canonicalResult.status !== 200) {
+    return canonicalResult;
+  }
+  if (targetFormat !== "x86") {
+    return {
+      ...canonicalResult,
+      extraHeaders: {
+        ...canonicalResult.extraHeaders,
+        "x-relay-key-format": "aes128cbc",
+      },
+    };
+  }
+  let envObj: Record<string, unknown>;
+  try {
+    envObj = JSON.parse(canonicalResult.bodyText) as Record<string, unknown>;
+  } catch {
+    return canonicalResult;
+  }
+  if (!envObj || envObj.code !== 0 || !envObj.data || typeof envObj.data !== "object") {
+    return canonicalResult;
+  }
+  try {
+    const { key, iv } = decodeCompactAesBytes(envObj.data as Record<string, unknown>);
+    const x86Template = synthesizeX86Template(key, iv);
+    const rendered = JSON.stringify({
+      code: 0,
+      msg: typeof envObj.msg === "string" && envObj.msg ? envObj.msg : "SUCCESS",
+      data: x86Template,
+    });
+    return {
+      ...canonicalResult,
+      bodyText: rendered,
+      extraHeaders: {
+        ...canonicalResult.extraHeaders,
+        "x-relay-key-format": "x86",
+      },
+    };
+  } catch (err) {
+    return {
+      status: 500,
+      contentType: "application/json; charset=utf-8",
+      bodyText: JSON.stringify({
+        code: 500,
+        msg: `Failed to synthesize x86 white-box template: ${err instanceof Error ? err.message : String(err)}`,
+      }),
+      extraHeaders: {
+        ...canonicalResult.extraHeaders,
+        "x-relay-key-format": "",
+      },
+    };
+  }
+}
+
+function overrideStatusCapabilities(bodyText: string, keyFormats: KeyFormat[]): string {
+  let envelope: Record<string, unknown>;
+  try {
+    envelope = JSON.parse(bodyText) as Record<string, unknown>;
+  } catch {
+    return bodyText;
+  }
+  if (!envelope || typeof envelope !== "object" || envelope.code !== 0 || !envelope.data || typeof envelope.data !== "object") {
+    return bodyText;
+  }
+  const data = envelope.data as Record<string, unknown>;
+  const existingCaps =
+    data.capabilities && typeof data.capabilities === "object"
+      ? (data.capabilities as Record<string, unknown>)
+      : {};
+  return JSON.stringify({
+    ...envelope,
+    data: {
+      ...data,
+      capabilities: {
+        ...existingCaps,
+        key: true,
+        keyFormats,
+      },
+    },
+  });
+}
+
+export interface ManagerCoordinatorOptions {
+  sql?: SqlStorageLike | null;
+  fetchImpl?: typeof globalThis.fetch;
+  fetch?: typeof globalThis.fetch;
+  now?: () => number;
+  upstreamTimeoutMs?: number;
+  abandonedHoldMs?: number;
+  l2Options?: L2CacheOptions;
+  stateStore?: StateStore;
+  workersHttp?: WorkersHttpClient;
+  tcpConnect?: TcpConnectFn;
+  tlsConnect?: TlsConnectFn;
+  nativeEngine?: NativeEngineLike;
+}
+
+interface BridgeProbeSummary {
+  ok: boolean;
+  status: number;
+  elapsedMs: number;
+  ready: boolean;
+  regions: string[];
+  keyFormats: string[];
+  clientCount: number;
+  raw: unknown;
+}
+
+export class HiroManagerCoordinator {
+  private readonly env: Partial<WorkerEnv>;
+  private readonly fetchImpl: typeof globalThis.fetch;
+  private readonly now: () => number;
+  private readonly upstreamTimeoutMs: number;
+  private readonly abandonedHoldMs: number;
+
+  readonly configStore: RuntimeConfigStore;
+  readonly stateStore: StateStore;
+  readonly relaySources: RelaySourceStore;
+  readonly sourceMeta: SourceMetaStore;
+  readonly l2: L2Cache;
+  readonly workersHttp: WorkersHttpClient;
+  readonly nativeEngine: NativeEngineLike;
+
+  private readonly globalSem: Semaphore;
+  private readonly ipSemaphores = new Map<string, Semaphore>();
+  private readonly ipMinute = new Map<string, number[]>();
+  private readonly ipDay = new Map<string, number[]>();
+  private readonly globalMinute: number[] = [];
+  private readonly inflight = new Map<string, Promise<RelayResult>>();
+  private lastSweepAt = 0;
+  private rrCursor = 0;
+
+  constructor(env: Partial<WorkerEnv> = {}, options: ManagerCoordinatorOptions = {}) {
+    this.env = env || {};
+    this.fetchImpl = options.fetchImpl ?? options.fetch ?? ((...args) => globalThis.fetch(...args));
+    this.now = options.now ?? (() => Date.now());
+    this.upstreamTimeoutMs = options.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+    this.abandonedHoldMs = options.abandonedHoldMs ?? DEFAULT_ABANDONED_HOLD_MS;
+
+    const sql = options.sql ?? null;
+    this.configStore = new RuntimeConfigStore(sql);
+    this.stateStore = options.stateStore ?? new SqliteStateStore(sql);
+    this.relaySources = new RelaySourceStore(sql);
+    this.sourceMeta = new SourceMetaStore(sql);
+    this.l2 = new L2Cache(sql, options.l2Options);
+
+    this.workersHttp =
+      options.workersHttp ??
+      new WorkersHttpClient({
+        fetchImpl: this.fetchImpl,
+        tcpConnect: options.tcpConnect,
+        tlsConnect: options.tlsConnect,
+      });
+    this.nativeEngine =
+      options.nativeEngine ??
+      new NativeWrapperEngine({
+        http: this.workersHttp,
+        stateStore: this.stateStore,
+        now: this.now,
+      });
+
+    const effective = this.effectiveConfig();
+    this.globalSem = new Semaphore(effective.limits.globalConcurrency, MAX_GLOBAL_WAITERS);
+  }
+
+  effectiveConfig(): EffectiveConfig {
+    return resolveEffectiveConfig(this.env, this.configStore.load());
+  }
+
+  private syncLimits(effective: EffectiveConfig): void {
+    this.globalSem.setMax(effective.limits.globalConcurrency);
+    for (const sem of this.ipSemaphores.values()) {
+      sem.setMax(effective.limits.ipConcurrency);
+    }
+  }
+
+  async listUnifiedSources(eff: EffectiveConfig = this.effectiveConfig()): Promise<UnifiedSource[]> {
+    const nativeAccounts = await this.nativeEngine.listAccounts();
+    const panelRelays = this.relaySources.list();
+    const sources: UnifiedSource[] = [];
+
+    for (const acc of nativeAccounts) {
+      sources.push({
+        id: acc.id,
+        kind: "native",
+        name: acc.username || `DSID ${acc.dsid}`,
+        username: acc.username || "",
+        dsid: acc.dsid,
+        storefront: acc.storefront,
+        guid: acc.guid || "",
+        hasAmpToken: Boolean(acc.hasAmpToken),
+        subscription: acc.subscription || null,
+        regions: [acc.region || "us"],
+        enabled: this.sourceMeta.isEnabled(acc.id),
+        isDefault: false,
+      });
+    }
+
+    for (const r of panelRelays) {
+      sources.push({
+        id: r.id,
+        kind: "relay",
+        name: r.name,
+        url: r.url,
+        hasToken: Boolean(r.token),
+        token: r.token,
+        regions: [...r.regions],
+        enabled: r.enabled,
+        isDefault: false,
+      });
+    }
+
+    let defId = eff.defaultSourceId;
+    if (!defId || !sources.some((s) => s.id === defId && s.enabled)) {
+      const firstEnabled = sources.find((s) => s.enabled);
+      defId = firstEnabled ? firstEnabled.id : (sources[0]?.id || "");
+    }
+    for (const s of sources) {
+      s.isDefault = Boolean(defId && s.id === defId);
+    }
+    return sources;
+  }
+
+  private selectCandidates(
+    sources: UnifiedSource[],
+    opts: { region?: string; instance?: string; strategy?: "round-robin" | "failover" } = {},
+  ): UnifiedSource[] {
+    const enabled = sources.filter((s) => s.enabled);
+    if (opts.instance) {
+      return enabled.filter((s) => s.id === opts.instance);
+    }
+    const baseOrdered = [
+      ...enabled.filter((s) => s.isDefault),
+      ...enabled.filter((s) => !s.isDefault),
+    ];
+
+    const rotate = (list: UnifiedSource[]): UnifiedSource[] => {
+      if (list.length <= 1 || opts.strategy === "failover") return list;
+      const start = this.rrCursor++ % list.length;
+      return [...list.slice(start), ...list.slice(0, start)];
+    };
+
+    if (!opts.region) {
+      return rotate(baseOrdered);
+    }
+    const exact = rotate(baseOrdered.filter((s) => s.regions.includes(opts.region!)));
+    const wildcardRelays = rotate(baseOrdered.filter((s) => s.kind === "relay" && s.regions.length === 0));
+    const rest = rotate(baseOrdered.filter((s) => !exact.includes(s) && !wildcardRelays.includes(s)));
+    return [...exact, ...wildcardRelays, ...rest];
+  }
+
+  async handle(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    if (path === "/relay") return this.handleRelay(request);
+    if (path === "/meta") return this.handleEdgeMeta();
+    if (path.startsWith("/admin/")) return this.handleAdmin(request, path);
+    return jsonReply(404, { code: 404, msg: "Not found" });
+  }
+
+  private handleEdgeMeta(): Response {
+    const eff = this.effectiveConfig();
+    return jsonReply(200, {
+      cacheEpoch: eff.cacheEpoch,
+      allowedOrigins: eff.allowedOrigins,
+      enforceOrigin: eff.enforceOrigin,
+      output: eff.output,
+    });
+  }
+
+  private async handleRelay(request: Request): Promise<Response> {
+    let payload: Record<string, unknown>;
+    try {
+      payload = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return jsonReply(400, { code: 400, msg: "Invalid relay request" });
+    }
+
+    const upstreamPath = String(payload?.upstreamPath || "");
+    const routeKind = String(payload?.routeKind || "") as WrapperRouteKind;
+    const flightKey = String(payload?.flightKey || "");
+    const targetKeyFormat = String(payload?.targetKeyFormat || "");
+    const region = String(payload?.region || "");
+    const instance = String(payload?.instance || "");
+    const clientKey = String(payload?.clientKey || "unknown");
+    const quotaExempt = Boolean(payload?.quotaExempt);
+
+    if (!upstreamPath || !flightKey) {
+      return jsonReply(400, { code: 400, msg: "Missing relay target" });
+    }
+
+    const eff = this.effectiveConfig();
+    this.syncLimits(eff);
+    this.sweepIfNeeded();
+
+    const isKeyRoute = routeKind === "key" || routeKind === "prefetch-key";
+    let resolvedKeyFormat: KeyFormat = "aes128cbc";
+    if (isKeyRoute) {
+      const fmtCheck = resolveTargetKeyFormat(targetKeyFormat, eff.stored);
+      if (!fmtCheck.ok) {
+        return jsonReply(fmtCheck.status, { code: fmtCheck.status, msg: fmtCheck.msg });
+      }
+      resolvedKeyFormat = fmtCheck.format;
+    }
+
+    const scopedFlightKey = `e${eff.cacheEpoch}:${flightKey}`;
+
+    const l2Hit = this.l2.get(scopedFlightKey, this.now());
+    if (l2Hit) {
+      const baseRes: RelayResult = {
+        status: l2Hit.status,
+        contentType: l2Hit.contentType,
+        bodyText: l2Hit.bodyText,
+        extraHeaders: {
+          "x-relay-cache": "DO-HIT",
+          "x-relay-l2-remaining": String(l2Hit.remainingSec),
+          ...(l2Hit.keyFormat ? { "x-relay-key-format": l2Hit.keyFormat } : {}),
+        },
+      };
+      return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(baseRes, resolvedKeyFormat) : baseRes);
+    }
+
+    const existingFlight = this.inflight.get(scopedFlightKey);
+    if (existingFlight) {
+      const canonical = await existingFlight;
+      return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
+    }
+
+    const sources = await this.listUnifiedSources(eff);
+    const candidates = this.selectCandidates(sources, {
+      region,
+      instance,
+      strategy: eff.routingStrategy,
+    });
+    if (candidates.length === 0 && routeKind !== "status") {
+      return jsonReply(503, { code: 503, msg: "No enabled native account or wrapper bridge available" });
+    }
+
+    // Re-check L2 & in-flight after async source listing so simultaneous arrivals coalesce before spending quota.
+    const l2AfterList = this.l2.get(scopedFlightKey, this.now());
+    if (l2AfterList) {
+      const baseRes: RelayResult = {
+        status: l2AfterList.status,
+        contentType: l2AfterList.contentType,
+        bodyText: l2AfterList.bodyText,
+        extraHeaders: {
+          "x-relay-cache": "DO-HIT",
+          "x-relay-l2-remaining": String(l2AfterList.remainingSec),
+          ...(l2AfterList.keyFormat ? { "x-relay-key-format": l2AfterList.keyFormat } : {}),
+        },
+      };
+      return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(baseRes, resolvedKeyFormat) : baseRes);
+    }
+    const flightAfterList = this.inflight.get(scopedFlightKey);
+    if (flightAfterList) {
+      const canonical = await flightAfterList;
+      return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
+    }
+
+    let releaseIP: ReleaseFn | null = null;
+    if (!quotaExempt) {
+      let ipSem = this.ipSemaphores.get(clientKey);
+      if (!ipSem) {
+        ipSem = new Semaphore(eff.limits.ipConcurrency, MAX_IP_WAITERS);
+        this.ipSemaphores.set(clientKey, ipSem);
+      }
+      releaseIP = await ipSem.acquire();
+      if (!releaseIP) {
+        return jsonReply(
+          429,
+          { code: 429, msg: "Too many concurrent requests from this client" },
+          { "retry-after": "2" },
+        );
+      }
+    }
+
+    try {
+      const coalesced = this.inflight.get(scopedFlightKey);
+      if (coalesced) {
+        const canonical = await coalesced;
+        return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
+      }
+
+      const releaseGlobal = await this.globalSem.acquire();
+      if (!releaseGlobal) {
+        return jsonReply(
+          429,
+          { code: 429, msg: "Wrapper relay is saturated; retry shortly" },
+          { "retry-after": "2" },
+        );
+      }
+      const coalescedAfterGlobal = this.inflight.get(scopedFlightKey);
+      if (coalescedAfterGlobal) {
+        releaseGlobal(0);
+        const canonical = await coalescedAfterGlobal;
+        return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
+      }
+
+      if (!quotaExempt) {
+        const retryIP = this.checkAndRecordIPQuota(clientKey, eff.limits);
+        if (retryIP > 0) {
+          releaseGlobal(0);
+          return jsonReply(
+            429,
+            { code: 429, msg: "Rate limit exceeded for this client; retry shortly" },
+            { "retry-after": String(retryIP) },
+          );
+        }
+        const retryGlobal = this.checkAndRecordGlobalQuota(eff.limits);
+        if (retryGlobal > 0) {
+          releaseGlobal(0);
+          return jsonReply(
+            429,
+            { code: 429, msg: "Wrapper relay is busy; retry shortly" },
+            { "retry-after": String(retryGlobal) },
+          );
+        }
+      }
+
+      const flight = this.executePoolRequest(
+        sources,
+        candidates,
+        eff,
+        upstreamPath,
+        routeKind,
+        scopedFlightKey,
+        releaseGlobal,
+      );
+      this.inflight.set(scopedFlightKey, flight);
+      try {
+        const canonical = await flight;
+        return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
+      } finally {
+        if (this.inflight.get(scopedFlightKey) === flight) {
+          this.inflight.delete(scopedFlightKey);
+        }
+      }
+    } finally {
+      if (releaseIP) {
+        releaseIP(0);
+        const sem = this.ipSemaphores.get(clientKey);
+        if (sem && !sem.busy) this.ipSemaphores.delete(clientKey);
+      }
+    }
+  }
+
+  private async executePoolRequest(
+    allSources: UnifiedSource[],
+    candidates: UnifiedSource[],
+    eff: EffectiveConfig,
+    upstreamPath: string,
+    routeKind: WrapperRouteKind,
+    scopedFlightKey: string,
+    releaseGlobal: ReleaseFn,
+  ): Promise<RelayResult> {
+    let holdMs = 0;
+    try {
+      if (routeKind === "status") {
+        const res = await this.executeAggregatedStatus(allSources, eff);
+        this.maybeCacheL2(scopedFlightKey, routeKind, res);
+        return res;
+      }
+
+      let lastRes: RelayResult | null = null;
+      for (const source of candidates) {
+        const res =
+          source.kind === "native"
+            ? await this.callNativeSource(source, upstreamPath, routeKind)
+            : await this.callRelaySource(source, upstreamPath, routeKind);
+        lastRes = res;
+
+        if (res.status === 200 || res.status === 400) {
+          this.maybeCacheL2(scopedFlightKey, routeKind, res);
+          return res;
+        }
+      }
+
+      if (lastRes) {
+        this.maybeCacheL2(scopedFlightKey, routeKind, lastRes);
+        return lastRes;
+      }
+      return {
+        status: 503,
+        contentType: "application/json; charset=utf-8",
+        bodyText: JSON.stringify({ code: 503, msg: "No enabled source available" }),
+        extraHeaders: { "x-relay-cache": "MISS" },
+      };
+    } catch (err) {
+      holdMs = this.abandonedHoldMs;
+      return {
+        status: 502,
+        contentType: "application/json; charset=utf-8",
+        bodyText: JSON.stringify({
+          code: 502,
+          msg: err instanceof Error ? err.message : "Wrapper execution error",
+        }),
+        extraHeaders: { "x-relay-cache": "MISS" },
+      };
+    } finally {
+      releaseGlobal(holdMs);
+    }
+  }
+
+  private maybeCacheL2(scopedFlightKey: string, routeKind: WrapperRouteKind, res: RelayResult): void {
+    const { doTTL } = cacheTTLsForKind(routeKind, res.status, res.bodyText);
+    if (doTTL > 0) {
+      const keyFormat = res.extraHeaders["x-relay-key-format"] || "";
+      this.l2.set(
+        scopedFlightKey,
+        {
+          status: res.status,
+          contentType: res.contentType,
+          bodyText: res.bodyText,
+          keyFormat,
+        },
+        doTTL,
+        this.now(),
+      );
+      res.extraHeaders["x-relay-l2-remaining"] = String(doTTL);
+    }
+  }
+
+  private async executeAggregatedStatus(allSources: UnifiedSource[], eff: EffectiveConfig): Promise<RelayResult> {
+    const enabled = allSources.filter((s) => s.enabled);
+    const keyFormats = eff.output.keyFormats;
+
+    if (enabled.length === 1 && enabled[0]!.kind === "relay") {
+      const single = await this.callRelaySource(enabled[0]!, "/status", "status");
+      if (single.status === 200) {
+        single.bodyText = overrideStatusCapabilities(single.bodyText, keyFormats);
+      }
+      return single;
+    }
+
+    if (enabled.length === 0) {
+      return {
+        status: 200,
+        contentType: "application/json; charset=utf-8",
+        bodyText: JSON.stringify({
+          code: 0,
+          msg: "SUCCESS",
+          data: {
+            ready: false,
+            status: false,
+            clientCount: 0,
+            degraded: 0,
+            regions: [],
+            name: "hiro-manager",
+            capabilities: { key: true, keyFormats },
+          },
+        }),
+        extraHeaders: { "x-relay-cache": "MISS", "x-relay-source": "pool" },
+      };
+    }
+
+    const regionSet = new Set<string>();
+    let readyCount = 0;
+    let degradedCount = 0;
+
+    for (const s of enabled) {
+      if (s.kind === "native") {
+        readyCount += 1;
+        for (const r of s.regions) regionSet.add(r);
+      }
+    }
+
+    const relayBridges = enabled.filter((s) => s.kind === "relay");
+    if (relayBridges.length > 0) {
+      const probes = await Promise.all(
+        relayBridges.map(async (bridge) => {
+          if (bridge.regions.length > 0) {
+            return { ok: true, regions: bridge.regions, count: 1 };
+          }
+          const probed = await this.probeRelayBridge(bridge);
+          return {
+            ok: probed.ok,
+            regions: probed.regions,
+            count: probed.clientCount || 1,
+          };
+        }),
+      );
+      for (const p of probes) {
+        if (p.ok) {
+          readyCount += p.count;
+          for (const r of p.regions) regionSet.add(r);
+        } else {
+          degradedCount += 1;
+        }
+      }
+    }
+
+    return {
+      status: 200,
+      contentType: "application/json; charset=utf-8",
+      bodyText: JSON.stringify({
+        code: 0,
+        msg: "SUCCESS",
+        data: {
+          ready: readyCount > 0,
+          status: readyCount > 0,
+          clientCount: readyCount,
+          degraded: degradedCount,
+          regions: [...regionSet],
+          name: "hiro-manager",
+          capabilities: { key: true, keyFormats },
+        },
+      }),
+      extraHeaders: { "x-relay-cache": "MISS", "x-relay-source": "pool" },
+    };
+  }
+
+  private async callNativeSource(
+    source: UnifiedSource,
+    upstreamPath: string,
+    routeKind: WrapperRouteKind,
+  ): Promise<RelayResult> {
+    const res = await this.nativeEngine.executeWrapperRequest(routeKind, upstreamPath, source.id);
+    const extraHeaders: Record<string, string> = {
+      "x-relay-cache": "MISS",
+      "x-relay-source": `native:${source.id}`,
+    };
+    if (res.keyFormat) extraHeaders["x-relay-key-format"] = res.keyFormat;
+    return {
+      status: res.status,
+      contentType: res.contentType,
+      bodyText: res.bodyText,
+      extraHeaders,
+    };
+  }
+
+  private async callRelaySource(
+    source: UnifiedSource,
+    upstreamPath: string,
+    routeKind: WrapperRouteKind,
+  ): Promise<RelayResult> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.upstreamTimeoutMs) as ReturnType<typeof setTimeout> & {
+      unref?: () => void;
+    };
+    timer.unref?.();
+
+    try {
+      const headers: Record<string, string> = { accept: "application/json" };
+      if (source.token) headers.authorization = `Bearer ${source.token}`;
+      const res = await this.fetchImpl(`${source.url}${upstreamPath}`, {
+        method: "GET",
+        headers,
+        signal: controller.signal,
+      });
+      let status = res.status;
+      let bodyText = await res.text();
+      const contentType = res.headers.get("content-type") || "application/json; charset=utf-8";
+      const extraHeaders: Record<string, string> = {
+        "x-relay-cache": "MISS",
+        "x-relay-source": `relay:${source.id}`,
+      };
+      const retryAfter = res.headers.get("retry-after");
+      if (retryAfter) extraHeaders["retry-after"] = retryAfter;
+
+      if (routeKind === "key" || routeKind === "prefetch-key") {
+        const compacted = compactKeyResponse(status, bodyText);
+        status = compacted.status;
+        bodyText = compacted.bodyText;
+        if (compacted.format) extraHeaders["x-relay-key-format"] = compacted.format;
+      }
+
+      return { status, contentType, bodyText, extraHeaders };
+    } catch (error) {
+      const isTimeout = error instanceof Error && error.name === "AbortError";
+      return {
+        status: isTimeout ? 504 : 502,
+        contentType: "application/json; charset=utf-8",
+        bodyText: JSON.stringify({
+          code: isTimeout ? 504 : 502,
+          msg: isTimeout ? "Upstream wrapper timed out" : "Upstream wrapper unavailable",
+        }),
+        extraHeaders: {
+          "x-relay-cache": "MISS",
+          "x-relay-source": `relay:${source.id}`,
+        },
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async probeRelayBridge(bridge: UnifiedSource): Promise<BridgeProbeSummary> {
+    const t0 = this.now();
+    const res = await this.callRelaySource(bridge, "/status", "status");
+    const elapsedMs = Math.max(0, this.now() - t0);
+    const parsed = safeParseJson(res.bodyText) as Record<string, unknown> | null;
+    const data =
+      parsed && typeof parsed === "object" && parsed.code === 0 && parsed.data && typeof parsed.data === "object"
+        ? (parsed.data as Record<string, unknown>)
+        : null;
+    const regions = normalizeRegionsList(data?.regions || []);
+    const caps = data?.capabilities as { keyFormats?: unknown } | undefined;
+    const keyFormats = Array.isArray(caps?.keyFormats) ? caps.keyFormats.map(String) : [];
+    const clientCount =
+      typeof data?.clientCount === "number" ? data.clientCount : regions.length > 0 ? 1 : 0;
+    return {
+      ok: res.status === 200 && Boolean(data),
+      status: res.status,
+      elapsedMs,
+      ready: Boolean(data?.ready ?? data?.status ?? regions.length > 0),
+      regions,
+      keyFormats,
+      clientCount,
+      raw: parsed,
+    };
+  }
+
+  private async handleAdmin(request: Request, path: string): Promise<Response> {
+    const method = request.method.toUpperCase();
+    const readJson = async (): Promise<Record<string, unknown>> => {
+      try {
+        const parsed = await request.json();
+        return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+      } catch {
+        return {};
+      }
+    };
+
+    if (path === "/admin/overview" && method === "GET") {
+      this.sweepIfNeeded();
+      const eff = this.effectiveConfig();
+      const sources = await this.listUnifiedSources(eff);
+      const cache = this.l2.stats(this.now());
+      pruneWindow(this.globalMinute, this.now() - MINUTE_MS);
+      return jsonReply(200, {
+        ok: true,
+        routingStrategy: eff.routingStrategy,
+        cacheEpoch: eff.cacheEpoch,
+        output: eff.output,
+        access: {
+          allowedOrigins: eff.allowedOrigins,
+          enforceOrigin: eff.enforceOrigin,
+        },
+        limits: eff.limits,
+        overrides: {
+          allowedOrigins: eff.stored.allowedOrigins,
+          enforceOrigin: eff.stored.enforceOrigin,
+          ipPerMinute: eff.stored.ipPerMinute,
+          ipPerDay: eff.stored.ipPerDay,
+          ipConcurrency: eff.stored.ipConcurrency,
+          globalConcurrency: eff.stored.globalConcurrency,
+          globalPerMinute: eff.stored.globalPerMinute,
+        },
+        metrics: {
+          cache,
+          activeGlobalInFlight: this.globalSem.active,
+          globalMissLastMinute: this.globalMinute.length,
+          activeClients24h: this.ipDay.size,
+          inflightFlights: this.inflight.size,
+        },
+        sources,
+      });
+    }
+
+    if (path === "/admin/config" && (method === "PUT" || method === "POST")) {
+      const body = await readJson();
+      const prev = this.configStore.load();
+      const allowedKeys: Array<keyof StoredRuntimeConfig> = [
+        "routingStrategy",
+        "defaultSourceId",
+        "outputAes128Cbc",
+        "outputX86Whitebox",
+        "defaultKeyFormat",
+        "allowedOrigins",
+        "enforceOrigin",
+        "ipPerMinute",
+        "ipPerDay",
+        "ipConcurrency",
+        "globalConcurrency",
+        "globalPerMinute",
+      ];
+      const patch: Partial<Record<keyof StoredRuntimeConfig, unknown>> = {};
+      for (const k of allowedKeys) {
+        if (k in body) patch[k] = body[k];
+      }
+      const nextPreview = { ...prev, ...patch };
+      const cacheSensitiveChanged =
+        nextPreview.defaultSourceId !== prev.defaultSourceId ||
+        nextPreview.outputAes128Cbc !== prev.outputAes128Cbc ||
+        nextPreview.outputX86Whitebox !== prev.outputX86Whitebox ||
+        nextPreview.defaultKeyFormat !== prev.defaultKeyFormat;
+      if (cacheSensitiveChanged) patch.cacheEpoch = prev.cacheEpoch + 1;
+
+      this.configStore.save(patch);
+      const eff = this.effectiveConfig();
+      this.syncLimits(eff);
+      return jsonReply(200, {
+        ok: true,
+        routingStrategy: eff.routingStrategy,
+        output: eff.output,
+        cacheEpoch: eff.cacheEpoch,
+        cacheInvalidated: cacheSensitiveChanged,
+      });
+    }
+
+    if (path === "/admin/cache/purge" && method === "POST") {
+      const deleted = this.l2.clear();
+      const next = this.configStore.bumpCacheEpoch();
+      return jsonReply(200, { ok: true, deletedEntries: deleted, cacheEpoch: next.cacheEpoch });
+    }
+
+    if (path === "/admin/sources/default" && method === "POST") {
+      const body = await readJson();
+      const id = String(body.id || "").trim();
+      if (!id) return jsonReply(400, { ok: false, msg: "Missing source id" });
+      const sources = await this.listUnifiedSources();
+      const target = sources.find((s) => s.id === id);
+      if (!target) return jsonReply(404, { ok: false, msg: "Source not found" });
+      if (target.kind === "native") await this.nativeEngine.setDefaultAccount(id);
+      this.configStore.save({ defaultSourceId: id, cacheEpoch: this.configStore.load().cacheEpoch + 1 });
+      return jsonReply(200, { ok: true, defaultSourceId: id });
+    }
+
+    if (path === "/admin/sources/toggle" && method === "POST") {
+      const body = await readJson();
+      const id = String(body.id || "").trim();
+      const enabled = Boolean(body.enabled);
+      if (!id) return jsonReply(400, { ok: false, msg: "Missing source id" });
+
+      if (this.relaySources.get(id)) {
+        this.relaySources.setEnabled(id, enabled);
+        this.configStore.bumpCacheEpoch();
+        return jsonReply(200, { ok: true, id, enabled });
+      }
+      this.sourceMeta.setEnabled(id, enabled);
+      this.configStore.bumpCacheEpoch();
+      return jsonReply(200, { ok: true, id, enabled });
+    }
+
+    if (path === "/admin/relays/save" && method === "POST") {
+      const body = await readJson();
+      try {
+        const regions = normalizeRegionsList(body.regions);
+        const saved = this.relaySources.upsert({
+          id: body.id ? String(body.id).trim() : "",
+          name: String(body.name || ""),
+          url: String(body.url || ""),
+          token: String(body.token || ""),
+          regions,
+          enabled: body.enabled !== undefined ? Boolean(body.enabled) : true,
+        });
+        let probe: BridgeProbeSummary | null = null;
+        if (regions.length === 0 && body.autoProbe !== false) {
+          probe = await this.probeRelayBridge({
+            id: saved.id,
+            kind: "relay",
+            name: saved.name,
+            url: saved.url,
+            token: saved.token,
+            regions: saved.regions,
+            enabled: saved.enabled,
+            isDefault: false,
+          });
+          if (probe.ok && probe.regions.length > 0) {
+            this.relaySources.setRegions(saved.id, probe.regions);
+            saved.regions = probe.regions;
+          }
+        }
+        if (body.setDefault) {
+          this.configStore.save({ defaultSourceId: saved.id, cacheEpoch: this.configStore.load().cacheEpoch + 1 });
+        } else {
+          this.configStore.bumpCacheEpoch();
+        }
+        return jsonReply(200, { ok: true, relay: saved, probe });
+      } catch (err) {
+        return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    if (path === "/admin/relays/probe" && method === "POST") {
+      const body = await readJson();
+      const id = String(body.id || "").trim();
+      const sources = await this.listUnifiedSources();
+      const bridge = sources.find((s) => s.id === id && s.kind === "relay");
+      if (!bridge) return jsonReply(404, { ok: false, msg: "Relay bridge not found" });
+      const probe = await this.probeRelayBridge(bridge);
+      if (probe.ok && probe.regions.length > 0) {
+        this.relaySources.setRegions(bridge.id, probe.regions);
+      }
+      return jsonReply(200, { ok: probe.ok, probe });
+    }
+
+    if (path === "/admin/relays/delete" && method === "POST") {
+      const body = await readJson();
+      const id = String(body.id || "").trim();
+      if (!id) {
+        return jsonReply(400, { ok: false, msg: "Missing relay id" });
+      }
+      this.relaySources.delete(id);
+      const cfg = this.configStore.load();
+      if (cfg.defaultSourceId === id) {
+        this.configStore.save({ defaultSourceId: "", cacheEpoch: cfg.cacheEpoch + 1 });
+      } else {
+        this.configStore.bumpCacheEpoch();
+      }
+      return jsonReply(200, { ok: true });
+    }
+
+    if (path === "/admin/probe" && method === "POST") {
+      const body = await readJson();
+      const endpoint = String(body.endpoint || "/status").trim();
+      const query = new URLSearchParams();
+      for (const k of ["adamId", "uri", "format", "instance", "region", "language", "script"] as const) {
+        if (body[k]) query.set(k, String(body[k]).trim());
+      }
+      if (body.syllable !== undefined && body.syllable !== "") query.set("syllable", String(body.syllable));
+
+      const eff = this.effectiveConfig();
+      const qs = query.toString();
+      const targetUrl = new URL(
+        `https://probe.internal${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}${qs ? `?${qs}` : ""}`,
+      );
+      const route = parseWrapperRoute(targetUrl, eff.output);
+      if (!route.ok) return jsonReply(route.status, { ok: false, status: route.status, msg: route.msg });
+
+      const isKeyRoute = route.kind === "key" || route.kind === "prefetch-key";
+      const bypassCache = Boolean(body.bypassCache);
+      const scopedKey = `e${eff.cacheEpoch}:${route.cacheKey}`;
+      const t0 = this.now();
+
+      if (!bypassCache && !route.instance) {
+        const hit = this.l2.get(scopedKey, t0);
+        if (hit) {
+          const base: RelayResult = {
+            status: hit.status,
+            contentType: hit.contentType,
+            bodyText: hit.bodyText,
+            extraHeaders: { "x-relay-cache": "DO-HIT" },
+          };
+          const rendered = isKeyRoute
+            ? renderKeyResultForFormat(base, route.targetKeyFormat ?? "aes128cbc")
+            : base;
+          return jsonReply(200, {
+            ok: rendered.status >= 200 && rendered.status < 300,
+            cache: "DO-HIT",
+            source: "L2-cache",
+            keyFormat: rendered.extraHeaders["x-relay-key-format"] || "",
+            status: rendered.status,
+            bytes: rendered.bodyText.length,
+            elapsedMs: Math.max(0, this.now() - t0),
+            body: safeParseJson(rendered.bodyText),
+          });
+        }
+      }
+
+      const sources = await this.listUnifiedSources(eff);
+      const candidates = this.selectCandidates(sources, {
+        region: route.region,
+        instance: route.instance,
+        strategy: eff.routingStrategy,
+      });
+      const release = await this.globalSem.acquire();
+      if (!release) return jsonReply(429, { ok: false, msg: "Pool busy" });
+
+      const canonical = await this.executePoolRequest(
+        sources,
+        candidates,
+        eff,
+        route.upstreamPath,
+        route.kind,
+        scopedKey,
+        release,
+      );
+      const finalRes = isKeyRoute
+        ? renderKeyResultForFormat(canonical, route.targetKeyFormat ?? "aes128cbc")
+        : canonical;
+      return jsonReply(200, {
+        ok: finalRes.status >= 200 && finalRes.status < 300,
+        cache: finalRes.extraHeaders["x-relay-cache"] || "MISS",
+        source: finalRes.extraHeaders["x-relay-source"] || "",
+        keyFormat: finalRes.extraHeaders["x-relay-key-format"] || "",
+        status: finalRes.status,
+        bytes: finalRes.bodyText.length,
+        elapsedMs: Math.max(0, this.now() - t0),
+        body: safeParseJson(finalRes.bodyText),
+      });
+    }
+
+    if (path === "/admin/accounts" && method === "GET") {
+      return jsonReply(200, { ok: true, accounts: await this.nativeEngine.listAccounts() });
+    }
+
+    if (path === "/admin/accounts/login" && method === "POST") {
+      const body = await readJson();
+      const result = await this.nativeEngine.loginAccount(body as NativeLoginInput);
+      if (result.ok && result.account) {
+        this.sourceMeta.setEnabled(result.account.id, true);
+        if (body.setDefault) {
+          this.configStore.save({
+            defaultSourceId: result.account.id,
+            cacheEpoch: this.configStore.load().cacheEpoch + 1,
+          });
+        } else {
+          this.configStore.bumpCacheEpoch();
+        }
+      }
+      return jsonReply(result.status || 200, result);
+    }
+
+    if (path === "/admin/accounts/import" && method === "POST") {
+      const body = await readJson();
+      const result = await this.nativeEngine.importAccount(body as NativeImportInput);
+      if (result.ok && result.account) {
+        this.sourceMeta.setEnabled(result.account.id, true);
+        if (body.setDefault) {
+          this.configStore.save({
+            defaultSourceId: result.account.id,
+            cacheEpoch: this.configStore.load().cacheEpoch + 1,
+          });
+        } else {
+          this.configStore.bumpCacheEpoch();
+        }
+      }
+      return jsonReply(result.status || 200, result);
+    }
+
+    if (path === "/admin/accounts/delete" && method === "POST") {
+      const body = await readJson();
+      const id = String(body.id || "").trim();
+      if (!id) return jsonReply(400, { ok: false, msg: "Missing account id" });
+      try {
+        await this.nativeEngine.removeAccount(id);
+        this.sourceMeta.delete(id);
+        const cfg = this.configStore.load();
+        if (cfg.defaultSourceId === id) {
+          this.configStore.save({ defaultSourceId: "", cacheEpoch: cfg.cacheEpoch + 1 });
+        } else {
+          this.configStore.bumpCacheEpoch();
+        }
+        return jsonReply(200, { ok: true });
+      } catch (err) {
+        return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    if (path === "/admin/accounts/check" && method === "POST") {
+      const body = await readJson();
+      try {
+        const result = await this.nativeEngine.checkAccount(String(body.id || ""));
+        return jsonReply(200, { ok: true, ...result });
+      } catch (err) {
+        return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    if (path === "/admin/accounts/export" && method === "POST") {
+      const body = await readJson();
+      try {
+        const exported = await this.nativeEngine.exportAccount(String(body.id || ""));
+        return jsonReply(200, { ok: true, ...exported });
+      } catch (err) {
+        return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    if (path === "/admin/accounts/slots" && method === "POST") {
+      const body = await readJson();
+      try {
+        const slots = await this.nativeEngine.listDeviceSlots(String(body.id || ""));
+        return jsonReply(200, { ok: true, slots });
+      } catch (err) {
+        return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    if (path === "/admin/accounts/slots/remove" && method === "POST") {
+      const body = await readJson();
+      if (!body.guid) return jsonReply(400, { ok: false, msg: "Missing device guid" });
+      try {
+        const slots = await this.nativeEngine.removeDeviceSlot(String(body.id || ""), String(body.guid));
+        return jsonReply(200, { ok: true, slots });
+      } catch (err) {
+        return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    return jsonReply(404, { ok: false, msg: "Unknown admin route" });
+  }
+
+  private checkAndRecordIPQuota(clientKey: string, limits: RateLimitsConfig): number {
+    const now = this.now();
+    const minuteList = this.ipMinute.get(clientKey) || [];
+    pruneWindow(minuteList, now - MINUTE_MS);
+    if (minuteList.length >= limits.ipPerMinute) {
+      return Math.max(1, Math.ceil((minuteList[0]! + MINUTE_MS - now) / 1000));
+    }
+
+    const dayList = this.ipDay.get(clientKey) || [];
+    pruneWindow(dayList, now - DAY_MS);
+    if (dayList.length >= limits.ipPerDay) {
+      return Math.max(1, Math.ceil((dayList[0]! + DAY_MS - now) / 1000));
+    }
+
+    minuteList.push(now);
+    dayList.push(now);
+    this.ipMinute.set(clientKey, minuteList);
+    this.ipDay.set(clientKey, dayList);
+    return 0;
+  }
+
+  private checkAndRecordGlobalQuota(limits: RateLimitsConfig): number {
+    const now = this.now();
+    pruneWindow(this.globalMinute, now - MINUTE_MS);
+    if (this.globalMinute.length >= limits.globalPerMinute) {
+      return Math.max(1, Math.ceil((this.globalMinute[0]! + MINUTE_MS - now) / 1000));
+    }
+    this.globalMinute.push(now);
+    return 0;
+  }
+
+  private sweepIfNeeded(): void {
+    const now = this.now();
+    if (now - this.lastSweepAt < MINUTE_MS) return;
+    this.lastSweepAt = now;
+    for (const [key, list] of this.ipMinute) {
+      pruneWindow(list, now - MINUTE_MS);
+      if (list.length === 0) this.ipMinute.delete(key);
+    }
+    for (const [key, list] of this.ipDay) {
+      pruneWindow(list, now - DAY_MS);
+      if (list.length === 0) this.ipDay.delete(key);
+    }
+    for (const [key, sem] of this.ipSemaphores) {
+      if (!sem.busy) this.ipSemaphores.delete(key);
+    }
+    this.l2.sweep(now);
+  }
+}
+
+export class HiroManager {
+  private readonly coordinator: HiroManagerCoordinator;
+
+  constructor(ctx: { storage?: { sql?: SqlStorageLike } }, env: WorkerEnv) {
+    this.coordinator = new HiroManagerCoordinator(env, { sql: ctx?.storage?.sql ?? null });
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    return this.coordinator.handle(request);
+  }
+}

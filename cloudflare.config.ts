@@ -1,0 +1,35 @@
+import { bindings, defineConfig, exports } from "cf/config";
+import * as entrypoint from "./src/worker.ts" with { type: "cf-worker" };
+
+const name = process.env.HIRO_MANAGER_WORKER || "hiro-manager";
+const domain = process.env.HIRO_MANAGER_DOMAIN || "";
+
+export default defineConfig({
+  worker: {
+    name,
+    entrypoint,
+    compatibilityDate: "2026-11-04",
+    ...(domain ? { domains: [domain], workersDev: false, previewUrls: false } : {}),
+    env: {
+      HIRO_MANAGER: bindings.durableObject({
+        worker: name,
+        exportName: "HiroManager",
+      }),
+      ADMIN_PASSWORD: bindings.secret(),
+      ALLOW_CF_ACCESS: bindings.text(process.env.ALLOW_CF_ACCESS || "false"),
+      ALLOWED_ORIGINS: bindings.text(
+        process.env.ALLOWED_ORIGINS || "https://demo.amdl.dev",
+      ),
+      ENFORCE_ORIGIN: bindings.text(process.env.ENFORCE_ORIGIN || "true"),
+      DO_LOCATION_HINT: bindings.text(process.env.DO_LOCATION_HINT || "wnam"),
+      IP_PER_MINUTE: bindings.text(process.env.IP_PER_MINUTE || "60"),
+      IP_PER_DAY: bindings.text(process.env.IP_PER_DAY || "1000"),
+      IP_CONCURRENCY: bindings.text(process.env.IP_CONCURRENCY || "4"),
+      GLOBAL_CONCURRENCY: bindings.text(process.env.GLOBAL_CONCURRENCY || "12"),
+      GLOBAL_PER_MINUTE: bindings.text(process.env.GLOBAL_PER_MINUTE || "600"),
+    },
+    exports: {
+      HiroManager: exports.durableObject({ storage: "sqlite" }),
+    },
+  },
+});

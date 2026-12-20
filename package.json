@@ -1,0 +1,24 @@
+{
+  "name": "hiro-manager",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker + SQLite Durable Object Apple Music Wrapper Manager (unified native amcore-hiro-ts accounts & remote bridges, dual aes128cbc / x86_64 white-box output).",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "check": "npm run typecheck && npm test",
+    "build": "cf deploy --dry-run",
+    "deploy": "cf deploy"
+  },
+  "dependencies": {
+    "amcore-hiro-ts": "git+https://github.com/SyngUp/amcore-hiro-ts.git#3499ab0de1a79b7737464d607a187f79f55fc2e6"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260405.1",
+    "@types/node": "^22.15.0",
+    "cf": "^1.2.0",
+    "typescript": "^5.8.3",
+    "wrangler": "4.176.0"
+  }
+}
