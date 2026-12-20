@@ -67,7 +67,13 @@ export interface NativeEngineLike {
   checkAccount(selector: string): Promise<{ valid: boolean; subscription: unknown; reason?: string }>;
   listDeviceSlots(selector: string): Promise<DeviceSlotList>;
   removeDeviceSlot(selector: string, guid: string): Promise<DeviceSlotList>;
-  executeWrapperRequest(routeKind: WrapperRouteKind, upstreamPath: string, selector?: string): Promise<NativeWrapperResponse>;
+  getDeveloperToken?(signal?: AbortSignal): Promise<string | null>;
+  executeWrapperRequest(
+    routeKind: WrapperRouteKind,
+    upstreamPath: string,
+    selector?: string,
+    signal?: AbortSignal,
+  ): Promise<NativeWrapperResponse>;
 }
 
 function jsonBody(code: number, msg: string, data?: unknown): string {
@@ -101,7 +107,14 @@ function summarizeAccount(
   };
 }
 
-function mapCoreErrorToHttp(err: unknown, fallbackStatus = 502): number {
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err instanceof Error && (err.name === "AbortError" || /aborted/i.test(err.message))) return true;
+  return false;
+}
+
+function mapCoreErrorToHttp(err: unknown, fallbackStatus = 502, signal?: AbortSignal): number {
+  if (isAbortError(err, signal)) return 504;
   if (err instanceof CoreError) {
     if (err.code === "signIn" || err.code === "sessionExpired" || err.code === "subscriptionRequired") return 503;
     if (err.code === "regionUnavailable" || err.code === "unavailable" || err.status === 404) return 404;
@@ -301,10 +314,27 @@ export class NativeWrapperEngine implements NativeEngineLike {
     return mgr.listDeviceSlots(selector);
   }
 
+  async getDeveloperToken(signal?: AbortSignal): Promise<string | null> {
+    const mgr = await this.manager();
+    const accounts = mgr.listAccounts();
+    if (accounts.length === 0) return null;
+    for (const acc of accounts) {
+      if (signal?.aborted) return null;
+      try {
+        const token = await mgr.client(acc.id).developerToken(false, signal);
+        if (token) return token;
+      } catch {
+        // Try next native account.
+      }
+    }
+    return null;
+  }
+
   async executeWrapperRequest(
     routeKind: WrapperRouteKind,
     upstreamPath: string,
     selector = "",
+    signal?: AbortSignal,
   ): Promise<NativeWrapperResponse> {
     const url = new URL(`https://native.internal${upstreamPath}`);
     const mgr = await this.manager();
@@ -342,7 +372,7 @@ export class NativeWrapperEngine implements NativeEngineLike {
     if (routeKind === "m3u8") {
       const adamId = (url.searchParams.get("adamId") || "").trim();
       try {
-        const res = await mgr.dispatch(adamId, sel ? { selector: sel } : undefined);
+        const res = await mgr.dispatch(adamId, { ...(sel ? { selector: sel } : {}), signal });
         const m3u8 = res.hlsUrl || res.masterUrl || "";
         if (!m3u8) {
           return {
@@ -359,11 +389,14 @@ export class NativeWrapperEngine implements NativeEngineLike {
           keyFormat: "",
         };
       } catch (err) {
-        const status = mapCoreErrorToHttp(err, 502);
+        const status = mapCoreErrorToHttp(err, 502, signal);
         return {
           status,
           contentType: "application/json; charset=utf-8",
-          bodyText: jsonBody(status, err instanceof Error ? err.message : String(err)),
+          bodyText: jsonBody(
+            status,
+            status === 504 ? "Native wrapper timed out" : err instanceof Error ? err.message : String(err),
+          ),
           keyFormat: "",
         };
       }
@@ -373,7 +406,7 @@ export class NativeWrapperEngine implements NativeEngineLike {
       const adamId = (url.searchParams.get("adamId") || "0").trim() || "0";
       const keyUri = (url.searchParams.get("uri") || "").trim();
       try {
-        const fpKey = await mgr.key(adamId, keyUri, sel ? { selector: sel } : undefined);
+        const fpKey = await mgr.key(adamId, keyUri, { ...(sel ? { selector: sel } : {}), signal });
         const compact = formatCompactAesCbc(fpKey.key, fpKey.iv);
         return {
           status: 200,
@@ -382,11 +415,14 @@ export class NativeWrapperEngine implements NativeEngineLike {
           keyFormat: "aes128cbc",
         };
       } catch (err) {
-        const status = mapCoreErrorToHttp(err, 502);
+        const status = mapCoreErrorToHttp(err, 502, signal);
         return {
           status,
           contentType: "application/json; charset=utf-8",
-          bodyText: jsonBody(status, err instanceof Error ? err.message : String(err)),
+          bodyText: jsonBody(
+            status,
+            status === 504 ? "Native wrapper timed out" : err instanceof Error ? err.message : String(err),
+          ),
           keyFormat: "",
         };
       }
@@ -402,15 +438,15 @@ export class NativeWrapperEngine implements NativeEngineLike {
         const client = mgr.client(sel);
         const country = storefrontCountryCode(client.storefront, "us");
         const lang = language || storefrontLanguage(country, "en-US");
-        const tokens = await client.ampTokens();
+        const tokens = await client.ampTokens(false, signal);
         const amp = new AmpApiClient({
           http: this.http,
           language: lang,
-          developerTokenProvider: async (forceRefresh, signal) => ({
-            token: await client.developerToken(forceRefresh, signal),
+          developerTokenProvider: async (forceRefresh, sig) => ({
+            token: await client.developerToken(forceRefresh, sig ?? signal),
           }),
-          onMediaUserTokenRejected: async () => {
-            const refreshed = await client.ampTokens(true);
+          onMediaUserTokenRejected: async (_rejected, sig) => {
+            const refreshed = await client.ampTokens(true, sig ?? signal);
             return refreshed.mediaUserToken;
           },
         });
@@ -418,6 +454,7 @@ export class NativeWrapperEngine implements NativeEngineLike {
           syllable,
           language: lang,
           script,
+          signal,
         });
         if (!ttml) {
           return {
@@ -434,11 +471,14 @@ export class NativeWrapperEngine implements NativeEngineLike {
           keyFormat: "",
         };
       } catch (err) {
-        const status = mapCoreErrorToHttp(err, 502);
+        const status = mapCoreErrorToHttp(err, 502, signal);
         return {
           status,
           contentType: "application/json; charset=utf-8",
-          bodyText: jsonBody(status, err instanceof Error ? err.message : String(err)),
+          bodyText: jsonBody(
+            status,
+            status === 504 ? "Native wrapper timed out" : err instanceof Error ? err.message : String(err),
+          ),
           keyFormat: "",
         };
       }
@@ -457,13 +497,14 @@ export class NativeWrapperEngine implements NativeEngineLike {
     mediaUserToken: string,
     country: string,
     adamId: string,
-    opts: { syllable: boolean; language: string; script: string },
+    opts: { syllable: boolean; language: string; script: string; signal?: AbortSignal },
   ): Promise<string> {
     if (opts.syllable) {
       try {
         return await amp.getSongLyrics(mediaUserToken, country, adamId, {
           language: opts.language,
           script: opts.script || undefined,
+          signal: opts.signal,
         });
       } catch (err) {
         if (err instanceof CoreError && (err.code === "unavailable" || err.status === 404)) {
@@ -483,6 +524,7 @@ export class NativeWrapperEngine implements NativeEngineLike {
           "l[script]": opts.script || undefined,
         },
         mediaUserToken,
+        signal: opts.signal,
       });
       const attrs = doc?.data?.[0]?.attributes;
       return String(attrs?.ttmlLocalizations || attrs?.ttml || "").trim();

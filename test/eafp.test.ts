@@ -496,3 +496,148 @@ test("telemetry persists L1 edge hits, L2 DO hits, origin calls, endpoints, and 
   assert.equal(data.telemetry.endpoints.m3u8, 3);
   assert.equal(data.telemetry.sources[0]?.sharePct, 100);
 });
+
+test("policy fails fast on prefetch key URI paired with a non-zero adamId", () => {
+  const validPrefetch = parseWrapperRoute(
+    new URL("https://x/key?adamId=0&uri=skd%3A%2F%2Fitunes.apple.com%2FP000000000%2Fs1%2Fe1"),
+  );
+  assert.equal(validPrefetch.ok, true);
+  if (validPrefetch.ok) {
+    assert.equal(validPrefetch.kind, "prefetch-key");
+    assert.equal(validPrefetch.quotaExempt, true);
+  }
+
+  const invalidPrefetch = parseWrapperRoute(
+    new URL("https://x/key?adamId=1490256995&uri=skd%3A%2F%2Fitunes.apple.com%2FP000000000%2Fs1%2Fe1"),
+  );
+  assert.equal(invalidPrefetch.ok, false);
+  if (!invalidPrefetch.ok) {
+    assert.equal(invalidPrefetch.status, 400);
+    assert.match(invalidPrefetch.msg, /Invalid key uri for adamId/);
+  }
+
+  const otherUriZero = parseWrapperRoute(new URL("https://x/key?adamId=0&uri=skd%3A%2F%2Fitunes.apple.com%2FP123%2Fs1%2Fe1"));
+  assert.equal(otherUriZero.ok, true);
+});
+
+test("EAFP bounds retry attempts, enforces overall retry budget, and aborts hung native sources", async () => {
+  // 1. 6 relay sources all returning 404 -> bounded to maxRetryAttempts (default 3).
+  const hits: string[] = [];
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        hits.push(u.hostname);
+        return new Response(JSON.stringify({ code: 404, msg: "not found" }), { status: 404 });
+      },
+    },
+  );
+  for (let i = 1; i <= 6; i++) {
+    coordinator.relaySources.upsert({ name: `Node ${i}`, url: `https://n${i}.example`, regions: ["us"] });
+  }
+  const env = makeEnv(coordinator);
+
+  const res404 = await handleFetch(
+    new Request("https://hiro.example/lyrics?adamId=40404", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(res404.status, 404);
+  assert.equal(res404.headers.get("x-relay-attempts"), "3");
+  assert.equal(hits.length, 3);
+
+  // 2. Retry budget stops further attempts once wall-clock budget is exhausted.
+  let fakeNow = 20_000_000;
+  const budgetHits: string[] = [];
+  const budgetCoordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      now: () => fakeNow,
+      maxRetryAttempts: 5,
+      retryBudgetMs: 1_500,
+      fetchImpl: async (input) => {
+        budgetHits.push(new URL(String(input)).hostname);
+        fakeNow += 1_600;
+        return new Response(JSON.stringify({ code: 502, msg: "slow fail" }), { status: 502 });
+      },
+    },
+  );
+  for (let i = 1; i <= 4; i++) {
+    budgetCoordinator.relaySources.upsert({ name: `Slow ${i}`, url: `https://s${i}.example`, regions: ["us"] });
+  }
+  const budgetRes = await handleFetch(
+    new Request("https://hiro.example/m3u8?adamId=5555", { headers: PUBLIC_HEADERS }),
+    makeEnv(budgetCoordinator),
+    null,
+    { cache: null },
+  );
+  assert.equal(budgetRes.status, 502);
+  assert.equal(budgetHits.length, 1);
+
+  // 3. Hung native source receives AbortSignal timeout and fails over to healthy relay.
+  let nativeAborted = false;
+  const hungNativeCoordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      playbackTimeoutMs: 40,
+      retryBudgetMs: 1_500,
+      abandonedHoldMs: 10,
+      nativeEngine: {
+        async listAccounts() {
+          return [
+            {
+              id: "nat-hung",
+              username: "hung@example.com",
+              region: "us",
+              dsid: "99",
+              storefront: "143441-1,29",
+              isDefault: true,
+              hasAmpToken: true,
+              guid: "GUID",
+              subscription: null,
+            },
+          ];
+        },
+        async loginAccount() { return { ok: false, status: 400 }; },
+        async importAccount() { return { ok: false, status: 400 }; },
+        async exportAccount() { return { device: {} as never, session: {} as never }; },
+        async setDefaultAccount() { return []; },
+        async removeAccount() { return []; },
+        async checkAccount() { return { valid: true, subscription: null }; },
+        async listDeviceSlots() { return { slots: [] } as never; },
+        async removeDeviceSlot() { return { slots: [] } as never; },
+        async executeWrapperRequest(_routeKind, _upstreamPath, _selector, signal) {
+          return await new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () => {
+              nativeAborted = true;
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          });
+        },
+      },
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId: "777", m3u8: "https://backup/777.m3u8" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    },
+  );
+  hungNativeCoordinator.relaySources.upsert({ name: "Backup", url: "https://backup.example", regions: ["us"] });
+  hungNativeCoordinator.configStore.save({ defaultSourceId: "nat-hung", routingStrategy: "failover" });
+  const rescueRes = await handleFetch(
+    new Request("https://hiro.example/m3u8?adamId=777", { headers: PUBLIC_HEADERS }),
+    makeEnv(hungNativeCoordinator),
+    null,
+    { cache: null },
+  );
+  assert.equal(rescueRes.status, 200);
+  assert.equal(nativeAborted, true);
+  assert.equal(rescueRes.headers.get("x-relay-failover"), "1");
+});

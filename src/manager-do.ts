@@ -35,10 +35,17 @@ export { parseBridgeUrl };
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
-const DEFAULT_UPSTREAM_TIMEOUT_MS = 25_000;
+const DEFAULT_PLAYBACK_TIMEOUT_MS = 10_000;
+const DEFAULT_OTHER_TIMEOUT_MS = 12_000;
+const DEFAULT_MAX_RETRY_ATTEMPTS = 3;
+const DEFAULT_RETRY_BUDGET_MS = 18_000;
 const DEFAULT_ABANDONED_HOLD_MS = 15_000;
 const MAX_IP_WAITERS = 8;
 const MAX_GLOBAL_WAITERS = 64;
+
+function isPlaybackRoute(routeKind: WrapperRouteKind): boolean {
+  return routeKind === "key" || routeKind === "prefetch-key" || routeKind === "m3u8";
+}
 
 type ReleaseFn = (holdMs?: number) => void;
 
@@ -226,6 +233,10 @@ export interface ManagerCoordinatorOptions {
   fetch?: typeof globalThis.fetch;
   now?: () => number;
   upstreamTimeoutMs?: number;
+  playbackTimeoutMs?: number;
+  otherTimeoutMs?: number;
+  maxRetryAttempts?: number;
+  retryBudgetMs?: number;
   abandonedHoldMs?: number;
   l2Options?: L2CacheOptions;
   stateStore?: StateStore;
@@ -250,7 +261,10 @@ export class HiroManagerCoordinator {
   private readonly env: Partial<WorkerEnv>;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly now: () => number;
-  private readonly upstreamTimeoutMs: number;
+  private readonly playbackTimeoutMs: number;
+  private readonly otherTimeoutMs: number;
+  private readonly maxRetryAttempts: number;
+  private readonly retryBudgetMs: number;
   private readonly abandonedHoldMs: number;
 
   readonly configStore: RuntimeConfigStore;
@@ -275,7 +289,10 @@ export class HiroManagerCoordinator {
     this.env = env || {};
     this.fetchImpl = options.fetchImpl ?? options.fetch ?? ((...args) => globalThis.fetch(...args));
     this.now = options.now ?? (() => Date.now());
-    this.upstreamTimeoutMs = options.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+    this.playbackTimeoutMs = options.playbackTimeoutMs ?? options.upstreamTimeoutMs ?? DEFAULT_PLAYBACK_TIMEOUT_MS;
+    this.otherTimeoutMs = options.otherTimeoutMs ?? options.upstreamTimeoutMs ?? DEFAULT_OTHER_TIMEOUT_MS;
+    this.maxRetryAttempts = Math.max(1, options.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS);
+    this.retryBudgetMs = Math.max(1_000, options.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS);
     this.abandonedHoldMs = options.abandonedHoldMs ?? DEFAULT_ABANDONED_HOLD_MS;
 
     const sql = options.sql ?? null;
@@ -662,8 +679,13 @@ export class HiroManagerCoordinator {
       let attempts = 0;
       let lastRes: RelayResult | null = null;
       let lastPrimaryRes: RelayResult | null = null;
+      const retryDeadline = reqStartMs + this.retryBudgetMs;
 
       for (;;) {
+        if (attempts >= this.maxRetryAttempts) break;
+        const loopNow = this.now();
+        if (attempts > 0 && loopNow >= retryDeadline) break;
+
         const pick = this.eafp.pickNextCandidate(allSources, {
           strategy: eff.routingStrategy,
           routeKind,
@@ -673,7 +695,7 @@ export class HiroManagerCoordinator {
           hasExplicitLanguage,
           preferPrimary,
           tried,
-          now: this.now(),
+          now: loopNow,
         });
         if (!pick) break;
 
@@ -682,13 +704,16 @@ export class HiroManagerCoordinator {
         attempts++;
 
         const t0 = this.now();
+        const baseTimeoutMs = isPlaybackRoute(routeKind) ? this.playbackTimeoutMs : this.otherTimeoutMs;
+        const attemptTimeoutMs =
+          attempts === 1 ? baseTimeoutMs : Math.max(1_000, Math.min(baseTimeoutMs, retryDeadline - t0));
         this.eafp.beginAttempt(source.id, t0);
         let res: RelayResult;
         try {
           res =
             source.kind === "native"
-              ? await this.callNativeSource(source, upstreamPath, routeKind)
-              : await this.callRelaySource(source, upstreamPath, routeKind);
+              ? await this.callNativeSource(source, upstreamPath, routeKind, attemptTimeoutMs)
+              : await this.callRelaySource(source, upstreamPath, routeKind, attemptTimeoutMs);
         } catch (err) {
           res = {
             status: 502,
@@ -926,28 +951,67 @@ export class HiroManagerCoordinator {
     source: UnifiedSource,
     upstreamPath: string,
     routeKind: WrapperRouteKind,
+    timeoutMs: number = isPlaybackRoute(routeKind) ? this.playbackTimeoutMs : this.otherTimeoutMs,
   ): Promise<RelayResult> {
-    const res = await this.nativeEngine.executeWrapperRequest(routeKind, upstreamPath, source.id);
-    const extraHeaders: Record<string, string> = {
-      "x-relay-cache": "MISS",
-      "x-relay-source": `native:${source.id}`,
-    };
-    if (res.keyFormat) extraHeaders["x-relay-key-format"] = res.keyFormat;
-    return {
-      status: res.status,
-      contentType: res.contentType,
-      bodyText: res.bodyText,
-      extraHeaders,
-    };
+    const controller = new AbortController();
+    let timer: (ReturnType<typeof setTimeout> & { unref?: () => void }) | null = null;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        const err = new Error("Native wrapper timed out");
+        err.name = "AbortError";
+        reject(err);
+      }, timeoutMs) as ReturnType<typeof setTimeout> & { unref?: () => void };
+      timer.unref?.();
+    });
+
+    try {
+      const res = await Promise.race([
+        this.nativeEngine.executeWrapperRequest(routeKind, upstreamPath, source.id, controller.signal),
+        timeoutPromise,
+      ]);
+      const extraHeaders: Record<string, string> = {
+        "x-relay-cache": "MISS",
+        "x-relay-source": `native:${source.id}`,
+      };
+      if (res.keyFormat) extraHeaders["x-relay-key-format"] = res.keyFormat;
+      return {
+        status: res.status,
+        contentType: res.contentType,
+        bodyText: res.bodyText,
+        extraHeaders,
+      };
+    } catch (error) {
+      const isTimeout = (error instanceof Error && error.name === "AbortError") || controller.signal.aborted;
+      return {
+        status: isTimeout ? 504 : 502,
+        contentType: "application/json; charset=utf-8",
+        bodyText: JSON.stringify({
+          code: isTimeout ? 504 : 502,
+          msg: isTimeout
+            ? "Native wrapper timed out"
+            : error instanceof Error
+              ? error.message
+              : "Native wrapper unavailable",
+        }),
+        extraHeaders: {
+          "x-relay-cache": "MISS",
+          "x-relay-source": `native:${source.id}`,
+        },
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async callRelaySource(
     source: UnifiedSource,
     upstreamPath: string,
     routeKind: WrapperRouteKind,
+    timeoutMs: number = isPlaybackRoute(routeKind) ? this.playbackTimeoutMs : this.otherTimeoutMs,
   ): Promise<RelayResult> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.upstreamTimeoutMs) as ReturnType<typeof setTimeout> & {
+    const timer = setTimeout(() => controller.abort(), timeoutMs) as ReturnType<typeof setTimeout> & {
       unref?: () => void;
     };
     timer.unref?.();

@@ -223,6 +223,9 @@ export function parseWrapperRoute(
     if (!uri.startsWith("skd://") || uri.length > 256) {
       return { ok: false, status: 400, msg: "Invalid key uri" };
     }
+    if (adamId !== PREFETCH_ADAM_ID && uri === PREFETCH_KEY_URI) {
+      return { ok: false, status: 400, msg: "Invalid key uri for adamId" };
+    }
     const fmtRes = resolveRequestedKeyFormat(format, outputFlags);
     if (!fmtRes.ok) return fmtRes;
 
