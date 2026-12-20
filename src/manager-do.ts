@@ -16,6 +16,7 @@ import {
 import { L2Cache, type L2CacheOptions } from "./l2-cache.ts";
 import { NativeWrapperEngine, type NativeEngineLike, type NativeImportInput, type NativeLoginInput } from "./native-engine.ts";
 import { cacheTTLsForKind, parseBridgeUrl, parseWrapperRoute, type WrapperRouteKind } from "./policy.ts";
+import { TelemetryStore, type EdgeHitBatchItem, type TelemetryRange } from "./telemetry.ts";
 import { compactKeyResponse } from "./transform.ts";
 import type {
   EffectiveConfig,
@@ -258,6 +259,7 @@ export class HiroManagerCoordinator {
   readonly sourceMeta: SourceMetaStore;
   readonly l2: L2Cache;
   readonly eafp: EafpPoolTracker;
+  readonly telemetry: TelemetryStore;
   readonly workersHttp: WorkersHttpClient;
   readonly nativeEngine: NativeEngineLike;
 
@@ -283,6 +285,7 @@ export class HiroManagerCoordinator {
     this.sourceMeta = new SourceMetaStore(sql);
     this.l2 = new L2Cache(sql, options.l2Options);
     this.eafp = new EafpPoolTracker();
+    this.telemetry = new TelemetryStore(sql);
 
     this.workersHttp =
       options.workersHttp ??
@@ -358,18 +361,20 @@ export class HiroManagerCoordinator {
     const now = this.now();
     for (const s of sources) {
       s.isDefault = Boolean(defId && s.id === defId);
+      s.limits = this.sourceMeta.getLimits(s.id);
       s.health = this.eafp.getHealthView(s.id, now);
     }
     return sources;
   }
 
-  private async buildOverviewPayload(): Promise<Record<string, unknown>> {
+  private async buildOverviewPayload(range: TelemetryRange = "24h"): Promise<Record<string, unknown>> {
     this.sweepIfNeeded();
     const eff = this.effectiveConfig();
     const sources = await this.listUnifiedSources(eff);
     const now = this.now();
     const cache = this.l2.stats(now);
     pruneWindow(this.globalMinute, now - MINUTE_MS);
+    const telemetry = this.telemetry.query(range, now);
     return {
       ok: true,
       routingStrategy: eff.routingStrategy,
@@ -396,6 +401,7 @@ export class HiroManagerCoordinator {
         activeClients24h: this.ipDay.size,
         inflightFlights: this.inflight.size,
       },
+      telemetry,
       sources,
     };
   }
@@ -405,8 +411,24 @@ export class HiroManagerCoordinator {
     const path = url.pathname;
     if (path === "/relay") return this.handleRelay(request);
     if (path === "/meta") return this.handleEdgeMeta();
+    if (path === "/metrics/edge") return this.handleEdgeMetricsBatch(request);
     if (path.startsWith("/admin/")) return this.handleAdmin(request, path);
     return jsonReply(404, { code: 404, msg: "Not found" });
+  }
+
+  private async handleEdgeMetricsBatch(request: Request): Promise<Response> {
+    if (request.method.toUpperCase() !== "POST") {
+      return jsonReply(405, { ok: false, msg: "Method not allowed" });
+    }
+    try {
+      const body = (await request.json()) as { items?: EdgeHitBatchItem[] };
+      if (Array.isArray(body?.items)) {
+        this.telemetry.recordEdgeBatch(body.items, this.now());
+      }
+      return jsonReply(200, { ok: true });
+    } catch {
+      return jsonReply(400, { ok: false, msg: "Invalid metrics batch" });
+    }
   }
 
   private handleEdgeMeta(): Response {
@@ -458,6 +480,7 @@ export class HiroManagerCoordinator {
 
     const l2Hit = this.l2.get(scopedFlightKey, this.now());
     if (l2Hit) {
+      this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "do-hit" });
       const baseRes: RelayResult = {
         status: l2Hit.status,
         contentType: l2Hit.contentType,
@@ -473,6 +496,7 @@ export class HiroManagerCoordinator {
 
     const existingFlight = this.inflight.get(scopedFlightKey);
     if (existingFlight) {
+      this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "coalesced" });
       const canonical = await existingFlight;
       return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
     }
@@ -488,6 +512,7 @@ export class HiroManagerCoordinator {
     // Re-check L2 & in-flight after async source listing so simultaneous arrivals coalesce before spending quota.
     const l2AfterList = this.l2.get(scopedFlightKey, this.now());
     if (l2AfterList) {
+      this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "do-hit" });
       const baseRes: RelayResult = {
         status: l2AfterList.status,
         contentType: l2AfterList.contentType,
@@ -502,6 +527,7 @@ export class HiroManagerCoordinator {
     }
     const flightAfterList = this.inflight.get(scopedFlightKey);
     if (flightAfterList) {
+      this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "coalesced" });
       const canonical = await flightAfterList;
       return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
     }
@@ -526,6 +552,7 @@ export class HiroManagerCoordinator {
     try {
       const coalesced = this.inflight.get(scopedFlightKey);
       if (coalesced) {
+        this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "coalesced" });
         const canonical = await coalesced;
         return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
       }
@@ -541,6 +568,7 @@ export class HiroManagerCoordinator {
       const coalescedAfterGlobal = this.inflight.get(scopedFlightKey);
       if (coalescedAfterGlobal) {
         releaseGlobal(0);
+        this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "coalesced" });
         const canonical = await coalescedAfterGlobal;
         return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
       }
@@ -603,9 +631,16 @@ export class HiroManagerCoordinator {
     opts: { region?: string; instance?: string; skipL2Write?: boolean } = {},
   ): Promise<RelayResult> {
     let holdMs = 0;
+    const reqStartMs = this.now();
     try {
       if (routeKind === "status") {
         const res = await this.executeAggregatedStatus(allSources, eff);
+        this.telemetry.recordEvent({
+          nowMs: this.now(),
+          routeKind,
+          kind: res.status === 200 ? "origin-ok" : "origin-err",
+          latencyMs: this.now() - reqStartMs,
+        });
         if (!opts.skipL2Write) this.maybeCacheL2(scopedFlightKey, routeKind, res);
         return res;
       }
@@ -646,8 +681,8 @@ export class HiroManagerCoordinator {
         tried.add(source.id);
         attempts++;
 
-        this.eafp.beginAttempt(source.id);
         const t0 = this.now();
+        this.eafp.beginAttempt(source.id, t0);
         let res: RelayResult;
         try {
           res =
@@ -671,7 +706,8 @@ export class HiroManagerCoordinator {
           this.eafp.endAttempt(source.id);
         }
 
-        const latencyMs = Math.max(0, this.now() - t0);
+        const nowAfter = this.now();
+        const latencyMs = Math.max(0, nowAfter - t0);
         const outcome = classifyRelayOutcome(res, source.kind);
         if (outcome.shouldHoldGlobalSlot) {
           holdMs = this.abandonedHoldMs;
@@ -683,7 +719,14 @@ export class HiroManagerCoordinator {
           targetRegion,
           isPeer,
           latencyMs,
-          now: this.now(),
+          now: nowAfter,
+        });
+        this.telemetry.recordSourceOutcome({
+          sourceId: source.id,
+          ok: outcome.kind === "success",
+          failoverRescue: attempts > 1,
+          latencyMs,
+          nowMs: nowAfter,
         });
 
         res.extraHeaders["x-relay-attempts"] = String(attempts);
@@ -695,6 +738,13 @@ export class HiroManagerCoordinator {
         if (!isPeer) lastPrimaryRes = res;
 
         if (outcome.kind === "success" || outcome.kind === "client-error") {
+          this.telemetry.recordEvent({
+            nowMs: nowAfter,
+            routeKind,
+            kind: outcome.kind === "success" ? "origin-ok" : "origin-err",
+            failover: attempts > 1,
+            latencyMs: nowAfter - reqStartMs,
+          });
           if (!opts.skipL2Write) this.maybeCacheL2(scopedFlightKey, routeKind, res);
           return res;
         }
@@ -703,8 +753,35 @@ export class HiroManagerCoordinator {
         }
       }
 
+      // If no candidate could run because remaining eligible sources hit their per-source limits, return 429!
+      const throttledRetry = this.eafp.minThrottleRetryAfter(allSources, tried, this.now(), targetInstance);
+      if (!lastRes && throttledRetry > 0) {
+        this.telemetry.recordEvent({
+          nowMs: this.now(),
+          routeKind,
+          kind: "origin-err",
+          latencyMs: this.now() - reqStartMs,
+        });
+        return {
+          status: 429,
+          contentType: "application/json; charset=utf-8",
+          bodyText: JSON.stringify({ code: 429, msg: "Per-source rate limit reached; retry shortly" }),
+          extraHeaders: {
+            "x-relay-cache": "MISS",
+            "retry-after": String(throttledRetry),
+          },
+        };
+      }
+
       const finalRes = lastPrimaryRes ?? lastRes;
       if (finalRes) {
+        this.telemetry.recordEvent({
+          nowMs: this.now(),
+          routeKind,
+          kind: "origin-err",
+          failover: attempts > 1,
+          latencyMs: this.now() - reqStartMs,
+        });
         if (!opts.skipL2Write) this.maybeCacheL2(scopedFlightKey, routeKind, finalRes);
         return finalRes;
       }
@@ -958,7 +1035,16 @@ export class HiroManagerCoordinator {
     };
 
     if (path === "/admin/overview" && method === "GET") {
-      return jsonReply(200, await this.buildOverviewPayload());
+      const rangeRaw = new URL(request.url).searchParams.get("range") || "24h";
+      const range: TelemetryRange = rangeRaw === "1h" || rangeRaw === "7d" ? rangeRaw : "24h";
+      return jsonReply(200, await this.buildOverviewPayload(range));
+    }
+
+    if (path === "/admin/metrics" && method === "GET") {
+      this.sweepIfNeeded();
+      const rangeRaw = new URL(request.url).searchParams.get("range") || "24h";
+      const range: TelemetryRange = rangeRaw === "1h" || rangeRaw === "7d" ? rangeRaw : "24h";
+      return jsonReply(200, { ok: true, telemetry: this.telemetry.query(range, this.now()) });
     }
 
     if (path === "/admin/config" && (method === "PUT" || method === "POST")) {
@@ -1055,6 +1141,22 @@ export class HiroManagerCoordinator {
       return jsonReply(200, { ok: true, id: id || null, overview });
     }
 
+    if (path === "/admin/sources/limits" && method === "POST") {
+      const body = await readJson();
+      const id = String(body.id || "").trim();
+      if (!id) return jsonReply(400, { ok: false, msg: "Missing source id" });
+      const sources = await this.listUnifiedSources();
+      if (!sources.some((s) => s.id === id)) {
+        return jsonReply(404, { ok: false, msg: "Source not found" });
+      }
+      const limits = this.sourceMeta.setLimits(id, {
+        maxPerMinute: body.maxPerMinute,
+        maxConcurrency: body.maxConcurrency,
+      });
+      const overview = await this.buildOverviewPayload();
+      return jsonReply(200, { ok: true, id, limits, overview });
+    }
+
     if (path === "/admin/relays/save" && method === "POST") {
       const body = await readJson();
       try {
@@ -1121,7 +1223,9 @@ export class HiroManagerCoordinator {
         return jsonReply(400, { ok: false, msg: "Missing relay id" });
       }
       this.relaySources.delete(id);
+      this.sourceMeta.delete(id);
       this.eafp.resetSource(id);
+      this.telemetry.deleteSource(id);
       const cfg = this.configStore.load();
       if (cfg.defaultSourceId === id) {
         this.configStore.save({ defaultSourceId: "", cacheEpoch: cfg.cacheEpoch + 1 });
@@ -1263,6 +1367,7 @@ export class HiroManagerCoordinator {
         await this.nativeEngine.removeAccount(id);
         this.sourceMeta.delete(id);
         this.eafp.resetSource(id);
+        this.telemetry.deleteSource(id);
         const cfg = this.configStore.load();
         if (cfg.defaultSourceId === id) {
           this.configStore.save({ defaultSourceId: "", cacheEpoch: cfg.cacheEpoch + 1 });
@@ -1366,6 +1471,7 @@ export class HiroManagerCoordinator {
       if (!sem.busy) this.ipSemaphores.delete(key);
     }
     this.eafp.prune(now);
+    this.telemetry.sweep(now);
     this.l2.sweep(now);
   }
 }

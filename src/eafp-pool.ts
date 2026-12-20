@@ -1,6 +1,7 @@
 import type { WrapperRouteKind } from "./policy.ts";
 import type { RelayResult, RoutingStrategy, SourceHealthStatus, SourceHealthView, SourceKind, UnifiedSource } from "./types.ts";
 
+const MINUTE_MS = 60_000;
 const BASE_TRANSIENT_COOLDOWN_MS = 10_000;
 const MAX_TRANSIENT_COOLDOWN_MS = 120_000;
 const AUTH_DEGRADED_COOLDOWN_MS = 60_000;
@@ -162,6 +163,7 @@ export function extractResourceKey(routeKind: WrapperRouteKind, upstreamPath: st
  */
 export class EafpPoolTracker {
   private readonly records = new Map<string, SourceHealthRecord>();
+  private readonly sourceMinute = new Map<string, number[]>();
   private readonly resourceDenies = new Map<string, number>();
   private readonly blindSuspends = new Map<string, number>();
   private rrCursor = 0;
@@ -184,12 +186,45 @@ export class EafpPoolTracker {
     return rec;
   }
 
+  private pruneSourceMinute(sourceId: string, now: number): number[] {
+    const list = this.sourceMinute.get(sourceId);
+    if (!list || list.length === 0) return [];
+    const cutoff = now - MINUTE_MS;
+    let i = 0;
+    while (i < list.length && list[i]! <= cutoff) i++;
+    if (i > 0) list.splice(0, i);
+    if (list.length === 0) this.sourceMinute.delete(sourceId);
+    return list;
+  }
+
+  /**
+   * Returns 0 if the source is within its configured per-source rate & concurrency limits,
+   * otherwise returns the Retry-After wait duration in seconds (>= 1).
+   */
+  sourceThrottleRetrySec(source: UnifiedSource, now: number): number {
+    const lim = source.limits;
+    if (!lim) return 0;
+    const rec = this.records.get(source.id);
+    if (lim.maxConcurrency !== null && (rec?.inFlight ?? 0) >= lim.maxConcurrency) {
+      return 2;
+    }
+    if (lim.maxPerMinute !== null) {
+      const list = this.pruneSourceMinute(source.id, now);
+      if (list.length >= lim.maxPerMinute) {
+        return Math.max(1, Math.ceil((list[0]! + MINUTE_MS - now) / 1000));
+      }
+    }
+    return 0;
+  }
+
   getHealthView(sourceId: string, now: number): SourceHealthView {
     const rec = this.records.get(sourceId);
+    const rpmUsed = this.pruneSourceMinute(sourceId, now).length;
     if (!rec) {
       return {
         status: "healthy",
         inFlight: 0,
+        rpmUsed,
         okCount: 0,
         failCount: 0,
         consecutiveFailures: 0,
@@ -206,6 +241,7 @@ export class EafpPoolTracker {
     return {
       status,
       inFlight: rec.inFlight,
+      rpmUsed,
       okCount: rec.okCount,
       failCount: rec.failCount,
       consecutiveFailures: rec.consecutiveFailures,
@@ -225,9 +261,12 @@ export class EafpPoolTracker {
     return Boolean(rec && rec.cooldownUntil > now);
   }
 
-  beginAttempt(sourceId: string): void {
+  beginAttempt(sourceId: string, now = Date.now()): void {
     const rec = this.ensureRecord(sourceId);
     rec.inFlight++;
+    const list = this.pruneSourceMinute(sourceId, now);
+    list.push(now);
+    this.sourceMinute.set(sourceId, list);
   }
 
   endAttempt(sourceId: string): void {
@@ -376,15 +415,36 @@ export class EafpPoolTracker {
     for (const [k, exp] of this.blindSuspends) {
       if (exp <= now) this.blindSuspends.delete(k);
     }
+    for (const id of [...this.sourceMinute.keys()]) {
+      this.pruneSourceMinute(id, now);
+    }
     if (activeSourceIds) {
       for (const id of this.records.keys()) {
         if (!activeSourceIds.has(id)) this.records.delete(id);
       }
+      for (const id of this.sourceMinute.keys()) {
+        if (!activeSourceIds.has(id)) this.sourceMinute.delete(id);
+      }
     }
   }
 
+  minThrottleRetryAfter(sources: UnifiedSource[], tried: ReadonlySet<string>, now: number, instance = ""): number {
+    let minRetry = 0;
+    for (const s of sources) {
+      if (!s.enabled || tried.has(s.id)) continue;
+      if (instance && s.id !== instance) continue;
+      const retry = this.sourceThrottleRetrySec(s, now);
+      if (retry > 0 && (minRetry === 0 || retry < minRetry)) {
+        minRetry = retry;
+      }
+    }
+    return minRetry;
+  }
+
   pickNextCandidate(sources: UnifiedSource[], opts: SelectCandidateOptions): CandidatePick | null {
-    const enabled = sources.filter((s) => s.enabled && !opts.tried.has(s.id));
+    const enabled = sources.filter(
+      (s) => s.enabled && !opts.tried.has(s.id) && this.sourceThrottleRetrySec(s, opts.now) === 0,
+    );
     if (enabled.length === 0) return null;
 
     if (opts.instance) {

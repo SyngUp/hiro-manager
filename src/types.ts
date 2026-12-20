@@ -3,9 +3,15 @@ export type SourceKind = "native" | "relay";
 export type RoutingStrategy = "round-robin" | "failover";
 export type SourceHealthStatus = "healthy" | "cooldown" | "degraded";
 
+export interface SourceRateLimit {
+  maxPerMinute: number | null;
+  maxConcurrency: number | null;
+}
+
 export interface SourceHealthView {
   status: SourceHealthStatus;
   inFlight: number;
+  rpmUsed: number;
   okCount: number;
   failCount: number;
   consecutiveFailures: number;
@@ -141,6 +147,7 @@ export interface UnifiedSource {
   url?: string;
   hasToken?: boolean;
   token?: string;
+  limits?: SourceRateLimit;
   health?: SourceHealthView;
 }
 

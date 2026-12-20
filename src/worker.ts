@@ -15,6 +15,7 @@ import {
   normalizeClientKey,
   parseWrapperRoute,
   type ParsedWrapperRoute,
+  type WrapperRouteKind,
 } from "./policy.ts";
 import type {
   CacheLike,
@@ -29,10 +30,66 @@ export { HiroManager };
 
 const DO_SINGLETON_NAME = "global-us-hiro-manager";
 const EDGE_META_TTL_MS = 10_000;
+const EDGE_HIT_FLUSH_INTERVAL_MS = 30_000;
+const EDGE_HIT_FLUSH_THRESHOLD = 20;
 
 const edgeMetaByBinding = new WeakMap<DurableObjectNamespaceLike, { value: EdgeMeta; expiresAt: number }>();
 const edgeMetaFlightByBinding = new WeakMap<DurableObjectNamespaceLike, Promise<EdgeMeta | null>>();
 const edgeMetaGenByBinding = new WeakMap<DurableObjectNamespaceLike, number>();
+const edgeHitsByBinding = new WeakMap<
+  DurableObjectNamespaceLike,
+  { counts: Map<WrapperRouteKind, number>; total: number; lastFlushAt: number }
+>();
+
+function recordEdgeHitInIsolate(
+  env: WorkerEnv,
+  routeKind: WrapperRouteKind,
+  ctx?: ExecutionContextLike | null,
+): void {
+  const ns = env.HIRO_MANAGER;
+  if (!ns) return;
+  let buf = edgeHitsByBinding.get(ns);
+  if (!buf) {
+    buf = { counts: new Map(), total: 0, lastFlushAt: Date.now() };
+    edgeHitsByBinding.set(ns, buf);
+  }
+  buf.counts.set(routeKind, (buf.counts.get(routeKind) ?? 0) + 1);
+  buf.total += 1;
+
+  const now = Date.now();
+  if (buf.total >= EDGE_HIT_FLUSH_THRESHOLD || now - buf.lastFlushAt >= EDGE_HIT_FLUSH_INTERVAL_MS) {
+    const flush = flushEdgeHitsToDo(env);
+    if (ctx?.waitUntil) ctx.waitUntil(flush);
+    else void flush;
+  }
+}
+
+async function flushEdgeHitsToDo(env: WorkerEnv): Promise<void> {
+  const ns = env.HIRO_MANAGER;
+  if (!ns) return;
+  const buf = edgeHitsByBinding.get(ns);
+  if (!buf || buf.total === 0) return;
+
+  const items: Array<{ routeKind: WrapperRouteKind; count: number }> = [];
+  for (const [routeKind, count] of buf.counts) {
+    if (count > 0) items.push({ routeKind, count });
+  }
+  buf.counts.clear();
+  buf.total = 0;
+  buf.lastFlushAt = Date.now();
+  if (items.length === 0) return;
+
+  try {
+    const stub = getDoStub(env);
+    await stub.fetch("https://hiro-manager.internal/metrics/edge", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items }),
+    });
+  } catch {
+    // Telemetry flush is best-effort.
+  }
+}
 
 function getDoStub(env: WorkerEnv): DurableObjectStubLike {
   const locationHint = String(env.DO_LOCATION_HINT || "wnam").trim() || "wnam";
@@ -214,6 +271,9 @@ async function handleAdminRoutes(request: Request, env: WorkerEnv, url: URL): Pr
   if (!env.HIRO_MANAGER) return adminJson(503, { ok: false, msg: "HiroManager DO binding missing" });
 
   const doPath = path.replace(/^\/_admin/, "/admin");
+  if (method === "GET" && (doPath === "/admin/overview" || doPath === "/admin/metrics")) {
+    await flushEdgeHitsToDo(env);
+  }
   const stub = getDoStub(env);
   const init: RequestInit = {
     method,
@@ -306,6 +366,7 @@ export async function handleFetch(
   if (cache) {
     const cached = await cache.match(cacheRequest);
     if (cached) {
+      recordEdgeHitInIsolate(env, route.kind, ctx);
       const bodyText = method === "HEAD" ? null : await cached.text();
       const extraHeaders: Record<string, string> = {};
       const keyFmt = cached.headers.get("x-relay-key-format");

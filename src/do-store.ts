@@ -5,6 +5,7 @@ import type {
   KeyFormat,
   RelaySourceRecord,
   RoutingStrategy,
+  SourceRateLimit,
   SqlStorageLike,
   StoredRuntimeConfig,
   WorkerEnv,
@@ -384,7 +385,7 @@ export class RelaySourceStore {
 
 export class SourceMetaStore {
   private readonly sql: SqlStorageLike | null;
-  private readonly mem = new Map<string, boolean>();
+  private readonly mem = new Map<string, { enabled: boolean; maxPerMinute: number | null; maxConcurrency: number | null }>();
 
   constructor(sql: SqlStorageLike | null = null) {
     this.sql = sql;
@@ -393,29 +394,83 @@ export class SourceMetaStore {
         CREATE TABLE IF NOT EXISTS source_meta (
           id TEXT PRIMARY KEY,
           enabled INTEGER NOT NULL DEFAULT 1,
+          max_per_minute INTEGER,
+          max_concurrency INTEGER,
           updated_at INTEGER NOT NULL
         )
       `);
+      // Safe idempotent migration for existing DO SQLite tables created before per-source limits.
+      try {
+        this.sql.exec("ALTER TABLE source_meta ADD COLUMN max_per_minute INTEGER");
+      } catch {
+        // Column already exists.
+      }
+      try {
+        this.sql.exec("ALTER TABLE source_meta ADD COLUMN max_concurrency INTEGER");
+      } catch {
+        // Column already exists.
+      }
     }
+  }
+
+  private getRow(id: string): { enabled: boolean; maxPerMinute: number | null; maxConcurrency: number | null } {
+    if (!this.sql) {
+      return this.mem.get(id) ?? { enabled: true, maxPerMinute: null, maxConcurrency: null };
+    }
+    for (const row of this.sql.exec(
+      "SELECT enabled, max_per_minute, max_concurrency FROM source_meta WHERE id = ?",
+      id,
+    )) {
+      return {
+        enabled: Number(row.enabled) !== 0,
+        maxPerMinute: parseOptionalPosInt(row.max_per_minute),
+        maxConcurrency: parseOptionalPosInt(row.max_concurrency),
+      };
+    }
+    return { enabled: true, maxPerMinute: null, maxConcurrency: null };
   }
 
   isEnabled(id: string): boolean {
-    if (!this.sql) return this.mem.has(id) ? Boolean(this.mem.get(id)) : true;
-    for (const row of this.sql.exec("SELECT enabled FROM source_meta WHERE id = ?", id)) {
-      return Number(row.enabled) !== 0;
-    }
-    return true;
+    return this.getRow(id).enabled;
+  }
+
+  getLimits(id: string): SourceRateLimit {
+    const row = this.getRow(id);
+    return { maxPerMinute: row.maxPerMinute, maxConcurrency: row.maxConcurrency };
   }
 
   setEnabled(id: string, enabled: boolean): void {
+    const cur = this.getRow(id);
+    this.writeRow(id, enabled, cur.maxPerMinute, cur.maxConcurrency);
+  }
+
+  setLimits(id: string, limits: { maxPerMinute?: unknown; maxConcurrency?: unknown }): SourceRateLimit {
+    const cur = this.getRow(id);
+    const maxPerMinute =
+      "maxPerMinute" in limits ? parseOptionalPosInt(limits.maxPerMinute) : cur.maxPerMinute;
+    const maxConcurrency =
+      "maxConcurrency" in limits ? parseOptionalPosInt(limits.maxConcurrency) : cur.maxConcurrency;
+    this.writeRow(id, cur.enabled, maxPerMinute, maxConcurrency);
+    return { maxPerMinute, maxConcurrency };
+  }
+
+  private writeRow(
+    id: string,
+    enabled: boolean,
+    maxPerMinute: number | null,
+    maxConcurrency: number | null,
+  ): void {
     if (!this.sql) {
-      this.mem.set(id, enabled);
+      this.mem.set(id, { enabled, maxPerMinute, maxConcurrency });
       return;
     }
     this.sql.exec(
-      "INSERT OR REPLACE INTO source_meta (id, enabled, updated_at) VALUES (?, ?, ?)",
+      `INSERT OR REPLACE INTO source_meta (id, enabled, max_per_minute, max_concurrency, updated_at)
+       VALUES (?, ?, ?, ?, ?)`,
       id,
       enabled ? 1 : 0,
+      maxPerMinute,
+      maxConcurrency,
       Date.now(),
     );
   }

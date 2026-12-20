@@ -376,3 +376,123 @@ test("bugfixes: lyrics syllable=false preserved, relay token clearing works, pro
   });
   assert.equal(pickAfterCnReset?.source.id, "s-jp");
 });
+
+test("per-source rate limits spill over via EAFP and return 429 when all sources are saturated", async () => {
+  let now = 8_000_000;
+  const hits: string[] = [];
+
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      now: () => now,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        hits.push(u.hostname);
+        const adamId = u.searchParams.get("adamId") || "1";
+        return new Response(
+          JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId, m3u8: `https://${u.hostname}/${adamId}.m3u8` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    },
+  );
+  const a = coordinator.relaySources.upsert({ name: "Node A", url: "https://a.example", regions: ["us"] });
+  const b = coordinator.relaySources.upsert({ name: "Node B", url: "https://b.example", regions: ["us"] });
+  coordinator.configStore.save({ defaultSourceId: a.id, routingStrategy: "failover" });
+  const env = makeEnv(coordinator);
+
+  // Set per-source limit: Node A max 1 req/min, Node B max 1 req/min.
+  const limA = await handleFetch(
+    new Request("https://hiro.example/_admin/sources/limits", {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ id: a.id, maxPerMinute: 1, maxConcurrency: 2 }),
+    }),
+    env,
+  );
+  assert.equal(limA.status, 200);
+  const limB = await handleFetch(
+    new Request("https://hiro.example/_admin/sources/limits", {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ id: b.id, maxPerMinute: 1, maxConcurrency: null }),
+    }),
+    env,
+  );
+  assert.equal(limB.status, 200);
+
+  // 1st request -> hits primary A.
+  const r1 = await handleFetch(new Request("https://hiro.example/m3u8?adamId=201", { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+  assert.equal(r1.status, 200);
+  // 2nd request -> A is throttled, spills over seamlessly to B!
+  const r2 = await handleFetch(new Request("https://hiro.example/m3u8?adamId=202", { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+  assert.equal(r2.status, 200);
+  assert.deepEqual(hits, ["a.example", "b.example"]);
+
+  // 3rd request -> BOTH A and B hit per-source 1/min limit -> returns 429 with Retry-After!
+  const r3 = await handleFetch(new Request("https://hiro.example/m3u8?adamId=203", { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+  assert.equal(r3.status, 429);
+  assert.ok(Number(r3.headers.get("retry-after")) >= 1);
+
+  // Advance clock 61s -> window resets, requests succeed again.
+  now += 61_000;
+  const r4 = await handleFetch(new Request("https://hiro.example/m3u8?adamId=204", { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+  assert.equal(r4.status, 200);
+});
+
+test("telemetry persists L1 edge hits, L2 DO hits, origin calls, endpoints, and source shares", async () => {
+  const now = 1_760_000_000_000;
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      now: () => now,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        const adamId = u.searchParams.get("adamId") || "1";
+        return new Response(
+          JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId, m3u8: `https://cdn/${adamId}.m3u8` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    },
+  );
+  coordinator.relaySources.upsert({ name: "Tokyo Node", url: "https://jp.example", regions: ["jp"] });
+  const env = makeEnv(coordinator);
+  const store = new Map<string, Response>();
+  const cache = {
+    async match(req: Request) { const h = store.get(req.url); return h ? h.clone() : undefined; },
+    async put(req: Request, res: Response) { store.set(req.url, res.clone()); },
+  };
+
+  // 1 origin miss -> populates L2 & L1; 1 L1 edge hit; 1 L2 DO hit (cache: null).
+  await handleFetch(new Request("https://hiro.example/m3u8?adamId=301", { headers: PUBLIC_HEADERS }), env, null, { cache });
+  await handleFetch(new Request("https://hiro.example/m3u8?adamId=301", { headers: PUBLIC_HEADERS }), env, null, { cache });
+  await handleFetch(new Request("https://hiro.example/m3u8?adamId=301", { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+
+  // GET /_admin/metrics flushes pending isolate L1 edge hits and returns real totals.
+  const metricsRes = await handleFetch(
+    new Request("https://hiro.example/_admin/metrics?range=24h", { headers: ADMIN_HEADERS }),
+    env,
+  );
+  assert.equal(metricsRes.status, 200);
+  const data = (await metricsRes.json()) as {
+    ok: boolean;
+    telemetry: {
+      totalRequests: number;
+      edgeHits: number;
+      doHits: number;
+      originOk: number;
+      endpoints: { m3u8: number };
+      sources: Array<{ requests: number; sharePct: number }>;
+    };
+  };
+  assert.equal(data.ok, true);
+  assert.equal(data.telemetry.totalRequests, 3);
+  assert.equal(data.telemetry.edgeHits, 1);
+  assert.equal(data.telemetry.doHits, 1);
+  assert.equal(data.telemetry.originOk, 1);
+  assert.equal(data.telemetry.endpoints.m3u8, 3);
+  assert.equal(data.telemetry.sources[0]?.sharePct, 100);
+});
