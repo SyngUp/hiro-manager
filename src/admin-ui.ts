@@ -13,7 +13,7 @@ export function renderAdminHtml({
   const enabledAttr = adminEnabled ? "1" : "0";
   const authAttr = authenticated ? "1" : "0";
   return `<!DOCTYPE html>
-<html lang="zh-CN" data-admin-enabled="${enabledAttr}" data-admin-auth="${authAttr}">
+<html lang="en" data-admin-enabled="${enabledAttr}" data-admin-auth="${authAttr}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -271,6 +271,25 @@ export function renderAdminHtml({
   }
   .icon-btn:hover { background: var(--surface-high); color: var(--fg); }
   .icon-btn:active { transform: scale(0.95); }
+  .lang-btn {
+    width: 48px;
+    height: 38px;
+    border-radius: var(--r-pill);
+    border: 0;
+    background: var(--surface);
+    color: var(--fg-secondary);
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    box-shadow: var(--shadow-pill);
+    transition: background 0.16s var(--ease), color 0.16s var(--ease), transform 0.12s var(--ease);
+  }
+  .lang-btn:hover { background: var(--surface-high); color: var(--fg); }
+  .lang-btn:active { transform: scale(0.95); }
 
   @media (max-width: 720px) {
     .topbar { padding: 0 16px; height: 60px; }
@@ -943,8 +962,8 @@ export function renderAdminHtml({
   .num-input { font-family: var(--mono); font-size: 14px; font-variant-numeric: tabular-nums; text-align: right; }
 
   .input-unit-wrap { position: relative; display: flex; align-items: center; }
-  .input-unit-wrap input { padding-right: 54px; }
-  .input-unit { position: absolute; right: 16px; font-size: 12.5px; color: var(--fg-muted); pointer-events: none; }
+  .input-unit-wrap input { padding-right: 64px; }
+  .input-unit { position: absolute; right: 16px; font-size: 12px; color: var(--fg-muted); pointer-events: none; }
 
   .secret-wrap { position: relative; display: flex; align-items: center; }
   .secret-wrap input { padding-right: 46px; }
@@ -1231,14 +1250,15 @@ export function renderAdminHtml({
       <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M5 15V9M10 18V6M15 14V10M20 17V7"/></svg>
     </span>
     <h1 class="brand-title">Hiro Manager</h1>
-    <button id="originCopyBtn" class="origin-copy" type="button" title="复制服务地址">
+    <button id="originCopyBtn" class="origin-copy" type="button" data-i18n-title="copyOriginTitle" title="Copy service URL">
       <span id="originCopyText" class="origin-copy-text">${safeOrigin}</span>
     </button>
   </div>
   <div class="topbar-right">
     <span id="topEpoch" class="epoch-chip hidden">Epoch #1</span>
-    <button id="themeBtn" class="icon-btn" type="button" title="切换深浅主题" aria-label="切换深浅主题"></button>
-    <button id="logoutBtn" class="icon-btn hidden" type="button" title="退出登录" aria-label="退出登录">
+    <button id="langBtn" class="lang-btn" type="button" title="切换为简体中文" aria-label="切换为简体中文">中文</button>
+    <button id="themeBtn" class="icon-btn" type="button" data-i18n-title="toggleTheme" data-i18n-aria="toggleTheme" title="Toggle theme" aria-label="Toggle theme"></button>
+    <button id="logoutBtn" class="icon-btn hidden" type="button" data-i18n-title="signOut" data-i18n-aria="signOut" title="Sign out" aria-label="Sign out">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
     </button>
   </div>
@@ -1249,28 +1269,28 @@ export function renderAdminHtml({
     <div class="auth-mark" aria-hidden="true">
       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M5 15V9M10 18V6M15 14V10M20 17V7"/></svg>
     </div>
-    <h2 class="auth-title">管理控制台未启用</h2>
-    <p class="auth-sub">需先在 Cloudflare Worker Secrets 中配置 ADMIN_PASSWORD 以开启写权限。</p>
+    <h2 class="auth-title" data-i18n="disabledTitle">Admin Console Disabled</h2>
+    <p class="auth-sub" data-i18n="disabledSub">Configure ADMIN_PASSWORD in Cloudflare Worker Secrets to enable write access.</p>
   </section>
 
   <section id="loginView" class="auth-stage ${adminEnabled && !authenticated ? "" : "hidden"}">
     <div class="auth-mark" aria-hidden="true">
       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M5 15V9M10 18V6M15 14V10M20 17V7"/></svg>
     </div>
-    <h2 class="auth-title">登录 Hiro Manager</h2>
-    <p class="auth-sub">管理原生 Apple ID 源池、远程桥接、流量趋势与限流策略。</p>
+    <h2 class="auth-title" data-i18n="loginTitle">Sign in to Hiro Manager</h2>
+    <p class="auth-sub" data-i18n="loginSub">Manage native Apple IDs, remote bridges, analytics, and rate limits.</p>
     <form id="loginForm">
       <div class="field">
-        <label class="field-label" for="adminPassword">管理密码</label>
-        <p class="field-help">对应 Worker Secret 中的 ADMIN_PASSWORD</p>
+        <label class="field-label" for="adminPassword" data-i18n="loginPassLabel">Admin Password</label>
+        <p class="field-help" data-i18n="loginPassHelp">Matches ADMIN_PASSWORD in Worker Secrets</p>
         <div class="secret-wrap">
           <input id="adminPassword" type="password" autocomplete="current-password" required />
-          <button class="eye-btn" type="button" data-toggle-secret="adminPassword" aria-label="切换密码可见性"></button>
+          <button class="eye-btn" type="button" data-toggle-secret="adminPassword" data-i18n-aria="togglePassAria" aria-label="Toggle password visibility"></button>
         </div>
       </div>
       <div class="auth-footer">
         <span id="loginStatus" class="inline-status"></span>
-        <button id="loginSubmit" class="btn btn-primary" style="min-width:132px" type="submit">进入控制台</button>
+        <button id="loginSubmit" class="btn btn-primary" style="min-width:132px" type="submit" data-i18n="loginSubmit">Sign in</button>
       </div>
     </form>
   </section>
@@ -1281,8 +1301,8 @@ export function renderAdminHtml({
       <section class="overview-top">
         <div class="hero-card">
           <div class="hero-head">
-            <span class="hero-eyebrow">缓存综合命中率</span>
-            <div id="rangePills" class="range-pills" role="tablist" aria-label="统计时间范围">
+            <span class="hero-eyebrow" data-i18n="heroEyebrow">Cache Hit Rate</span>
+            <div id="rangePills" class="range-pills" role="tablist" data-i18n-aria="rangeAria" aria-label="Time range">
               <button class="range-btn" data-range="1h" type="button">1h</button>
               <button class="range-btn active" data-range="24h" type="button">24h</button>
               <button class="range-btn" data-range="7d" type="button">7d</button>
@@ -1292,40 +1312,40 @@ export function renderAdminHtml({
           <div class="hero-figure-row">
             <div>
               <span id="heroInt" class="hero-number">0</span><span id="heroDec" class="hero-number hero-dec">.0%</span>
-              <span id="heroTotalUnit" class="hero-unit">0 请求</span>
+              <span id="heroTotalUnit" class="hero-unit">0 reqs</span>
             </div>
-            <span id="heroDelta" class="hero-delta">均延迟 —</span>
+            <span id="heroDelta" class="hero-delta">Avg —</span>
           </div>
 
-          <div id="tickRuler" class="tick-ruler" aria-label="缓存命中比例标尺"></div>
+          <div id="tickRuler" class="tick-ruler" data-i18n-aria="rulerAria" aria-label="Cache hit ratio bar"></div>
 
           <div class="hero-foot">
             <div class="legend-row">
-              <span class="legend-item"><span class="legend-swatch edge"></span><span id="legEdge">L1 边缘 0</span></span>
+              <span class="legend-item"><span class="legend-swatch edge"></span><span id="legEdge">L1 Edge 0</span></span>
               <span class="legend-item"><span class="legend-swatch do"></span><span id="legDo">L2 DO 0</span></span>
-              <span class="legend-item"><span class="legend-swatch origin"></span><span id="legOrigin">回源 0</span></span>
+              <span class="legend-item"><span class="legend-swatch origin"></span><span id="legOrigin">Origin 0</span></span>
             </div>
-            <span id="heroExtraStat">EAFP 故障转移 0 次</span>
+            <span id="heroExtraStat">EAFP failovers: 0</span>
           </div>
         </div>
 
         <div class="pulse-card">
           <div class="hero-head">
-            <span class="hero-eyebrow">端点流量分布</span>
-            <span id="pulseClients" class="inline-status">24h 客户端 0 · 0 并发</span>
+            <span class="hero-eyebrow" data-i18n="epMixEyebrow">Endpoint Traffic Mix</span>
+            <span id="pulseClients" class="inline-status">24h clients 0 · 0 active</span>
           </div>
           <div id="endpointBars" class="ep-bars"></div>
           <div class="pulse-foot">
             <div>
-              <div class="mini-kv-k">在线源池</div>
+              <div class="mini-kv-k" data-i18n="ovSourcesK">Active Pool</div>
               <div id="ovSources" class="mini-kv-v">0 / 0</div>
             </div>
             <div>
-              <div class="mini-kv-k">L2 缓存</div>
-              <div id="ovCache" class="mini-kv-v">0 条</div>
+              <div class="mini-kv-k" data-i18n="ovCacheK">L2 Cache</div>
+              <div id="ovCache" class="mini-kv-v">0</div>
             </div>
             <div>
-              <div class="mini-kv-k">密钥输出</div>
+              <div class="mini-kv-k" data-i18n="ovFormatsK">Key Output</div>
               <div id="ovFormats" class="mini-kv-v">aes128cbc</div>
             </div>
           </div>
@@ -1335,10 +1355,10 @@ export function renderAdminHtml({
       <section class="overview-mid">
         <div class="chart-card">
           <div class="hero-head">
-            <span class="hero-eyebrow">请求与缓存命中趋势</span>
+            <span class="hero-eyebrow" data-i18n="trendEyebrow">Traffic & Cache Hit Trend</span>
             <div id="chartModePills" class="range-pills">
-              <button class="range-btn active" data-cmode="traffic" type="button">请求量</button>
-              <button class="range-btn" data-cmode="hitrate" type="button">命中率</button>
+              <button class="range-btn active" data-cmode="traffic" type="button" data-i18n="cmodeTraffic">Traffic</button>
+              <button class="range-btn" data-cmode="hitrate" type="button" data-i18n="cmodeHitrate">Hit Rate</button>
             </div>
           </div>
           <div id="chartStage" class="chart-stage">
@@ -1349,8 +1369,8 @@ export function renderAdminHtml({
 
         <div class="section-block" style="gap:10px;">
           <div class="section-header" style="min-height:28px;padding:0 4px;">
-            <span class="hero-eyebrow">主力账号源表现</span>
-            <button id="jumpToPoolBtn" class="inline-reset-link" type="button">管理全部源</button>
+            <span class="hero-eyebrow" data-i18n="topSourcesEyebrow">Top Sources</span>
+            <button id="jumpToPoolBtn" class="inline-reset-link" type="button" data-i18n="manageAllSources">Manage all</button>
           </div>
           <div id="topSourcesGrid" class="top-sources-grid" style="flex:1;"></div>
         </div>
@@ -1363,15 +1383,15 @@ export function renderAdminHtml({
         <div class="strategy-bar">
           <div class="strategy-copy">
             <div class="strategy-head">
-              <h2 class="section-title">多源调度策略</h2>
+              <h2 class="section-title" data-i18n="routingTitle">Multi-Source Routing</h2>
               <span id="routingStatus" class="inline-status"></span>
             </div>
-            <p id="routingDesc" class="strategy-desc">直接派发并按真实响应自动避障与跨区熔断，按健康度与最低并发轮询分摊</p>
+            <p id="routingDesc" class="strategy-desc">Dispatches directly with EAFP failover, passive cooldowns, and least-in-flight balancing</p>
           </div>
-          <div id="strategySeg" class="seg-track" data-index="0" role="radiogroup" aria-label="多源调度策略">
+          <div id="strategySeg" class="seg-track" data-index="0" role="radiogroup" data-i18n-aria="routingTitle" aria-label="Multi-Source Routing">
             <span class="seg-thumb" aria-hidden="true"></span>
-            <button id="stratRRBtn" class="seg-btn active" type="button" aria-pressed="true">EAFP 负载均衡</button>
-            <button id="stratFailoverBtn" class="seg-btn" type="button" aria-pressed="false">主备故障转移</button>
+            <button id="stratRRBtn" class="seg-btn active" type="button" aria-pressed="true" data-i18n="stratRR">EAFP Load Balance</button>
+            <button id="stratFailoverBtn" class="seg-btn" type="button" aria-pressed="false" data-i18n="stratFO">Primary Failover</button>
           </div>
         </div>
       </section>
@@ -1379,19 +1399,19 @@ export function renderAdminHtml({
       <section class="section-block">
         <div class="section-header">
           <div class="section-header-left">
-            <h2 class="section-title">统一账号源池</h2>
+            <h2 class="section-title" data-i18n="poolTitle">Source Pool</h2>
             <div id="poolFilterPills" class="range-pills">
-              <button class="range-btn active" data-filter="all" type="button">全部</button>
-              <button class="range-btn" data-filter="native" type="button">原生 TS</button>
-              <button class="range-btn" data-filter="relay" type="button">远程桥接</button>
+              <button class="range-btn active" data-filter="all" type="button" data-i18n="filterAll">All</button>
+              <button class="range-btn" data-filter="native" type="button" data-i18n="filterNative">Native TS</button>
+              <button class="range-btn" data-filter="relay" type="button" data-i18n="filterRelay">Bridges</button>
             </div>
             <span id="poolStatus" class="inline-status"></span>
-            <button id="resetAllHealthBtn" class="inline-reset-link hidden" type="button">全部恢复</button>
+            <button id="resetAllHealthBtn" class="inline-reset-link hidden" type="button" data-i18n="resetAllHealth">Reset all</button>
           </div>
           <div class="btn-row pool-add-row">
-            <button id="toggleImportDrawer" class="btn btn-tonal btn-sm" style="min-width:86px" type="button">导入凭证</button>
-            <button id="toggleRelayDrawer" class="btn btn-tonal btn-sm" style="min-width:108px" type="button">添加远程桥接</button>
-            <button id="toggleLoginDrawer" class="btn btn-primary btn-sm" style="min-width:116px" type="button">登录 Apple ID</button>
+            <button id="toggleImportDrawer" class="btn btn-tonal btn-sm" style="min-width:86px" type="button" data-i18n="btnImport">Import JSON</button>
+            <button id="toggleRelayDrawer" class="btn btn-tonal btn-sm" style="min-width:108px" type="button" data-i18n="btnAddRelay">Add Bridge</button>
+            <button id="toggleLoginDrawer" class="btn btn-primary btn-sm" style="min-width:116px" type="button" data-i18n="btnLoginApple">Sign in Apple ID</button>
           </div>
         </div>
 
@@ -1401,39 +1421,39 @@ export function renderAdminHtml({
             <form id="nativeLoginForm" class="drawer-card">
               <div class="grid-2">
                 <div class="field">
-                  <label class="field-label" for="appleEmail">Apple ID 邮箱</label>
-                  <p class="field-help">会话凭证保存在 Durable Object SQLite 中</p>
+                  <label class="field-label" for="appleEmail" data-i18n="appleEmailLabel">Apple ID Email</label>
+                  <p class="field-help" data-i18n="appleEmailHelp">Session credentials are persisted in Durable Object SQLite</p>
                   <input id="appleEmail" type="email" autocomplete="username" placeholder="name@example.com" required />
                 </div>
                 <div class="field">
-                  <label class="field-label" for="applePass">密码</label>
-                  <p class="field-help">仅用于向 Apple 签发会话，不落盘明文密码</p>
+                  <label class="field-label" for="applePass" data-i18n="applePassLabel">Password</label>
+                  <p class="field-help" data-i18n="applePassHelp">Used only for Apple authentication; never stored in plaintext</p>
                   <div class="secret-wrap">
                     <input id="applePass" type="password" autocomplete="current-password" required />
-                    <button class="eye-btn" type="button" data-toggle-secret="applePass" aria-label="切换密码可见性"></button>
+                    <button class="eye-btn" type="button" data-toggle-secret="applePass" data-i18n-aria="togglePassAria" aria-label="Toggle password visibility"></button>
                   </div>
                 </div>
               </div>
               <div class="grid-2">
                 <div class="field">
-                  <label class="field-label" for="appleRegion">地区代码（可选）</label>
-                  <p class="field-help">留空按商店区号自动识别，如 jp / us / cn</p>
-                  <input id="appleRegion" class="mono-input" type="text" placeholder="自动识别" />
+                  <label class="field-label" for="appleRegion" data-i18n="appleRegionLabel">Region Code (optional)</label>
+                  <p class="field-help" data-i18n="appleRegionHelp">Leave blank to auto-detect from storefront (e.g. jp / us / cn)</p>
+                  <input id="appleRegion" class="mono-input" type="text" data-i18n-placeholder="phAutoDetect" placeholder="Auto-detect" />
                 </div>
                 <div id="twoFactorField" class="field hidden">
-                  <label class="field-label" for="apple2fa">6 位双重认证验证码</label>
-                  <p class="field-help">输入受信任设备上弹出的 6 位数字后再次提交</p>
+                  <label class="field-label" for="apple2fa" data-i18n="apple2faLabel">6-Digit 2FA Code</label>
+                  <p class="field-help" data-i18n="apple2faHelp">Enter the 6-digit code shown on your trusted device and submit again</p>
                   <input id="apple2fa" class="mono-input" type="text" inputmode="numeric" maxlength="8" placeholder="000000" />
                 </div>
               </div>
               <div class="form-foot">
                 <label class="inline-switch-label">
                   <span class="switch"><input id="applePreProvision" type="checkbox" /><span class="slider"></span></span>
-                  <span>先走 GSA 预置备设备</span>
+                  <span data-i18n="applePreProvision">Pre-provision device via GSA</span>
                 </label>
                 <div class="btn-row">
-                  <button class="btn btn-ghost btn-sm" type="button" data-close-drawers>取消</button>
-                  <button id="nativeLoginSubmit" class="btn btn-primary btn-sm" type="submit">登录并加入源池</button>
+                  <button class="btn btn-ghost btn-sm" type="button" data-close-drawers data-i18n="btnCancel">Cancel</button>
+                  <button id="nativeLoginSubmit" class="btn btn-primary btn-sm" type="submit" data-i18n="nativeLoginSubmit">Sign in & Add</button>
                 </div>
               </div>
             </form>
@@ -1447,39 +1467,39 @@ export function renderAdminHtml({
               <input id="relayEditId" type="hidden" value="" />
               <div class="grid-2">
                 <div class="field">
-                  <label class="field-label" for="relayName">桥接名称</label>
-                  <p class="field-help">留空自动使用上游域名作为名称</p>
+                  <label class="field-label" for="relayName" data-i18n="relayNameLabel">Bridge Name</label>
+                  <p class="field-help" data-i18n="relayNameHelp">Leave blank to use the upstream hostname</p>
                   <input id="relayName" type="text" placeholder="Tokyo Wrapper Lite" />
                 </div>
                 <div class="field">
-                  <label class="field-label" for="relayRegions">覆盖地区（可选）</label>
-                  <p class="field-help">留空保存时自动探测上游 /status 地区</p>
-                  <input id="relayRegions" class="mono-input" type="text" placeholder="自动探测，如 jp, us" />
+                  <label class="field-label" for="relayRegions" data-i18n="relayRegionsLabel">Regions (optional)</label>
+                  <p class="field-help" data-i18n="relayRegionsHelp">Leave blank to auto-discover regions from upstream /status</p>
+                  <input id="relayRegions" class="mono-input" type="text" data-i18n-placeholder="phAutoProbeRegions" placeholder="Auto-probe, e.g. jp, us" />
                 </div>
               </div>
               <div class="grid-2">
                 <div class="field">
-                  <label class="field-label" for="relayUrl">上游 Wrapper 地址</label>
-                  <p class="field-help">支持直接粘贴带内嵌密钥的 URL</p>
+                  <label class="field-label" for="relayUrl" data-i18n="relayUrlLabel">Upstream Wrapper URL</label>
+                  <p class="field-help" data-i18n="relayUrlHelp">Supports URLs with embedded credentials (https://token@host)</p>
                   <input id="relayUrl" class="mono-input" type="text" placeholder="https://wrapper.example.com" required />
                 </div>
                 <div class="field">
-                  <label class="field-label" for="relayToken">Bearer Token（可选）</label>
-                  <p class="field-help">留空表示无鉴权或沿用地址内嵌凭据</p>
+                  <label class="field-label" for="relayToken" data-i18n="relayTokenLabel">Bearer Token (optional)</label>
+                  <p class="field-help" data-i18n="relayTokenHelp">Leave blank if unauthenticated or embedded in the URL</p>
                   <div class="secret-wrap">
-                    <input id="relayToken" class="mono-input" type="password" autocomplete="off" placeholder="选填" />
-                    <button class="eye-btn" type="button" data-toggle-secret="relayToken" aria-label="切换密钥可见性"></button>
+                    <input id="relayToken" class="mono-input" type="password" autocomplete="off" data-i18n-placeholder="phOptional" placeholder="Optional" />
+                    <button class="eye-btn" type="button" data-toggle-secret="relayToken" data-i18n-aria="toggleSecretAria" aria-label="Toggle token visibility"></button>
                   </div>
                 </div>
               </div>
               <div class="form-foot">
                 <label class="inline-switch-label">
                   <span class="switch"><input id="relaySetDefault" type="checkbox" /><span class="slider"></span></span>
-                  <span>保存后设为默认优先源</span>
+                  <span data-i18n="relaySetDefault">Set as default primary source</span>
                 </label>
                 <div class="btn-row">
-                  <button class="btn btn-ghost btn-sm" type="button" data-close-drawers>取消</button>
-                  <button id="relaySaveSubmit" class="btn btn-primary btn-sm" type="submit">保存桥接</button>
+                  <button class="btn btn-ghost btn-sm" type="button" data-close-drawers data-i18n="btnCancel">Cancel</button>
+                  <button id="relaySaveSubmit" class="btn btn-primary btn-sm" type="submit" data-i18n="relaySaveSubmit">Save Bridge</button>
                 </div>
               </div>
             </form>
@@ -1492,35 +1512,35 @@ export function renderAdminHtml({
             <form id="nativeImportForm" class="drawer-card">
               <div class="grid-2">
                 <div class="field">
-                  <label class="field-label" for="impUser">备注邮箱（可选）</label>
-                  <p class="field-help">用于列表展示和账号识别</p>
+                  <label class="field-label" for="impUser" data-i18n="impUserLabel">Label / Email (optional)</label>
+                  <p class="field-help" data-i18n="impUserHelp">Used for display in the source pool list</p>
                   <input id="impUser" type="text" placeholder="name@example.com" />
                 </div>
                 <div class="field">
-                  <label class="field-label" for="impRegion">地区代码（可选）</label>
-                  <p class="field-help">留空按商店区号自动推导</p>
+                  <label class="field-label" for="impRegion" data-i18n="impRegionLabel">Region Code (optional)</label>
+                  <p class="field-help" data-i18n="impRegionHelp">Leave blank to infer from storefront ID</p>
                   <input id="impRegion" class="mono-input" type="text" placeholder="jp" />
                 </div>
               </div>
               <div class="grid-2">
                 <div class="field">
-                  <label class="field-label" for="impDevice">device.json 内容</label>
-                  <p class="field-help">兼容 Hiro / amcore-hiro-go 导出的设备文件</p>
+                  <label class="field-label" for="impDevice" data-i18n="impDeviceLabel">device.json</label>
+                  <p class="field-help" data-i18n="impDeviceHelp">Compatible with Hiro / amcore-hiro-go device exports</p>
                   <textarea id="impDevice" placeholder='{"guid":"...","state":{...}}' required></textarea>
                 </div>
                 <div class="field">
-                  <label class="field-label" for="impSession">session.json 内容</label>
-                  <p class="field-help">需包含 dsid 与 passwordToken 字段</p>
+                  <label class="field-label" for="impSession" data-i18n="impSessionLabel">session.json</label>
+                  <p class="field-help" data-i18n="impSessionHelp">Must include dsid and passwordToken fields</p>
                   <textarea id="impSession" placeholder='{"dsid":"...","passwordToken":"..."}' required></textarea>
                 </div>
               </div>
               <div class="form-foot">
-                <span class="field-help" style="margin:0">支持直接导入由本控制台导出的合并 JSON 文件</span>
+                <span class="field-help" style="margin:0" data-i18n="impMergedHelp">Supports importing combined JSON files exported by this console</span>
                 <div class="btn-row">
                   <input id="impFileInput" type="file" accept=".json,application/json" class="hidden" />
-                  <button id="impFileBtn" class="btn btn-sm" type="button">选择合并 JSON</button>
-                  <button class="btn btn-ghost btn-sm" type="button" data-close-drawers>取消</button>
-                  <button id="nativeImportSubmit" class="btn btn-primary btn-sm" type="submit">导入并加入源池</button>
+                  <button id="impFileBtn" class="btn btn-sm" type="button" data-i18n="impFileBtn">Choose JSON File</button>
+                  <button class="btn btn-ghost btn-sm" type="button" data-close-drawers data-i18n="btnCancel">Cancel</button>
+                  <button id="nativeImportSubmit" class="btn btn-primary btn-sm" type="submit" data-i18n="nativeImportSubmit">Import & Add</button>
                 </div>
               </div>
             </form>
@@ -1536,15 +1556,15 @@ export function renderAdminHtml({
       <section class="section-block">
         <div class="section-header">
           <div class="section-header-left">
-            <h2 class="section-title">密钥输出能力</h2>
+            <h2 class="section-title" data-i18n="outputTitle">Key Output Capabilities</h2>
             <span id="outputStatus" class="inline-status"></span>
           </div>
         </div>
         <div class="m3-group">
           <div class="m3-item setting-slab">
             <div>
-              <div class="setting-title">标准 AES-128-CBC <code>aes128cbc</code></div>
-              <div class="setting-desc">输出 ~115 B 紧凑密钥与 IV，对白盒上游自动提取校验，供现代客户端直接硬件解密</div>
+              <div class="setting-title"><span data-i18n="aesTitle">Standard AES-128-CBC</span><code>aes128cbc</code></div>
+              <div class="setting-desc" data-i18n="aesDesc">Emits ~115 B compact key + IV; verifies white-box upstreams for modern hardware clients</div>
             </div>
             <label class="switch">
               <input id="capAes" type="checkbox" />
@@ -1553,8 +1573,8 @@ export function renderAdminHtml({
           </div>
           <div class="m3-item setting-slab">
             <div>
-              <div class="setting-title">x86_64 白盒模板 <code>x86</code></div>
-              <div class="setting-desc">基于 GF(2) 数学重编码实时合成 ~55 KB 白盒模板，兼容 AM-hook 与旧版客户端</div>
+              <div class="setting-title"><span data-i18n="x86Title">x86_64 White-Box Template</span><code>x86</code></div>
+              <div class="setting-desc" data-i18n="x86Desc">Synthesizes ~55 KB templates in ~0.12 ms via GF(2) re-encoding for AM-hook & legacy clients</div>
             </div>
             <label class="switch">
               <input id="capX86" type="checkbox" />
@@ -1563,12 +1583,12 @@ export function renderAdminHtml({
           </div>
           <div id="defaultFmtRow" class="m3-item setting-slab hidden">
             <div>
-              <div class="setting-title">缺省 format 参数时的默认输出</div>
-              <div class="setting-desc">现代客户端会按 /status 主动传 format 参数，旧版客户端通常省略该参数</div>
+              <div class="setting-title" data-i18n="defFmtTitle">Default output when format is omitted</div>
+              <div class="setting-desc" data-i18n="defFmtDesc">Modern clients pass ?format= from /status; legacy clients usually omit it</div>
             </div>
-            <div id="defFmtSeg" class="seg-track" data-index="0" role="radiogroup" aria-label="默认输出格式">
+            <div id="defFmtSeg" class="seg-track" data-index="0" role="radiogroup" data-i18n-aria="defFmtAria" aria-label="Default key format">
               <span class="seg-thumb" aria-hidden="true"></span>
-              <button id="defFmtX86" class="seg-btn active" type="button" aria-pressed="true">x86 白盒</button>
+              <button id="defFmtX86" class="seg-btn active" type="button" aria-pressed="true" data-i18n="defFmtX86">x86 White-Box</button>
               <button id="defFmtAes" class="seg-btn" type="button" aria-pressed="false">aes128cbc</button>
             </div>
           </div>
@@ -1578,58 +1598,58 @@ export function renderAdminHtml({
       <section class="section-block">
         <div class="section-header">
           <div class="section-header-left">
-            <h2 class="section-title">在线接口自测</h2>
+            <h2 class="section-title" data-i18n="probeTitle">Live Endpoint Inspector</h2>
             <span id="probeStatus" class="inline-status"></span>
           </div>
           <div class="btn-row">
-            <button id="probePrefetchBtn" class="btn btn-tonal btn-sm hidden" type="button">填入预热 Key</button>
-            <button id="probeRunBtn" class="btn btn-primary btn-sm" style="min-width:96px" type="button">发送测试</button>
+            <button id="probePrefetchBtn" class="btn btn-tonal btn-sm hidden" type="button" data-i18n="probePrefetch">Fill Prefetch Key</button>
+            <button id="probeRunBtn" class="btn btn-primary btn-sm" style="min-width:96px" type="button" data-i18n="probeRun">Run Probe</button>
           </div>
         </div>
         <div class="surface-card">
           <div class="probe-top">
             <div class="endpoint-bar">
-              <div id="probeEndpoints" class="endpoint-pills" role="tablist" aria-label="测试端点">
+              <div id="probeEndpoints" class="endpoint-pills" role="tablist" data-i18n-aria="probeEndpointsAria" aria-label="Probe endpoints">
                 <button class="ep-btn active" data-ep="/status" type="button">/status</button>
                 <button class="ep-btn" data-ep="/m3u8" type="button">/m3u8</button>
                 <button class="ep-btn" data-ep="/key" type="button">/key</button>
                 <button class="ep-btn" data-ep="/lyrics" type="button">/lyrics</button>
               </div>
               <div class="btn-row">
-                <select id="probeInstance" style="width:auto;height:36px;font-size:13px;min-width:184px;border-radius:9999px;padding-left:16px;" aria-label="目标源">
-                  <option value="">自动按源池调度</option>
+                <select id="probeInstance" style="width:auto;height:36px;font-size:13px;min-width:184px;border-radius:9999px;padding-left:16px;" data-i18n-aria="probeTargetAria" aria-label="Target source">
+                  <option value="">Auto pool routing</option>
                 </select>
                 <label class="inline-switch-label" style="font-size:13px;gap:10px;">
                   <span class="switch"><input id="probeBypass" type="checkbox" /><span class="slider"></span></span>
-                  <span>跳过缓存</span>
+                  <span data-i18n="probeBypass">Bypass cache</span>
                 </label>
               </div>
             </div>
 
             <div id="probeParams" class="probe-params hidden">
               <div id="pWrapAdam" class="hidden">
-                <input id="probeAdamId" class="mono-input" type="text" placeholder="adamId，如 1720704575" />
+                <input id="probeAdamId" class="mono-input" type="text" data-i18n-placeholder="phAdamId" placeholder="adamId, e.g. 1720704575" />
               </div>
               <div id="pWrapUri" class="hidden">
                 <input id="probeUri" class="mono-input" type="text" placeholder="skd://itunes.apple.com/..." />
               </div>
               <div id="pWrapFmt" class="hidden">
-                <select id="probeFormat" aria-label="密钥格式">
-                  <option value="">默认输出格式</option>
+                <select id="probeFormat" data-i18n-aria="probeFmtAria" aria-label="Key format">
+                  <option value="" data-i18n="probeOptDefFmt">Default format</option>
                   <option value="aes128cbc">aes128cbc</option>
-                  <option value="x86">x86 白盒</option>
+                  <option value="x86" data-i18n="probeOptX86">x86 White-Box</option>
                 </select>
               </div>
               <div id="pWrapRegion" class="hidden">
-                <input id="probeRegion" class="mono-input" type="text" placeholder="region（可选，如 jp）" />
+                <input id="probeRegion" class="mono-input" type="text" data-i18n-placeholder="phProbeRegion" placeholder="region (optional, e.g. jp)" />
               </div>
               <div id="pWrapLang" class="hidden">
-                <input id="probeLang" class="mono-input" type="text" placeholder="language（可选，如 ja-JP）" />
+                <input id="probeLang" class="mono-input" type="text" data-i18n-placeholder="phProbeLang" placeholder="language (optional, e.g. ja-JP)" />
               </div>
               <div id="pWrapSyllable" class="hidden" style="display:flex;align-items:center;">
                 <label class="inline-switch-label" style="font-size:13px;">
                   <span class="switch"><input id="probeSyllable" type="checkbox" checked /><span class="slider"></span></span>
-                  <span>逐字歌词</span>
+                  <span data-i18n="probeSyllable">Syllable lyrics</span>
                 </label>
               </div>
             </div>
@@ -1638,9 +1658,9 @@ export function renderAdminHtml({
           <div class="probe-console">
             <div class="probe-console-head">
               <div id="probeMetaStrip" class="probe-meta-strip">
-                <span>就绪，点击「发送测试」验证实时路由与输出</span>
+                <span data-i18n="probeReady">Ready — click Run Probe to inspect live routing and output</span>
               </div>
-              <button id="probeCopyBtn" class="btn btn-ghost btn-xs hidden" type="button">复制 JSON</button>
+              <button id="probeCopyBtn" class="btn btn-ghost btn-xs hidden" type="button" data-i18n="probeCopy">Copy JSON</button>
             </div>
             <pre id="probeOutput" class="probe-code">{}</pre>
           </div>
@@ -1653,23 +1673,23 @@ export function renderAdminHtml({
       <form id="policyForm" class="section-block">
         <div class="section-header">
           <div class="section-header-left">
-            <h2 class="section-title">访问与限流策略</h2>
+            <h2 class="section-title" data-i18n="policyTitle">Access & Rate Limits</h2>
             <span id="policyStatus" class="inline-status"></span>
           </div>
-          <button id="savePolicyBtn" class="btn btn-primary btn-sm" style="min-width:110px" type="submit">保存策略配置</button>
+          <button id="savePolicyBtn" class="btn btn-primary btn-sm" style="min-width:110px" type="submit" data-i18n="savePolicy">Save Policy</button>
         </div>
 
         <div class="m3-group">
           <div class="m3-item slab-pad">
             <div class="field">
-              <label class="field-label" for="cfgOrigins">允许的 Origin 列表</label>
-              <p class="field-help">逗号分隔的完整来源，命中缓存不消耗下方回源配额</p>
+              <label class="field-label" for="cfgOrigins" data-i18n="originsLabel">Allowed Origins</label>
+              <p class="field-help" data-i18n="originsHelp">Comma-separated origins; cache hits do not consume origin quotas below</p>
               <input id="cfgOrigins" class="mono-input" type="text" placeholder="https://demo.amdl.dev" />
             </div>
           </div>
 
           <div class="m3-item setting-slab">
-            <div class="setting-title">拒绝缺少 Origin 头的公网直连请求</div>
+            <div class="setting-title" data-i18n="enforceOriginTitle">Reject public requests missing an Origin header</div>
             <label class="switch">
               <input id="cfgEnforceOrigin" type="checkbox" />
               <span class="slider"></span>
@@ -1677,43 +1697,43 @@ export function renderAdminHtml({
           </div>
 
           <div class="m3-item slab-pad">
-            <p class="sub-section-label">全局与单 IP 回源限流配额（单源独立限流请在「源池」页按源设置）</p>
+            <p class="sub-section-label" data-i18n="quotasSub">Global & per-IP origin-miss quotas (configure per-source limits in Sources)</p>
             <div class="grid-3" style="margin-bottom:16px">
               <div class="field">
-                <label class="field-label" for="cfgIpMin">单 IP 每分钟上限</label>
+                <label class="field-label" for="cfgIpMin" data-i18n="ipMinLabel">Per-IP per minute</label>
                 <div class="input-unit-wrap">
                   <input id="cfgIpMin" class="num-input" type="number" min="1" />
-                  <span class="input-unit">次/分</span>
+                  <span class="input-unit" data-i18n="unitRpm">req/m</span>
                 </div>
               </div>
               <div class="field">
-                <label class="field-label" for="cfgIpDay">单 IP 每日上限</label>
+                <label class="field-label" for="cfgIpDay" data-i18n="ipDayLabel">Per-IP per day</label>
                 <div class="input-unit-wrap">
                   <input id="cfgIpDay" class="num-input" type="number" min="1" />
-                  <span class="input-unit">次/天</span>
+                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
                 </div>
               </div>
               <div class="field">
-                <label class="field-label" for="cfgIpConc">单 IP 并发上限</label>
+                <label class="field-label" for="cfgIpConc" data-i18n="ipConcLabel">Per-IP concurrency</label>
                 <div class="input-unit-wrap">
                   <input id="cfgIpConc" class="num-input" type="number" min="1" />
-                  <span class="input-unit">并发</span>
+                  <span class="input-unit" data-i18n="unitConc">conc</span>
                 </div>
               </div>
             </div>
             <div class="grid-3">
               <div class="field">
-                <label class="field-label" for="cfgGlobalMin">全局每分钟上限</label>
+                <label class="field-label" for="cfgGlobalMin" data-i18n="globalMinLabel">Global per minute</label>
                 <div class="input-unit-wrap">
                   <input id="cfgGlobalMin" class="num-input" type="number" min="1" />
-                  <span class="input-unit">次/分</span>
+                  <span class="input-unit" data-i18n="unitRpm">req/m</span>
                 </div>
               </div>
               <div class="field">
-                <label class="field-label" for="cfgGlobalConc">全局回源并发上限</label>
+                <label class="field-label" for="cfgGlobalConc" data-i18n="globalConcLabel">Global concurrency</label>
                 <div class="input-unit-wrap">
                   <input id="cfgGlobalConc" class="num-input" type="number" min="1" />
-                  <span class="input-unit">并发</span>
+                  <span class="input-unit" data-i18n="unitConc">conc</span>
                 </div>
               </div>
               <div></div>
@@ -1725,16 +1745,16 @@ export function renderAdminHtml({
       <section class="section-block">
         <div class="section-header">
           <div class="section-header-left">
-            <h2 class="section-title">缓存维护</h2>
+            <h2 class="section-title" data-i18n="cacheTitle">Cache Maintenance</h2>
             <span id="cacheStatus" class="inline-status"></span>
           </div>
         </div>
         <div class="surface-card setting-slab">
           <div>
-            <div class="setting-title">L2 缓存与边缘代次</div>
-            <div id="cachePolicySummary" class="setting-desc">当前缓存 0 条（0 B，内存 0 条）</div>
+            <div class="setting-title" data-i18n="cacheSlabTitle">L2 Cache & Edge Epoch</div>
+            <div id="cachePolicySummary" class="setting-desc">0 cached entries (0 B, 0 in memory)</div>
           </div>
-          <button id="purgeCacheBtn" class="btn btn-sm" type="button">清空缓存并递增代次</button>
+          <button id="purgeCacheBtn" class="btn btn-sm" type="button" data-i18n="purgeBtn">Purge Cache & Bump Epoch</button>
         </div>
       </section>
     </div>
@@ -1742,26 +1762,519 @@ export function renderAdminHtml({
 </div>
 
 <!-- Floating Bottom Capsule Navigation Dock -->
-<nav id="bottomDock" class="bottom-dock hidden" role="tablist" aria-label="主导航">
+<nav id="bottomDock" class="bottom-dock hidden" role="tablist" data-i18n-aria="navAria" aria-label="Primary navigation">
   <button class="dock-btn active" data-tab="overview" role="tab" aria-selected="true" type="button">
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
-    <span>总览</span>
+    <span data-i18n="navOverview">Overview</span>
   </button>
   <button class="dock-btn" data-tab="sources" role="tab" aria-selected="false" type="button">
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><line x1="7" y1="7" x2="7.01" y2="7"/><line x1="7" y1="17" x2="7.01" y2="17"/></svg>
-    <span>源池</span>
+    <span data-i18n="navSources">Sources</span>
   </button>
   <button class="dock-btn" data-tab="output" role="tab" aria-selected="false" type="button">
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-    <span>自测</span>
+    <span data-i18n="navOutput">Inspector</span>
   </button>
   <button class="dock-btn" data-tab="policy" role="tab" aria-selected="false" type="button">
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-    <span>策略</span>
+    <span data-i18n="navPolicy">Policy</span>
   </button>
 </nav>
 
 <script>
+const I18N = {
+  en: {
+    copyOriginTitle: "Copy service URL",
+    copiedOrigin: "Copied",
+    toggleTheme: "Toggle theme",
+    signOut: "Sign out",
+    disabledTitle: "Admin Console Disabled",
+    disabledSub: "Configure ADMIN_PASSWORD in Cloudflare Worker Secrets to enable write access.",
+    loginTitle: "Sign in to Hiro Manager",
+    loginSub: "Manage native Apple IDs, remote bridges, analytics, and rate limits.",
+    loginPassLabel: "Admin Password",
+    loginPassHelp: "Matches ADMIN_PASSWORD in Worker Secrets",
+    togglePassAria: "Toggle password visibility",
+    toggleSecretAria: "Toggle token visibility",
+    loginSubmit: "Sign in",
+    loginVerifying: "Verifying",
+    loginFailed: "Sign-in failed",
+    heroEyebrow: "Cache Hit Rate",
+    rangeAria: "Time range",
+    heroTotalUnit: "{n} reqs",
+    heroAvgLat: "Avg {ms} ms",
+    heroAllCached: "100% cached",
+    heroWaiting: "Awaiting traffic",
+    rulerAria: "Cache hit ratio bar",
+    legEdge: "L1 Edge {n}",
+    legDo: "L2 DO {n}",
+    legOrigin: "Origin {n}",
+    heroFailovers: "EAFP failovers: {n}",
+    epMixEyebrow: "Endpoint Traffic Mix",
+    pulseClients: "24h clients {clients} · {inflight} active",
+    ovSourcesK: "Active Pool",
+    ovCacheK: "L2 Cache",
+    ovCacheV: "{n} ({bytes})",
+    ovFormatsK: "Key Output",
+    trendEyebrow: "Traffic & Cache Hit Trend",
+    cmodeTraffic: "Traffic",
+    cmodeHitrate: "Hit Rate",
+    tooltipLine: "{label} · Total {total} · Hits {hits} ({rate}%)",
+    topSourcesEyebrow: "Top Sources",
+    manageAllSources: "Manage all",
+    topSourcesEmpty: "No sources yet. Add one in Sources.",
+    topSourceShare: "{pct}% share",
+    topSourceUnit: "reqs",
+    routingTitle: "Multi-Source Routing",
+    routingDescRR: "Dispatches directly with EAFP failover, passive cooldowns, and least-in-flight balancing",
+    routingDescFO: "Prefers the default primary source and fails over to healthy backups on 404 or 5xx",
+    stratRR: "EAFP Load Balance",
+    stratFO: "Primary Failover",
+    stratSwitchedRR: "Switched to EAFP Load Balance",
+    stratSwitchedFO: "Switched to Primary Failover",
+    stratSwitchFail: "Failed to switch routing strategy",
+    poolTitle: "Source Pool",
+    filterAll: "All",
+    filterNative: "Native TS",
+    filterRelay: "Bridges",
+    resetAllHealth: "Reset all",
+    btnImport: "Import JSON",
+    btnAddRelay: "Add Bridge",
+    btnLoginApple: "Sign in Apple ID",
+    btnCollapse: "Close",
+    btnCancel: "Cancel",
+    appleEmailLabel: "Apple ID Email",
+    appleEmailHelp: "Session credentials are persisted in Durable Object SQLite",
+    applePassLabel: "Password",
+    applePassHelp: "Used only for Apple authentication; never stored in plaintext",
+    appleRegionLabel: "Region Code (optional)",
+    appleRegionHelp: "Leave blank to auto-detect from storefront (e.g. jp / us / cn)",
+    phAutoDetect: "Auto-detect",
+    apple2faLabel: "6-Digit 2FA Code",
+    apple2faHelp: "Enter the 6-digit code shown on your trusted device and submit again",
+    applePreProvision: "Pre-provision device via GSA",
+    nativeLoginSubmit: "Sign in & Add",
+    relayNameLabel: "Bridge Name",
+    relayNameHelp: "Leave blank to use the upstream hostname",
+    relayRegionsLabel: "Regions (optional)",
+    relayRegionsHelp: "Leave blank to auto-discover regions from upstream /status",
+    phAutoProbeRegions: "Auto-probe, e.g. jp, us",
+    relayUrlLabel: "Upstream Wrapper URL",
+    relayUrlHelp: "Supports URLs with embedded credentials (https://token@host)",
+    relayTokenLabel: "Bearer Token (optional)",
+    relayTokenHelp: "Leave blank if unauthenticated or embedded in the URL",
+    phOptional: "Optional",
+    relaySetDefault: "Set as default primary source",
+    relaySaveSubmit: "Save Bridge",
+    impUserLabel: "Label / Email (optional)",
+    impUserHelp: "Used for display in the source pool list",
+    impRegionLabel: "Region Code (optional)",
+    impRegionHelp: "Leave blank to infer from storefront ID",
+    impDeviceLabel: "device.json",
+    impDeviceHelp: "Compatible with Hiro / amcore-hiro-go device exports",
+    impSessionLabel: "session.json",
+    impSessionHelp: "Must include dsid and passwordToken fields",
+    impMergedHelp: "Supports importing combined JSON files exported by this console",
+    impFileBtn: "Choose JSON File",
+    nativeImportSubmit: "Import & Add",
+    kindNative: "Native TS",
+    kindRelay: "Bridge",
+    tagDefault: "Default",
+    tagLimit: "Limit {spec}",
+    limitSpecRpm: "{used}/{max}/m",
+    limitSpecConc: "{max} conc",
+    healthDegraded: "Degraded",
+    healthCooldown: "Cooldown",
+    btnResetHealth: "Reset",
+    regionAuto: "Auto",
+    tokenConfigured: "Token set",
+    tokenNone: "No token",
+    statOk: "{n} ok",
+    statFail: "{n} err",
+    starCurrent: "Current default source",
+    starMake: "Set as default source",
+    actLimits: "Limits",
+    actCheck: "Check",
+    actSlots: "Slots",
+    actExport: "Export",
+    actProbe: "Probe",
+    actEdit: "Edit",
+    actRemove: "Remove",
+    actConfirmRemove: "Confirm",
+    switchToggleTitle: "Enable or disable source",
+    switchEnableAria: "Enable {name}",
+    trayClose: "Close",
+    emptyFilteredTitle: "No matching sources",
+    emptyFilteredDesc: "Switch filter or add a new source above.",
+    emptyPoolTitle: "Source pool is empty",
+    emptyPoolDesc: "Sign in with an Apple ID, add a remote bridge, or import credentials to start routing.",
+    limTrayTitle: "Source Rate Limits · {name}",
+    limRpmLabel: "Max requests per minute",
+    limRpmHelp: "Leave blank for unlimited; excess traffic spills over via EAFP",
+    limConcLabel: "Max concurrent requests",
+    limConcHelp: "Leave blank for unlimited to prevent overloading a single source",
+    limUnlimitedPh: "Unlimited",
+    limClear: "Clear limits",
+    limSave: "Save limits",
+    limClearedMsg: "Source limits cleared",
+    limSavedMsg: "Source limits updated",
+    limSaveFail: "Failed to save source limits",
+    slotsRemoving: "Removing device slot",
+    slotsRemoved: "Device slot removed",
+    slotsRemoveFail: "Failed to remove slot",
+    slotsTitle: "Device Slots",
+    slotsTitleCount: "Device Slots ({n})",
+    slotsEmpty: "No registered device slots found for this account.",
+    slotsRemoveBtn: "Remove slot",
+    toggleEnabled: "Enabled",
+    toggleDisabled: "Disabled",
+    toggleFail: "Failed to toggle source",
+    defaultSet: "Set as default source",
+    defaultFail: "Failed to update default source",
+    healthRestored: "Health status reset",
+    healthResetAllOk: "All source cooldowns reset",
+    resetFail: "Reset failed",
+    removedNative: "Native account removed",
+    removedRelay: "Remote bridge removed",
+    removeFail: "Remove failed",
+    probingRelay: "Probing bridge",
+    probeRelayOk: "Bridge healthy · {ms} ms",
+    probeRelayErr: "Bridge probe failed",
+    probeRelayTray: "Bridge Probe",
+    checkingAccount: "Verifying session & subscription",
+    checkValid: "Session valid",
+    checkInvalid: "Session invalid",
+    checkTrayOk: "Session & Subscription · Valid",
+    checkTrayErr: "Session & Subscription · Invalid",
+    loadingSlots: "Loading device slots",
+    slotsLoaded: "Device slots loaded",
+    loadFail: "Load failed",
+    exportFail: "Export failed",
+    exportOk: "Credentials JSON downloaded",
+    impParsedOk: "Merged credentials JSON loaded",
+    impInvalidJson: "Selected file is not valid JSON",
+    impInvalidPair: "device.json or session.json is not valid JSON",
+    loginConnecting: "Connecting to Apple auth",
+    loginNeed2fa: "Enter the 6-digit code from your trusted device",
+    loginAdded: "Native account added to pool",
+    savingRelay: "Saving bridge",
+    savedRelay: "Bridge saved",
+    saveFail: "Save failed",
+    importingCreds: "Importing credentials",
+    importedAccount: "Native account imported",
+    importFail: "Import failed",
+    outputTitle: "Key Output Capabilities",
+    aesTitle: "Standard AES-128-CBC",
+    aesDesc: "Emits ~115 B compact key + IV; verifies white-box upstreams for modern hardware clients",
+    x86Title: "x86_64 White-Box Template",
+    x86Desc: "Synthesizes ~55 KB templates in ~0.12 ms via GF(2) re-encoding for AM-hook & legacy clients",
+    defFmtTitle: "Default output when format is omitted",
+    defFmtDesc: "Modern clients pass ?format= from /status; legacy clients usually omit it",
+    defFmtAria: "Default key format",
+    defFmtX86: "x86 White-Box",
+    outputNeedOne: "At least one output format must stay enabled",
+    outputApplied: "Active · {fmts}",
+    outputUpdateFail: "Failed to update output formats",
+    probeTitle: "Live Endpoint Inspector",
+    probePrefetch: "Fill Prefetch Key",
+    probeRun: "Run Probe",
+    probeEndpointsAria: "Probe endpoints",
+    probeTargetAria: "Target source",
+    probeAuto: "Auto pool routing",
+    probeNativePrefix: "[Native] ",
+    probeRelayPrefix: "[Bridge] ",
+    probeDisabledSuffix: " (disabled)",
+    probeBypass: "Bypass cache",
+    phAdamId: "adamId, e.g. 1720704575",
+    probeFmtAria: "Key format",
+    probeOptDefFmt: "Default format",
+    probeOptX86: "x86 White-Box",
+    phProbeRegion: "region (optional, e.g. jp)",
+    phProbeLang: "language (optional, e.g. ja-JP)",
+    probeSyllable: "Syllable lyrics",
+    probeReady: "Ready — click Run Probe to inspect live routing and output",
+    probeCopy: "Copy JSON",
+    probeCopied: "Copied",
+    probeRunning: "Probing",
+    probeDoneOk: "Probe completed",
+    probeDoneWarn: "Returned error",
+    probeFailover: "EAFP failover ({n} tries)",
+    policyTitle: "Access & Rate Limits",
+    savePolicy: "Save Policy",
+    originsLabel: "Allowed Origins",
+    originsHelp: "Comma-separated origins; cache hits do not consume origin quotas below",
+    enforceOriginTitle: "Reject public requests missing an Origin header",
+    quotasSub: "Global & per-IP origin-miss quotas (configure per-source limits in Sources)",
+    ipMinLabel: "Per-IP per minute",
+    ipDayLabel: "Per-IP per day",
+    ipConcLabel: "Per-IP concurrency",
+    globalMinLabel: "Global per minute",
+    globalConcLabel: "Global concurrency",
+    unitRpm: "req/m",
+    unitRpd: "req/d",
+    unitConc: "conc",
+    policySaved: "Policy saved",
+    cacheTitle: "Cache Maintenance",
+    cacheSlabTitle: "L2 Cache & Edge Epoch",
+    cacheSummary: "{entries} cached entries ({bytes}, {mem} in memory)",
+    purgeBtn: "Purge Cache & Bump Epoch",
+    purgeOk: "Purged {deleted} entries (Epoch #{epoch})",
+    purgeFail: "Purge failed",
+    navAria: "Primary navigation",
+    navOverview: "Overview",
+    navSources: "Sources",
+    navOutput: "Inspector",
+    navPolicy: "Policy",
+    networkErr: "Network request failed",
+    rollbackErr: "Action failed and was rolled back",
+  },
+  zh: {
+    copyOriginTitle: "复制服务地址",
+    copiedOrigin: "已复制地址",
+    toggleTheme: "切换深浅主题",
+    signOut: "退出登录",
+    disabledTitle: "管理控制台未启用",
+    disabledSub: "需先在 Cloudflare Worker Secrets 中配置 ADMIN_PASSWORD 以开启写权限。",
+    loginTitle: "登录 Hiro Manager",
+    loginSub: "管理原生 Apple ID 源池、远程桥接、流量趋势与限流策略。",
+    loginPassLabel: "管理密码",
+    loginPassHelp: "对应 Worker Secret 中的 ADMIN_PASSWORD",
+    togglePassAria: "切换密码可见性",
+    toggleSecretAria: "切换密钥可见性",
+    loginSubmit: "进入控制台",
+    loginVerifying: "验证中",
+    loginFailed: "登录失败",
+    heroEyebrow: "缓存综合命中率",
+    rangeAria: "统计时间范围",
+    heroTotalUnit: "{n} 请求",
+    heroAvgLat: "均延迟 {ms} ms",
+    heroAllCached: "全缓存命中",
+    heroWaiting: "等待流量",
+    rulerAria: "缓存命中比例标尺",
+    legEdge: "L1 边缘 {n}",
+    legDo: "L2 DO {n}",
+    legOrigin: "回源 {n}",
+    heroFailovers: "EAFP 故障转移 {n} 次",
+    epMixEyebrow: "端点流量分布",
+    pulseClients: "24h 客户端 {clients} · {inflight} 并发",
+    ovSourcesK: "在线源池",
+    ovCacheK: "L2 缓存",
+    ovCacheV: "{n} 条 ({bytes})",
+    ovFormatsK: "密钥输出",
+    trendEyebrow: "请求与缓存命中趋势",
+    cmodeTraffic: "请求量",
+    cmodeHitrate: "命中率",
+    tooltipLine: "{label} · 总 {total} · 命中 {hits} ({rate}%)",
+    topSourcesEyebrow: "主力账号源表现",
+    manageAllSources: "管理全部源",
+    topSourcesEmpty: "暂无账号源，前往「源池」添加。",
+    topSourceShare: "{pct}% 调度占比",
+    topSourceUnit: "次",
+    routingTitle: "多源调度策略",
+    routingDescRR: "直接派发并按真实响应自动避障与跨区熔断，按健康度与最低并发轮询分摊",
+    routingDescFO: "始终优先命中默认主源，仅主源不可用或返回 404 时按健康度顺延切备",
+    stratRR: "EAFP 负载均衡",
+    stratFO: "主备故障转移",
+    stratSwitchedRR: "已切至 EAFP 负载均衡",
+    stratSwitchedFO: "已切至主备故障转移",
+    stratSwitchFail: "切换策略失败",
+    poolTitle: "统一账号源池",
+    filterAll: "全部",
+    filterNative: "原生 TS",
+    filterRelay: "远程桥接",
+    resetAllHealth: "全部恢复",
+    btnImport: "导入凭证",
+    btnAddRelay: "添加远程桥接",
+    btnLoginApple: "登录 Apple ID",
+    btnCollapse: "收起",
+    btnCancel: "取消",
+    appleEmailLabel: "Apple ID 邮箱",
+    appleEmailHelp: "会话凭证保存在 Durable Object SQLite 中",
+    applePassLabel: "密码",
+    applePassHelp: "仅用于向 Apple 签发会话，不落盘明文密码",
+    appleRegionLabel: "地区代码（可选）",
+    appleRegionHelp: "留空按商店区号自动识别，如 jp / us / cn",
+    phAutoDetect: "自动识别",
+    apple2faLabel: "6 位双重认证验证码",
+    apple2faHelp: "输入受信任设备上弹出的 6 位数字后再次提交",
+    applePreProvision: "先走 GSA 预置备设备",
+    nativeLoginSubmit: "登录并加入源池",
+    relayNameLabel: "桥接名称",
+    relayNameHelp: "留空自动使用上游域名作为名称",
+    relayRegionsLabel: "覆盖地区（可选）",
+    relayRegionsHelp: "留空保存时自动探测上游 /status 地区",
+    phAutoProbeRegions: "自动探测，如 jp, us",
+    relayUrlLabel: "上游 Wrapper 地址",
+    relayUrlHelp: "支持直接粘贴带内嵌密钥的 URL",
+    relayTokenLabel: "Bearer Token（可选）",
+    relayTokenHelp: "留空表示无鉴权或沿用地址内嵌凭据",
+    phOptional: "选填",
+    relaySetDefault: "保存后设为默认优先源",
+    relaySaveSubmit: "保存桥接",
+    impUserLabel: "备注邮箱（可选）",
+    impUserHelp: "用于列表展示和账号识别",
+    impRegionLabel: "地区代码（可选）",
+    impRegionHelp: "留空按商店区号自动推导",
+    impDeviceLabel: "device.json 内容",
+    impDeviceHelp: "兼容 Hiro / amcore-hiro-go 导出的设备文件",
+    impSessionLabel: "session.json 内容",
+    impSessionHelp: "需包含 dsid 与 passwordToken 字段",
+    impMergedHelp: "支持直接导入由本控制台导出的合并 JSON 文件",
+    impFileBtn: "选择合并 JSON",
+    nativeImportSubmit: "导入并加入源池",
+    kindNative: "原生 TS",
+    kindRelay: "远程桥接",
+    tagDefault: "默认",
+    tagLimit: "限流 {spec}",
+    limitSpecRpm: "{used}/{max} 分",
+    limitSpecConc: "{max} 并发",
+    healthDegraded: "降级",
+    healthCooldown: "冷却",
+    btnResetHealth: "恢复",
+    regionAuto: "自动",
+    tokenConfigured: "已配 Token",
+    tokenNone: "无 Token",
+    statOk: "{n} 成功",
+    statFail: "{n} 失败",
+    starCurrent: "当前默认优先源",
+    starMake: "设为默认优先源",
+    actLimits: "限流",
+    actCheck: "检查",
+    actSlots: "槽位",
+    actExport: "导出",
+    actProbe: "探测",
+    actEdit: "编辑",
+    actRemove: "移除",
+    actConfirmRemove: "确认移除",
+    switchToggleTitle: "启用或停用该源",
+    switchEnableAria: "启用 {name}",
+    trayClose: "关闭",
+    emptyFilteredTitle: "当前筛选下无账号源",
+    emptyFilteredDesc: "切换筛选条件或点击上方添加新的来源。",
+    emptyPoolTitle: "账号源池为空",
+    emptyPoolDesc: "点击上方登录 Apple ID、添加远程桥接或导入凭证，即可开始统一调度。",
+    limTrayTitle: "单源独立限流 · {name}",
+    limRpmLabel: "单源每分钟上限",
+    limRpmHelp: "留空不限制，触发后 EAFP 自动溢出至其他健康源",
+    limConcLabel: "单源最大并发上限",
+    limConcHelp: "留空不限制，避免单一账号或桥接被并发打满",
+    limUnlimitedPh: "不限",
+    limClear: "清除单源限制",
+    limSave: "保存单源限流",
+    limClearedMsg: "已清除单源限流",
+    limSavedMsg: "单源限流已生效",
+    limSaveFail: "保存单源限流失败",
+    slotsRemoving: "正在移除设备槽位",
+    slotsRemoved: "设备槽位已移除",
+    slotsRemoveFail: "移除槽位失败",
+    slotsTitle: "设备槽位",
+    slotsTitleCount: "设备槽位（{n}）",
+    slotsEmpty: "当前账号无已注册设备槽位记录。",
+    slotsRemoveBtn: "移除槽位",
+    toggleEnabled: "已启用",
+    toggleDisabled: "已停用",
+    toggleFail: "切换启用状态失败",
+    defaultSet: "已设为默认优先源",
+    defaultFail: "切换默认源失败",
+    healthRestored: "已恢复健康状态",
+    healthResetAllOk: "已重置所有源冷却状态",
+    resetFail: "重置失败",
+    removedNative: "原生账号已移除",
+    removedRelay: "远程桥接已移除",
+    removeFail: "移除失败",
+    probingRelay: "正在探测桥接",
+    probeRelayOk: "桥接正常 · {ms} ms",
+    probeRelayErr: "桥接探测异常",
+    probeRelayTray: "桥接探测结果",
+    checkingAccount: "正在校验会话与订阅",
+    checkValid: "会话有效",
+    checkInvalid: "会话异常",
+    checkTrayOk: "会话与订阅状态 · 有效",
+    checkTrayErr: "会话与订阅状态 · 异常",
+    loadingSlots: "正在读取设备槽位",
+    slotsLoaded: "设备槽位已加载",
+    loadFail: "读取失败",
+    exportFail: "导出失败",
+    exportOk: "已下载凭证 JSON",
+    impParsedOk: "已解析合并凭证文件",
+    impInvalidJson: "文件不是合法 JSON",
+    impInvalidPair: "device.json 或 session.json 不是合法 JSON",
+    loginConnecting: "正在连接 Apple 认证服务",
+    loginNeed2fa: "请输入受信任设备上的 6 位验证码",
+    loginAdded: "原生账号已加入源池",
+    savingRelay: "正在保存桥接",
+    savedRelay: "远程桥接已保存",
+    saveFail: "保存失败",
+    importingCreds: "正在导入凭证",
+    importedAccount: "原生账号已导入",
+    importFail: "导入失败",
+    outputTitle: "密钥输出能力",
+    aesTitle: "标准 AES-128-CBC",
+    aesDesc: "输出 ~115 B 紧凑密钥与 IV，对白盒上游自动提取校验，供现代客户端直接硬件解密",
+    x86Title: "x86_64 白盒模板",
+    x86Desc: "基于 GF(2) 数学重编码实时合成 ~55 KB 白盒模板，兼容 AM-hook 与旧版客户端",
+    defFmtTitle: "缺省 format 参数时的默认输出",
+    defFmtDesc: "现代客户端会按 /status 主动传 format 参数，旧版客户端通常省略该参数",
+    defFmtAria: "默认输出格式",
+    defFmtX86: "x86 白盒",
+    outputNeedOne: "至少需保留一种输出格式开启",
+    outputApplied: "已生效 · {fmts}",
+    outputUpdateFail: "更新输出格式失败",
+    probeTitle: "在线接口自测",
+    probePrefetch: "填入预热 Key",
+    probeRun: "发送测试",
+    probeEndpointsAria: "测试端点",
+    probeTargetAria: "目标源",
+    probeAuto: "自动按源池调度",
+    probeNativePrefix: "[原生] ",
+    probeRelayPrefix: "[桥接] ",
+    probeDisabledSuffix: " (已停用)",
+    probeBypass: "跳过缓存",
+    phAdamId: "adamId，如 1720704575",
+    probeFmtAria: "密钥格式",
+    probeOptDefFmt: "默认输出格式",
+    probeOptX86: "x86 白盒",
+    phProbeRegion: "region（可选，如 jp）",
+    phProbeLang: "language（可选，如 ja-JP）",
+    probeSyllable: "逐字歌词",
+    probeReady: "就绪，点击「发送测试」验证实时路由与输出",
+    probeCopy: "复制 JSON",
+    probeCopied: "已复制",
+    probeRunning: "请求中",
+    probeDoneOk: "测试完成",
+    probeDoneWarn: "返回异常",
+    probeFailover: "EAFP 故障转移 ({n}次)",
+    policyTitle: "访问与限流策略",
+    savePolicy: "保存策略配置",
+    originsLabel: "允许的 Origin 列表",
+    originsHelp: "逗号分隔的完整来源，命中缓存不消耗下方回源配额",
+    enforceOriginTitle: "拒绝缺少 Origin 头的公网直连请求",
+    quotasSub: "全局与单 IP 回源限流配额（单源独立限流请在「源池」页按源设置）",
+    ipMinLabel: "单 IP 每分钟上限",
+    ipDayLabel: "单 IP 每日上限",
+    ipConcLabel: "单 IP 并发上限",
+    globalMinLabel: "全局每分钟上限",
+    globalConcLabel: "全局回源并发上限",
+    unitRpm: "次/分",
+    unitRpd: "次/天",
+    unitConc: "并发",
+    policySaved: "策略已保存",
+    cacheTitle: "缓存维护",
+    cacheSlabTitle: "L2 缓存与边缘代次",
+    cacheSummary: "当前缓存 {entries} 条（{bytes}，内存 {mem} 条）",
+    purgeBtn: "清空缓存并递增代次",
+    purgeOk: "已清理 {deleted} 条（Epoch #{epoch}）",
+    purgeFail: "清理失败",
+    navAria: "主导航",
+    navOverview: "总览",
+    navSources: "源池",
+    navOutput: "自测",
+    navPolicy: "策略",
+    networkErr: "网络请求失败",
+    rollbackErr: "操作失败，已回滚",
+  },
+};
+
 const ICONS = {
   eyeOpen: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
   eyeOff: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10.6 10.6A2 2 0 0 0 13.4 13.4"/><path d="M9.9 4.2A10.9 10.9 0 0 1 12 4c6.5 0 10 8 10 8a18.5 18.5 0 0 1-2.2 3.2"/><path d="M6.6 6.6A18.2 18.2 0 0 0 2 12s3.5 8 10 8a10.7 10.7 0 0 0 5.4-1.4"/><line x1="2" y1="2" x2="22" y2="22"/></svg>',
@@ -1772,6 +2285,7 @@ const ICONS = {
 };
 
 const state = {
+  lang: "en",
   overview: null,
   confirmedOverview: null,
   confirmedSeq: 0,
@@ -1793,6 +2307,97 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 const cloneObj = (o) => (o ? JSON.parse(JSON.stringify(o)) : null);
+
+function normalizeLang(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s.startsWith("zh")) return "zh";
+  if (s.startsWith("en")) return "en";
+  return "";
+}
+
+function t(key, vars) {
+  const dict = I18N[state.lang] || I18N.en;
+  let str = dict[key] ?? I18N.en[key] ?? key;
+  if (vars) {
+    for (const [k, v] of Object.entries(vars)) {
+      str = str.replaceAll("{" + k + "}", String(v));
+    }
+  }
+  return str;
+}
+
+function applyStaticI18n() {
+  document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    el.textContent = t(el.dataset.i18n);
+  });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+    el.placeholder = t(el.dataset.i18nPlaceholder);
+  });
+  document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+    el.title = t(el.dataset.i18nTitle);
+  });
+  document.querySelectorAll("[data-i18n-aria]").forEach((el) => {
+    el.setAttribute("aria-label", t(el.dataset.i18nAria));
+  });
+  const lb = $("langBtn");
+  if (lb) {
+    lb.textContent = state.lang === "zh" ? "EN" : "中文";
+    const tip = state.lang === "zh" ? "Switch to English" : "切换为简体中文";
+    lb.title = tip;
+    lb.setAttribute("aria-label", tip);
+  }
+  // Preserve drawer collapse label if a drawer is currently open
+  if ($("loginDrawer")?.classList.contains("open")) $("toggleLoginDrawer").textContent = t("btnCollapse");
+  if ($("relayDrawer")?.classList.contains("open")) $("toggleRelayDrawer").textContent = t("btnCollapse");
+  if ($("importDrawer")?.classList.contains("open")) $("toggleImportDrawer").textContent = t("btnCollapse");
+}
+
+function setLang(next, { persist = true } = {}) {
+  state.lang = next === "zh" ? "zh" : "en";
+  if (persist) {
+    try { localStorage.setItem("hiro_manager_lang", state.lang); } catch {}
+    try {
+      const u = new URL(location.href);
+      if (u.searchParams.has("lang")) {
+        u.searchParams.delete("lang");
+        history.replaceState(null, "", u.pathname + u.search + u.hash);
+      }
+    } catch {}
+  }
+  const reopenedLimitsId = state.openTray.kind === "limits" ? state.openTray.id : "";
+  if (state.openTray.id && !reopenedLimitsId) closeRowTray();
+  applyStaticI18n();
+  if (state.overview) {
+    state.renderedSourceIds = "";
+    renderOverview(state.overview, { skipPolicyInputs: true });
+    if (reopenedLimitsId) {
+      const src = (state.overview.sources || []).find((s) => s.id === reopenedLimitsId);
+      if (src) {
+        state.openTray = { id: "", kind: "", title: "", html: "" };
+        openLimitsTray(src);
+      }
+    }
+  }
+}
+
+function initLang() {
+  let initial = "";
+  try {
+    initial = normalizeLang(new URLSearchParams(location.search).get("lang"));
+  } catch {}
+  if (!initial) {
+    try { initial = normalizeLang(localStorage.getItem("hiro_manager_lang")); } catch {}
+  }
+  if (!initial) {
+    initial = normalizeLang(navigator.language) || "en";
+  }
+  state.lang = initial;
+  applyStaticI18n();
+  $("langBtn")?.addEventListener("click", () => {
+    setLang(state.lang === "zh" ? "en" : "zh", { persist: true });
+  });
+}
 
 function setStatus(id, text, kind = "", autoClearMs = 0) {
   const el = $(id);
@@ -1910,7 +2515,7 @@ async function api(path, opts = {}) {
     try { data = await res.json(); } catch { data = null; }
     return { status: res.status, ok: res.ok, data };
   } catch (err) {
-    return { status: 0, ok: false, data: { msg: err?.message || "网络请求失败" } };
+    return { status: 0, ok: false, data: { msg: err?.message || t("networkErr") } };
   }
 }
 
@@ -1955,7 +2560,7 @@ async function optimisticMutate({ statusId, apply, request, successMsg, failMsg 
       state.overview = cloneObj(state.confirmedOverview);
       renderOverview(state.overview);
     }
-    setStatus(statusId, res.data?.msg || failMsg || "操作失败，已回滚", "err", 4000);
+    setStatus(statusId, res.data?.msg || failMsg || t("rollbackErr"), "err", 4000);
   }
   return res;
 }
@@ -1993,11 +2598,11 @@ function switchTab(tab) {
 
 function closeAllDrawers() {
   ["loginDrawer", "relayDrawer", "importDrawer"].forEach((d) => $(d).classList.remove("open"));
-  $("toggleLoginDrawer").textContent = "登录 Apple ID";
+  $("toggleLoginDrawer").textContent = t("btnLoginApple");
   $("toggleLoginDrawer").classList.add("btn-primary");
   $("toggleLoginDrawer").classList.remove("btn-tonal");
-  $("toggleRelayDrawer").textContent = "添加远程桥接";
-  $("toggleImportDrawer").textContent = "导入凭证";
+  $("toggleRelayDrawer").textContent = t("btnAddRelay");
+  $("toggleImportDrawer").textContent = t("btnImport");
   state.pendingLoginId = "";
   $("twoFactorField").classList.add("hidden");
   $("apple2fa").value = "";
@@ -2010,7 +2615,7 @@ function toggleDrawer(id, btnId) {
   closeAllDrawers();
   if (!wasOpen) {
     drawer.classList.add("open");
-    $(btnId).textContent = "收起";
+    $(btnId).textContent = t("btnCollapse");
     if (id === "loginDrawer") {
       $(btnId).classList.remove("btn-primary");
       $(btnId).classList.add("btn-tonal");
@@ -2027,7 +2632,7 @@ function openEditRelayDrawer(src) {
   $("relayRegions").value = (src.regions || []).join(", ");
   $("relaySetDefault").checked = Boolean(src.isDefault);
   $("relayDrawer").classList.add("open");
-  $("toggleRelayDrawer").textContent = "收起";
+  $("toggleRelayDrawer").textContent = t("btnCollapse");
   $("relayName").focus();
 }
 
@@ -2055,11 +2660,11 @@ function renderAnalytics(ov) {
   const [intPart, decPart] = hitFixed.split(".");
   $("heroInt").textContent = intPart;
   $("heroDec").textContent = "." + decPart + "%";
-  $("heroTotalUnit").textContent = fmtNum(tel.totalRequests) + " 请求";
+  $("heroTotalUnit").textContent = t("heroTotalUnit", { n: fmtNum(tel.totalRequests) });
   $("heroDelta").textContent =
     tel.avgLatencyMs !== null
-      ? "均延迟 " + tel.avgLatencyMs + " ms"
-      : (tel.totalRequests > 0 ? "全缓存命中" : "等待流量");
+      ? t("heroAvgLat", { ms: tel.avgLatencyMs })
+      : (tel.totalRequests > 0 ? t("heroAllCached") : t("heroWaiting"));
 
   // 48-tick proportional segmented ruler
   const totalTicks = 48;
@@ -2086,10 +2691,10 @@ function renderAnalytics(ov) {
   }
   $("tickRuler").innerHTML = rulerHtml.join("");
 
-  $("legEdge").textContent = "L1 边缘 " + fmtNum(tel.edgeHits);
-  $("legDo").textContent = "L2 DO " + fmtNum(tel.doHits + tel.coalesced);
-  $("legOrigin").textContent = "回源 " + fmtNum(tel.originOk + tel.originErr);
-  $("heroExtraStat").textContent = "EAFP 故障转移 " + fmtNum(tel.failovers) + " 次";
+  $("legEdge").textContent = t("legEdge", { n: fmtNum(tel.edgeHits) });
+  $("legDo").textContent = t("legDo", { n: fmtNum(tel.doHits + tel.coalesced) });
+  $("legOrigin").textContent = t("legOrigin", { n: fmtNum(tel.originOk + tel.originErr) });
+  $("heroExtraStat").textContent = t("heroFailovers", { n: fmtNum(tel.failovers) });
 
   // Endpoint Distribution Bars
   const eps = [
@@ -2112,10 +2717,12 @@ function renderAnalytics(ov) {
   const enabledSources = sources.filter((s) => s.enabled);
   const c = ov.metrics?.cache || { memoryEntries: 0, sqliteEntries: 0, sqliteBytes: 0 };
   const cacheCount = c.sqliteEntries || c.memoryEntries || 0;
-  $("pulseClients").textContent =
-    "24h 客户端 " + fmtNum(ov.metrics?.activeClients24h || 0) + " · " + (ov.metrics?.activeGlobalInFlight || 0) + " 并发";
+  $("pulseClients").textContent = t("pulseClients", {
+    clients: fmtNum(ov.metrics?.activeClients24h || 0),
+    inflight: ov.metrics?.activeGlobalInFlight || 0,
+  });
   $("ovSources").textContent = enabledSources.length + " / " + sources.length;
-  $("ovCache").textContent = fmtNum(cacheCount) + " 条 (" + fmtBytes(c.sqliteBytes) + ")";
+  $("ovCache").textContent = t("ovCacheV", { n: fmtNum(cacheCount), bytes: fmtBytes(c.sqliteBytes) });
   $("ovFormats").textContent = (ov.output?.keyFormats || ["aes128cbc"]).join(" + ");
 
   renderTrendChart(tel);
@@ -2208,7 +2815,7 @@ function renderTrendChart(tel) {
 function renderTopSources(sources, trafficStats) {
   const container = $("topSourcesGrid");
   if (!sources.length) {
-    container.innerHTML = '<div class="empty-state" style="grid-column:1/-1;padding:28px 16px"><p class="empty-desc">暂无账号源，前往「源池」添加。</p></div>';
+    container.innerHTML = '<div class="empty-state" style="grid-column:1/-1;padding:28px 16px"><p class="empty-desc">' + escapeHtml(t("topSourcesEmpty")) + "</p></div>";
     return;
   }
   const statMap = new Map(trafficStats.map((t) => [t.sourceId, t]));
@@ -2248,11 +2855,11 @@ function renderTopSources(sources, trafficStats) {
           '<span class="' + healthDotClass(s) + '" style="margin-top:0"></span>' +
         "</div>" +
         '<div class="src-perf-name">' + escapeHtml(s.name) + "</div>" +
-        '<div class="src-perf-sub">' + (s.kind === "native" ? "原生 TS" : "远程桥接") + (lat != null ? " · " + lat + " ms" : "") + "</div>" +
+        '<div class="src-perf-sub">' + escapeHtml(s.kind === "native" ? t("kindNative") : t("kindRelay")) + (lat != null ? " · " + lat + " ms" : "") + "</div>" +
       "</div>" +
       '<div>' +
-        '<div class="src-perf-share">' + share.toFixed(1) + '% 调度占比</div>' +
-        '<div class="src-perf-val">' + fmtNum(reqs) + '<span style="font-size:12px;font-weight:400;color:var(--fg-muted);margin-left:4px">次</span></div>' +
+        '<div class="src-perf-share">' + escapeHtml(t("topSourceShare", { pct: share.toFixed(1) })) + "</div>" +
+        '<div class="src-perf-val">' + fmtNum(reqs) + '<span style="font-size:12px;font-weight:400;color:var(--fg-muted);margin-left:4px">' + escapeHtml(t("topSourceUnit")) + "</span></div>" +
         '<div class="mini-ticks">' + ticks.join("") + "</div>" +
       "</div>" +
     "</button>";
@@ -2278,14 +2885,15 @@ function renderOverview(ov, opts = {}) {
   $("stratRRBtn").setAttribute("aria-pressed", strat === "round-robin" ? "true" : "false");
   $("stratFailoverBtn").classList.toggle("active", strat === "failover");
   $("stratFailoverBtn").setAttribute("aria-pressed", strat === "failover" ? "true" : "false");
-  $("routingDesc").textContent = strat === "round-robin"
-    ? "直接派发并按真实响应自动避障与跨区熔断，按健康度与最低并发轮询分摊"
-    : "始终优先命中默认主源，仅主源不可用或返回 404 时按健康度顺延切备";
+  $("routingDesc").textContent = strat === "round-robin" ? t("routingDescRR") : t("routingDescFO");
 
   const c = ov.metrics?.cache || { memoryEntries: 0, sqliteEntries: 0, sqliteBytes: 0 };
   const cacheCount = c.sqliteEntries || c.memoryEntries || 0;
-  $("cachePolicySummary").textContent =
-    "当前缓存 " + fmtNum(cacheCount) + " 条（" + fmtBytes(c.sqliteBytes) + "，内存 " + fmtNum(c.memoryEntries) + " 条）";
+  $("cachePolicySummary").textContent = t("cacheSummary", {
+    entries: fmtNum(cacheCount),
+    bytes: fmtBytes(c.sqliteBytes),
+    mem: fmtNum(c.memoryEntries),
+  });
 
   const aesOn = Boolean(ov.output?.aes128cbc);
   const x86On = Boolean(ov.output?.x86);
@@ -2300,9 +2908,9 @@ function renderOverview(ov, opts = {}) {
   $("defFmtAes").setAttribute("aria-pressed", isDefAes ? "true" : "false");
 
   const prevInst = $("probeInstance").value;
-  const optHtml = '<option value="">自动按源池调度</option>' +
+  const optHtml = '<option value="">' + escapeHtml(t("probeAuto")) + "</option>" +
     sources.map((s) => {
-      const label = (s.kind === "native" ? "[原生] " : "[桥接] ") + s.name + (s.enabled ? "" : " (已停用)");
+      const label = (s.kind === "native" ? t("probeNativePrefix") : t("probeRelayPrefix")) + s.name + (s.enabled ? "" : t("probeDisabledSuffix"));
       return '<option value="' + escapeHtml(s.id) + '">' + escapeHtml(label) + "</option>";
     }).join("");
   if ($("probeInstance").innerHTML !== optHtml) {
@@ -2325,13 +2933,13 @@ function renderOverview(ov, opts = {}) {
 }
 
 function buildSourceMetaText(s) {
-  const regionsText = s.regions && s.regions.length ? s.regions.map((r) => r.toUpperCase()).join(", ") : "自动";
+  const regionsText = s.regions && s.regions.length ? s.regions.map((r) => r.toUpperCase()).join(", ") : t("regionAuto");
   const parts = s.kind === "native"
     ? [regionsText, "DSID " + (s.dsid || "-"), "Storefront " + (s.storefront || "-")]
-    : [regionsText, s.url || "-", s.hasToken ? "已配 Token" : "无 Token"];
+    : [regionsText, s.url || "-", s.hasToken ? t("tokenConfigured") : t("tokenNone")];
   const h = s.health;
   if (h && (h.okCount > 0 || h.failCount > 0)) {
-    const stat = h.okCount + " 成功" + (h.failCount > 0 ? " / " + h.failCount + " 失败" : "");
+    const stat = t("statOk", { n: h.okCount }) + (h.failCount > 0 ? " / " + t("statFail", { n: h.failCount }) : "");
     parts.push(stat + (h.lastLatencyMs != null ? " · " + h.lastLatencyMs + " ms" : ""));
   }
   return parts.join(" · ");
@@ -2343,12 +2951,12 @@ function buildLimitTagHtml(s) {
   const parts = [];
   if (lim.maxPerMinute != null) {
     const used = s.health?.rpmUsed ?? 0;
-    parts.push(used + "/" + lim.maxPerMinute + " 分");
+    parts.push(t("limitSpecRpm", { used, max: lim.maxPerMinute }));
   }
   if (lim.maxConcurrency != null) {
-    parts.push(lim.maxConcurrency + " 并发");
+    parts.push(t("limitSpecConc", { max: lim.maxConcurrency }));
   }
-  return '<span class="src-tag-limit">限流 ' + escapeHtml(parts.join(" · ")) + "</span>";
+  return '<span class="src-tag-limit">' + escapeHtml(t("tagLimit", { spec: parts.join(" · ") })) + "</span>";
 }
 
 function buildHealthTagHtml(s) {
@@ -2357,9 +2965,9 @@ function buildHealthTagHtml(s) {
   if (!h || h.status === "healthy") return "";
   const rem = fmtCooldown(h.cooldownRemainingMs);
   const cls = h.status === "degraded" ? "src-tag-err" : "src-tag-warn";
-  const label = (h.status === "degraded" ? "降级" : "冷却") + (rem ? " " + rem : "");
+  const label = (h.status === "degraded" ? t("healthDegraded") : t("healthCooldown")) + (rem ? " " + rem : "");
   return '<span class="' + cls + '" title="' + escapeHtml(h.lastError || "") + '">' + escapeHtml(label) + "</span>" +
-    '<button class="inline-reset-link" data-act="reset-health" data-id="' + escapeHtml(s.id) + '" type="button">恢复</button>';
+    '<button class="inline-reset-link" data-act="reset-health" data-id="' + escapeHtml(s.id) + '" type="button">' + escapeHtml(t("btnResetHealth")) + "</button>";
 }
 
 function healthDotClass(s) {
@@ -2379,8 +2987,8 @@ function renderSources(allSources) {
     state.renderedSourceIds = "";
     container.innerHTML =
       '<div class="empty-state">' +
-        '<p class="empty-title">' + (allSources.length ? "当前筛选下无账号源" : "账号源池为空") + "</p>" +
-        '<p class="empty-desc">' + (allSources.length ? "切换筛选条件或点击上方添加新的来源。" : "点击上方登录 Apple ID、添加远程桥接或导入凭证，即可开始统一调度。") + "</p>" +
+        '<p class="empty-title">' + escapeHtml(allSources.length ? t("emptyFilteredTitle") : t("emptyPoolTitle")) + "</p>" +
+        '<p class="empty-desc">' + escapeHtml(allSources.length ? t("emptyFilteredDesc") : t("emptyPoolDesc")) + "</p>" +
       "</div>";
     return;
   }
@@ -2412,7 +3020,7 @@ function renderSources(allSources) {
         starBtn.classList.toggle("is-default", Boolean(s.isDefault && s.enabled));
         starBtn.disabled = !s.enabled || Boolean(s.isDefault);
         starBtn.innerHTML = s.isDefault && s.enabled ? ICONS.starFilled : ICONS.star;
-        starBtn.title = s.isDefault && s.enabled ? "当前默认优先源" : "设为默认优先源";
+        starBtn.title = s.isDefault && s.enabled ? t("starCurrent") : t("starMake");
       }
       const toggleInput = item.querySelector('[data-act="toggle"]');
       if (toggleInput && toggleInput.checked !== Boolean(s.enabled)) {
@@ -2426,16 +3034,16 @@ function renderSources(allSources) {
   container.innerHTML = sources.map((s) => {
     const isDef = Boolean(s.isDefault && s.enabled);
     const kindHtml = s.kind === "native"
-      ? '<span class="src-tag-native">原生 TS</span>'
-      : '<span class="src-tag-relay">远程桥接</span>';
+      ? '<span class="src-tag-native">' + escapeHtml(t("kindNative")) + "</span>"
+      : '<span class="src-tag-relay">' + escapeHtml(t("kindRelay")) + "</span>";
     const secondaryBtns = s.kind === "native"
-      ? '<button class="btn btn-ghost btn-xs" data-act="limits" data-id="' + escapeHtml(s.id) + '" type="button">限流</button>' +
-        '<button class="btn btn-ghost btn-xs" data-act="check" data-id="' + escapeHtml(s.id) + '" type="button">检查</button>' +
-        '<button class="btn btn-ghost btn-xs" data-act="slots" data-id="' + escapeHtml(s.id) + '" type="button">槽位</button>' +
-        '<button class="btn btn-ghost btn-xs" data-act="export" data-id="' + escapeHtml(s.id) + '" type="button">导出</button>'
-      : '<button class="btn btn-ghost btn-xs" data-act="limits" data-id="' + escapeHtml(s.id) + '" type="button">限流</button>' +
-        '<button class="btn btn-ghost btn-xs" data-act="probe-relay" data-id="' + escapeHtml(s.id) + '" type="button">探测</button>' +
-        '<button class="btn btn-ghost btn-xs" data-act="edit-relay" data-id="' + escapeHtml(s.id) + '" type="button">编辑</button>';
+      ? '<button class="btn btn-ghost btn-xs" data-act="limits" data-id="' + escapeHtml(s.id) + '" type="button">' + escapeHtml(t("actLimits")) + "</button>" +
+        '<button class="btn btn-ghost btn-xs" data-act="check" data-id="' + escapeHtml(s.id) + '" type="button">' + escapeHtml(t("actCheck")) + "</button>" +
+        '<button class="btn btn-ghost btn-xs" data-act="slots" data-id="' + escapeHtml(s.id) + '" type="button">' + escapeHtml(t("actSlots")) + "</button>" +
+        '<button class="btn btn-ghost btn-xs" data-act="export" data-id="' + escapeHtml(s.id) + '" type="button">' + escapeHtml(t("actExport")) + "</button>"
+      : '<button class="btn btn-ghost btn-xs" data-act="limits" data-id="' + escapeHtml(s.id) + '" type="button">' + escapeHtml(t("actLimits")) + "</button>" +
+        '<button class="btn btn-ghost btn-xs" data-act="probe-relay" data-id="' + escapeHtml(s.id) + '" type="button">' + escapeHtml(t("actProbe")) + "</button>" +
+        '<button class="btn btn-ghost btn-xs" data-act="edit-relay" data-id="' + escapeHtml(s.id) + '" type="button">' + escapeHtml(t("actEdit")) + "</button>";
 
     const trayOpen = state.openTray.id === s.id;
     return '<div class="m3-item source-item' + (s.enabled ? "" : " disabled") + (trayOpen ? " tray-expanded" : "") + '" data-source-id="' + escapeHtml(s.id) + '">' +
@@ -2446,7 +3054,7 @@ function renderSources(allSources) {
             '<div class="src-title-line">' +
               '<span class="src-name">' + escapeHtml(s.name) + "</span>" +
               kindHtml +
-              '<span class="src-tag-default' + (isDef ? "" : " hidden") + '">默认</span>' +
+              '<span class="src-tag-default' + (isDef ? "" : " hidden") + '">' + escapeHtml(t("tagDefault")) + "</span>" +
               '<span class="src-limit-slot">' + buildLimitTagHtml(s) + "</span>" +
               '<span class="src-health-slot" style="display:inline-flex;align-items:center;gap:6px">' + buildHealthTagHtml(s) + "</span>" +
             "</div>" +
@@ -2454,14 +3062,14 @@ function renderSources(allSources) {
           "</div>" +
         "</div>" +
         '<div class="source-controls">' +
-          '<button class="star-btn' + (isDef ? " is-default" : "") + '" data-act="default" data-id="' + escapeHtml(s.id) + '" type="button" ' + (!s.enabled || isDef ? "disabled " : "") + 'title="' + (isDef ? "当前默认优先源" : "设为默认优先源") + '" aria-label="设为默认优先源">' +
+          '<button class="star-btn' + (isDef ? " is-default" : "") + '" data-act="default" data-id="' + escapeHtml(s.id) + '" type="button" ' + (!s.enabled || isDef ? "disabled " : "") + 'title="' + escapeHtml(isDef ? t("starCurrent") : t("starMake")) + '" aria-label="' + escapeHtml(t("starMake")) + '">' +
             (isDef ? ICONS.starFilled : ICONS.star) +
           "</button>" +
           secondaryBtns +
-          '<button class="btn btn-danger-ghost btn-xs" style="min-width:50px" data-act="delete" data-kind="' + escapeHtml(s.kind) + '" data-id="' + escapeHtml(s.id) + '" type="button">移除</button>' +
+          '<button class="btn btn-danger-ghost btn-xs" style="min-width:54px" data-act="delete" data-kind="' + escapeHtml(s.kind) + '" data-id="' + escapeHtml(s.id) + '" type="button">' + escapeHtml(t("actRemove")) + "</button>" +
           '<span class="controls-sep" aria-hidden="true"></span>' +
-          '<label class="switch" title="启用或停用该源">' +
-            '<input type="checkbox" data-act="toggle" data-id="' + escapeHtml(s.id) + '"' + (s.enabled ? " checked" : "") + ' aria-label="启用 ' + escapeHtml(s.name) + '" />' +
+          '<label class="switch" title="' + escapeHtml(t("switchToggleTitle")) + '">' +
+            '<input type="checkbox" data-act="toggle" data-id="' + escapeHtml(s.id) + '"' + (s.enabled ? " checked" : "") + ' aria-label="' + escapeHtml(t("switchEnableAria", { name: s.name })) + '" />' +
             '<span class="slider"></span>' +
           "</label>" +
         "</div>" +
@@ -2471,7 +3079,7 @@ function renderSources(allSources) {
           '<div class="row-tray-body">' +
             '<div class="tray-head">' +
               '<span class="tray-title">' + escapeHtml(trayOpen ? state.openTray.title : "") + "</span>" +
-              '<button class="btn btn-ghost btn-xs" data-close-tray type="button">关闭</button>' +
+              '<button class="btn btn-ghost btn-xs" data-close-tray type="button">' + escapeHtml(t("trayClose")) + "</button>" +
             "</div>" +
             '<div class="tray-content">' + (trayOpen ? state.openTray.html : "") + "</div>" +
           "</div>" +
@@ -2516,29 +3124,29 @@ function openLimitsTray(src) {
     '<form class="src-limits-form">' +
       '<div class="grid-2">' +
         '<div class="field">' +
-          '<label class="field-label">单源每分钟上限</label>' +
-          '<p class="field-help">留空不限制，触发后 EAFP 自动溢出至其他健康源</p>' +
+          '<label class="field-label">' + escapeHtml(t("limRpmLabel")) + "</label>" +
+          '<p class="field-help">' + escapeHtml(t("limRpmHelp")) + "</p>" +
           '<div class="input-unit-wrap">' +
-            '<input class="num-input lim-rpm" type="number" min="1" placeholder="不限" value="' + escapeHtml(maxMin) + '" />' +
-            '<span class="input-unit">次/分</span>' +
+            '<input class="num-input lim-rpm" type="number" min="1" placeholder="' + escapeHtml(t("limUnlimitedPh")) + '" value="' + escapeHtml(maxMin) + '" />' +
+            '<span class="input-unit">' + escapeHtml(t("unitRpm")) + "</span>" +
           "</div>" +
         "</div>" +
         '<div class="field">' +
-          '<label class="field-label">单源最大并发上限</label>' +
-          '<p class="field-help">留空不限制，避免单一账号或桥接被并发打满</p>' +
+          '<label class="field-label">' + escapeHtml(t("limConcLabel")) + "</label>" +
+          '<p class="field-help">' + escapeHtml(t("limConcHelp")) + "</p>" +
           '<div class="input-unit-wrap">' +
-            '<input class="num-input lim-conc" type="number" min="1" placeholder="不限" value="' + escapeHtml(maxConc) + '" />' +
-            '<span class="input-unit">并发</span>' +
+            '<input class="num-input lim-conc" type="number" min="1" placeholder="' + escapeHtml(t("limUnlimitedPh")) + '" value="' + escapeHtml(maxConc) + '" />' +
+            '<span class="input-unit">' + escapeHtml(t("unitConc")) + "</span>" +
           "</div>" +
         "</div>" +
       "</div>" +
       '<div class="form-foot" style="margin-top:12px">' +
-        '<button class="btn btn-ghost btn-xs lim-clear" type="button">清除单源限制</button>' +
-        '<button class="btn btn-primary btn-xs" type="submit">保存单源限流</button>' +
+        '<button class="btn btn-ghost btn-xs lim-clear" type="button">' + escapeHtml(t("limClear")) + "</button>" +
+        '<button class="btn btn-primary btn-xs" type="submit">' + escapeHtml(t("limSave")) + "</button>" +
       "</div>" +
     "</form>";
 
-  openRowTray(src.id, "limits", "单源独立限流 · " + src.name, html, (tray) => {
+  openRowTray(src.id, "limits", t("limTrayTitle", { name: src.name }), html, (tray) => {
     const form = tray.querySelector(".src-limits-form");
     const rpmInput = tray.querySelector(".lim-rpm");
     const concInput = tray.querySelector(".lim-conc");
@@ -2555,8 +3163,8 @@ function openLimitsTray(src) {
             method: "POST",
             body: JSON.stringify({ id: src.id, maxPerMinute: nextRpm, maxConcurrency: nextConc }),
           }),
-        successMsg: nextRpm == null && nextConc == null ? "已清除单源限流" : "单源限流已生效",
-        failMsg: "保存单源限流失败",
+        successMsg: nextRpm == null && nextConc == null ? t("limClearedMsg") : t("limSavedMsg"),
+        failMsg: t("limSaveFail"),
       });
     };
     form.addEventListener("submit", (e) => {
@@ -2572,24 +3180,24 @@ function openLimitsTray(src) {
 async function handleRemoveDeviceSlot(accountId, guid, btn) {
   const row = btn.closest(".slot-row");
   if (row) row.style.opacity = "0.4";
-  setStatus("poolStatus", "正在移除设备槽位", "");
+  setStatus("poolStatus", t("slotsRemoving"), "");
   const res = await api("/_admin/accounts/slots/remove", {
     method: "POST",
     body: JSON.stringify({ id: accountId, guid }),
   });
   if (res.ok && res.data?.ok) {
-    setStatus("poolStatus", "设备槽位已移除", "ok", 2600);
+    setStatus("poolStatus", t("slotsRemoved"), "ok", 2600);
     renderSlotsTray(accountId, res.data.slots);
   } else {
     if (row) row.style.opacity = "1";
-    setStatus("poolStatus", res.data?.msg || "移除槽位失败", "err", 3500);
+    setStatus("poolStatus", res.data?.msg || t("slotsRemoveFail"), "err", 3500);
   }
 }
 
 function renderSlotsTray(accountId, slotsPayload) {
   const slots = Array.isArray(slotsPayload?.slots) ? slotsPayload.slots : (Array.isArray(slotsPayload) ? slotsPayload : []);
   if (!slots.length) {
-    openRowTray(accountId, "slots", "设备槽位", '<div class="field-help" style="margin:0">当前账号无已注册设备槽位记录。</div>');
+    openRowTray(accountId, "slots", t("slotsTitle"), '<div class="field-help" style="margin:0">' + escapeHtml(t("slotsEmpty")) + "</div>");
     return;
   }
   const html = '<div class="slot-list">' + slots.map((sl) => {
@@ -2598,10 +3206,10 @@ function renderSlotsTray(accountId, slotsPayload) {
     const lastUsed = sl.lastUsed ? " · " + escapeHtml(String(sl.lastUsed).slice(0, 19).replace("T", " ")) : "";
     return '<div class="slot-row">' +
       '<div><strong>' + escapeHtml(label) + '</strong> <span class="slot-guid">' + escapeHtml(guid) + lastUsed + "</span></div>" +
-      (guid ? '<button class="btn btn-danger-ghost btn-xs" data-remove-slot="' + escapeHtml(guid) + '" type="button">移除槽位</button>' : "") +
+      (guid ? '<button class="btn btn-danger-ghost btn-xs" data-remove-slot="' + escapeHtml(guid) + '" type="button">' + escapeHtml(t("slotsRemoveBtn")) + "</button>" : "") +
     "</div>";
   }).join("") + "</div>";
-  openRowTray(accountId, "slots", "设备槽位（" + slots.length + "）", html);
+  openRowTray(accountId, "slots", t("slotsTitleCount", { n: slots.length }), html);
 }
 
 function wireSourceListEvents(container) {
@@ -2629,8 +3237,8 @@ function wireSourceListEvents(container) {
           ov.cacheEpoch = (ov.cacheEpoch || 1) + 1;
         },
         request: () => api("/_admin/sources/toggle", { method: "POST", body: JSON.stringify({ id, enabled }) }),
-        successMsg: enabled ? "已启用" : "已停用",
-        failMsg: "切换启用状态失败",
+        successMsg: enabled ? t("toggleEnabled") : t("toggleDisabled"),
+        failMsg: t("toggleFail"),
       });
     });
   });
@@ -2645,7 +3253,7 @@ function clearDeleteConfirm() {
   if (state.confirmDelete.id) {
     const oldBtn = document.querySelector('button[data-act="delete"][data-id="' + CSS.escape(state.confirmDelete.id) + '"]');
     if (oldBtn) {
-      oldBtn.textContent = "移除";
+      oldBtn.textContent = t("actRemove");
       oldBtn.className = "btn btn-danger-ghost btn-xs";
     }
   }
@@ -2667,8 +3275,8 @@ async function handleSourceAction(act, id, btn) {
         ov.cacheEpoch = (ov.cacheEpoch || 1) + 1;
       },
       request: () => api("/_admin/sources/default", { method: "POST", body: JSON.stringify({ id }) }),
-      successMsg: "已设为默认优先源",
-      failMsg: "切换默认源失败",
+      successMsg: t("defaultSet"),
+      failMsg: t("defaultFail"),
     });
     return;
   }
@@ -2686,8 +3294,8 @@ async function handleSourceAction(act, id, btn) {
         }
       },
       request: () => api("/_admin/sources/reset-health", { method: "POST", body: JSON.stringify({ id }) }),
-      successMsg: "已恢复健康状态",
-      failMsg: "重置失败",
+      successMsg: t("healthRestored"),
+      failMsg: t("resetFail"),
     });
     return;
   }
@@ -2697,7 +3305,7 @@ async function handleSourceAction(act, id, btn) {
     if (state.confirmDelete.id !== id) {
       clearDeleteConfirm();
       state.confirmDelete.id = id;
-      btn.textContent = "确认移除";
+      btn.textContent = t("actConfirmRemove");
       btn.className = "btn btn-danger-confirm btn-xs";
       state.confirmDelete.timer = setTimeout(clearDeleteConfirm, 3200);
       return;
@@ -2714,8 +3322,8 @@ async function handleSourceAction(act, id, btn) {
         ov.cacheEpoch = (ov.cacheEpoch || 1) + 1;
       },
       request: () => api(endpoint, { method: "POST", body: JSON.stringify({ id }) }),
-      successMsg: kind === "native" ? "原生账号已移除" : "远程桥接已移除",
-      failMsg: "移除失败",
+      successMsg: kind === "native" ? t("removedNative") : t("removedRelay"),
+      failMsg: t("removeFail"),
     });
     return;
   }
@@ -2728,7 +3336,7 @@ async function handleSourceAction(act, id, btn) {
 
   if (act === "probe-relay") {
     if (state.openTray.id === id && state.openTray.kind === "probe") { closeRowTray(); return; }
-    setStatus("poolStatus", "正在探测桥接", "");
+    setStatus("poolStatus", t("probingRelay"), "");
     const res = await api("/_admin/relays/probe", { method: "POST", body: JSON.stringify({ id }) });
     if (res.data?.overview && state.pendingMutations === 0) {
       state.confirmedOverview = cloneObj(res.data.overview);
@@ -2737,14 +3345,14 @@ async function handleSourceAction(act, id, btn) {
     const p = res.data?.probe;
     setStatus(
       "poolStatus",
-      res.ok && p?.ok ? "桥接正常 · " + p.elapsedMs + " ms" : "桥接探测异常",
+      res.ok && p?.ok ? t("probeRelayOk", { ms: p.elapsedMs }) : t("probeRelayErr"),
       res.ok && p?.ok ? "ok" : "warn",
       3500,
     );
     openRowTray(
       id,
       "probe",
-      "桥接探测结果" + (p ? " · HTTP " + p.status + " · " + p.elapsedMs + " ms" : ""),
+      t("probeRelayTray") + (p ? " · HTTP " + p.status + " · " + p.elapsedMs + " ms" : ""),
       '<pre class="probe-code" style="padding:12px 14px;background:var(--surface);border-radius:16px">' +
         highlightJson(p ?? res.data) +
       "</pre>",
@@ -2754,14 +3362,14 @@ async function handleSourceAction(act, id, btn) {
 
   if (act === "check") {
     if (state.openTray.id === id && state.openTray.kind === "check") { closeRowTray(); return; }
-    setStatus("poolStatus", "正在校验会话与订阅", "");
+    setStatus("poolStatus", t("checkingAccount"), "");
     const res = await api("/_admin/accounts/check", { method: "POST", body: JSON.stringify({ id }) });
     const ok = res.ok && res.data?.valid;
-    setStatus("poolStatus", ok ? "会话有效" : (res.data?.reason || res.data?.msg || "会话异常"), ok ? "ok" : "warn", 3500);
+    setStatus("poolStatus", ok ? t("checkValid") : (res.data?.reason || res.data?.msg || t("checkInvalid")), ok ? "ok" : "warn", 3500);
     openRowTray(
       id,
       "check",
-      ok ? "会话与订阅状态 · 有效" : "会话与订阅状态 · 异常",
+      ok ? t("checkTrayOk") : t("checkTrayErr"),
       '<pre class="probe-code" style="padding:12px 14px;background:var(--surface);border-radius:16px">' +
         highlightJson(res.data) +
       "</pre>",
@@ -2771,27 +3379,27 @@ async function handleSourceAction(act, id, btn) {
 
   if (act === "slots") {
     if (state.openTray.id === id && state.openTray.kind === "slots") { closeRowTray(); return; }
-    setStatus("poolStatus", "正在读取设备槽位", "");
+    setStatus("poolStatus", t("loadingSlots"), "");
     const res = await api("/_admin/accounts/slots", { method: "POST", body: JSON.stringify({ id }) });
     if (res.ok && res.data?.ok) {
-      setStatus("poolStatus", "设备槽位已加载", "ok", 2200);
+      setStatus("poolStatus", t("slotsLoaded"), "ok", 2200);
       renderSlotsTray(id, res.data.slots);
     } else {
-      setStatus("poolStatus", res.data?.msg || "读取失败", "err", 3500);
+      setStatus("poolStatus", res.data?.msg || t("loadFail"), "err", 3500);
     }
     return;
   }
 
   if (act === "export") {
     const res = await api("/_admin/accounts/export", { method: "POST", body: JSON.stringify({ id }) });
-    if (!res.ok) { setStatus("poolStatus", res.data?.msg || "导出失败", "err", 3500); return; }
+    if (!res.ok) { setStatus("poolStatus", res.data?.msg || t("exportFail"), "err", 3500); return; }
     const blob = new Blob([JSON.stringify({ device: res.data.device, session: res.data.session }, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "hiro-native-account-" + id.slice(0, 8) + ".json";
     a.click();
     URL.revokeObjectURL(a.href);
-    setStatus("poolStatus", "已下载凭证 JSON", "ok", 2600);
+    setStatus("poolStatus", t("exportOk"), "ok", 2600);
   }
 }
 
@@ -2800,7 +3408,7 @@ function saveOutputConfigOptimistic(patch) {
   const nextX86 = "outputX86Whitebox" in patch ? patch.outputX86Whitebox : $("capX86").checked;
   if (!nextAes && !nextX86) {
     if (state.overview) renderOverview(state.overview, { skipPolicyInputs: true });
-    setStatus("outputStatus", "至少需保留一种输出格式开启", "warn", 2800);
+    setStatus("outputStatus", t("outputNeedOne"), "warn", 2800);
     return;
   }
   const nextDef = "defaultKeyFormat" in patch
@@ -2830,8 +3438,8 @@ function saveOutputConfigOptimistic(patch) {
           defaultKeyFormat: nextDef,
         }),
       }),
-    successMsg: (d) => "已生效 · " + (d?.output?.keyFormats || []).join(" + "),
-    failMsg: "更新输出格式失败",
+    successMsg: (d) => t("outputApplied", { fmts: (d?.output?.keyFormats || []).join(" + ") }),
+    failMsg: t("outputUpdateFail"),
   });
 }
 
@@ -2852,7 +3460,7 @@ function selectProbeEndpoint(ep) {
 }
 
 async function runProbe() {
-  setStatus("probeStatus", "请求中", "");
+  setStatus("probeStatus", t("probeRunning"), "");
   const ep = state.probeEndpoint;
   const payload = {
     endpoint: ep,
@@ -2882,7 +3490,7 @@ async function runProbe() {
   const parts = ['<span class="status-code ' + stCls + '">HTTP ' + st + "</span>"];
   if (res.data.cache) parts.push("<span>" + escapeHtml(res.data.cache) + "</span>");
   if (res.data.source) parts.push("<span>" + escapeHtml(res.data.source) + "</span>");
-  if (res.data.failover) parts.push('<span class="status-code warn">EAFP 故障转移 (' + (res.data.attempts || 2) + "次)</span>");
+  if (res.data.failover) parts.push('<span class="status-code warn">' + escapeHtml(t("probeFailover", { n: res.data.attempts || 2 })) + "</span>");
   if (res.data.keyFormat) parts.push("<span>" + escapeHtml(res.data.keyFormat) + "</span>");
   if (typeof res.data.bytes === "number") parts.push("<span>" + fmtBytes(res.data.bytes) + "</span>");
   if (typeof res.data.elapsedMs === "number") parts.push("<span>" + res.data.elapsedMs + " ms</span>");
@@ -2892,7 +3500,7 @@ async function runProbe() {
   state.lastProbeRaw = JSON.stringify(body, null, 2);
   $("probeOutput").innerHTML = highlightJson(body);
   $("probeCopyBtn").classList.remove("hidden");
-  setStatus("probeStatus", res.data.ok ? "测试完成" : "返回异常", res.data.ok ? "ok" : "warn", 2600);
+  setStatus("probeStatus", res.data.ok ? t("probeDoneOk") : t("probeDoneWarn"), res.data.ok ? "ok" : "warn", 2600);
 
   if (res.data.overview && state.pendingMutations === 0) {
     state.confirmedOverview = cloneObj(res.data.overview);
@@ -2945,7 +3553,12 @@ function wireChartHover() {
     }
     const p = best.data;
     const hits = p.edgeHits + p.doHits + p.coalesced;
-    tooltip.textContent = p.label + " · 总 " + fmtNum(p.total) + " · 命中 " + fmtNum(hits) + " (" + p.hitRate.toFixed(1) + "%)";
+    tooltip.textContent = t("tooltipLine", {
+      label: p.label,
+      total: fmtNum(p.total),
+      hits: fmtNum(hits),
+      rate: p.hitRate.toFixed(1),
+    });
     const px = Math.min(rect.width - 120, Math.max(120, best.x));
     tooltip.style.left = px + "px";
     tooltip.classList.add("visible");
@@ -3006,7 +3619,7 @@ function wireEvents() {
     try {
       await navigator.clipboard.writeText(text);
       const prev = $("originCopyText").textContent;
-      $("originCopyText").textContent = "已复制地址";
+      $("originCopyText").textContent = t("copiedOrigin");
       setTimeout(() => { $("originCopyText").textContent = prev; }, 1400);
     } catch {}
   });
@@ -3025,7 +3638,7 @@ function wireEvents() {
 
   $("loginForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    setStatus("loginStatus", "验证中", "");
+    setStatus("loginStatus", t("loginVerifying"), "");
     const res = await api("/_admin/auth/login", {
       method: "POST",
       body: JSON.stringify({ password: $("adminPassword").value }),
@@ -3035,7 +3648,7 @@ function wireEvents() {
       setStatus("loginStatus", "", "");
       await loadOverviewDirect();
     } else {
-      setStatus("loginStatus", res.data?.msg || "登录失败", "err");
+      setStatus("loginStatus", res.data?.msg || t("loginFailed"), "err");
     }
   });
 
@@ -3054,8 +3667,8 @@ function wireEvents() {
       statusId: "routingStatus",
       apply(ov) { ov.routingStrategy = nextStrategy; },
       request: () => api("/_admin/config", { method: "PUT", body: JSON.stringify({ routingStrategy: nextStrategy }) }),
-      successMsg: nextStrategy === "round-robin" ? "已切至 EAFP 负载均衡" : "已切至主备故障转移",
-      failMsg: "切换策略失败",
+      successMsg: nextStrategy === "round-robin" ? t("stratSwitchedRR") : t("stratSwitchedFO"),
+      failMsg: t("stratSwitchFail"),
     });
   };
   $("stratRRBtn").addEventListener("click", () => setStrategy("round-robin"));
@@ -3075,8 +3688,8 @@ function wireEvents() {
         });
       },
       request: () => api("/_admin/sources/reset-health", { method: "POST", body: "{}" }),
-      successMsg: "已重置所有源冷却状态",
-      failMsg: "重置失败",
+      successMsg: t("healthResetAllOk"),
+      failMsg: t("resetFail"),
     });
   });
 
@@ -3096,16 +3709,16 @@ function wireEvents() {
       const parsed = JSON.parse(await file.text());
       if (parsed.device) $("impDevice").value = JSON.stringify(parsed.device, null, 2);
       if (parsed.session) $("impSession").value = JSON.stringify(parsed.session, null, 2);
-      setStatus("poolStatus", "已解析合并凭证文件", "ok", 2200);
+      setStatus("poolStatus", t("impParsedOk"), "ok", 2200);
     } catch {
-      setStatus("poolStatus", "文件不是合法 JSON", "err", 3000);
+      setStatus("poolStatus", t("impInvalidJson"), "err", 3000);
     }
     e.target.value = "";
   });
 
   $("nativeLoginForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    setStatus("poolStatus", "正在连接 Apple 认证服务", "");
+    setStatus("poolStatus", t("loginConnecting"), "");
     $("nativeLoginSubmit").disabled = true;
     try {
       const res = await api("/_admin/accounts/login", {
@@ -3124,7 +3737,7 @@ function wireEvents() {
         state.pendingLoginId = res.data.pendingId || "";
         $("twoFactorField").classList.remove("hidden");
         $("apple2fa").focus();
-        setStatus("poolStatus", "请输入受信任设备上的 6 位验证码", "warn");
+        setStatus("poolStatus", t("loginNeed2fa"), "warn");
         return;
       }
       if (res.ok && res.data?.ok) {
@@ -3134,10 +3747,10 @@ function wireEvents() {
           state.confirmedOverview = cloneObj(res.data.overview);
           renderOverview(cloneObj(res.data.overview));
         }
-        setStatus("poolStatus", "原生账号已加入源池", "ok", 3000);
+        setStatus("poolStatus", t("loginAdded"), "ok", 3000);
         return;
       }
-      setStatus("poolStatus", res.data?.msg || "登录失败", "err", 4000);
+      setStatus("poolStatus", res.data?.msg || t("loginFailed"), "err", 4000);
     } finally {
       $("nativeLoginSubmit").disabled = false;
     }
@@ -3145,7 +3758,7 @@ function wireEvents() {
 
   $("relayBridgeForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    setStatus("poolStatus", "正在保存桥接", "");
+    setStatus("poolStatus", t("savingRelay"), "");
     $("relaySaveSubmit").disabled = true;
     try {
       const res = await api("/_admin/relays/save", {
@@ -3167,9 +3780,9 @@ function wireEvents() {
           renderOverview(cloneObj(res.data.overview));
         }
         const r = res.data.relay?.regions?.length ? " · " + res.data.relay.regions.join(", ").toUpperCase() : "";
-        setStatus("poolStatus", "远程桥接已保存" + r, "ok", 3000);
+        setStatus("poolStatus", t("savedRelay") + r, "ok", 3000);
       } else {
-        setStatus("poolStatus", res.data?.msg || "保存失败", "err", 4000);
+        setStatus("poolStatus", res.data?.msg || t("saveFail"), "err", 4000);
       }
     } finally {
       $("relaySaveSubmit").disabled = false;
@@ -3183,10 +3796,10 @@ function wireEvents() {
       device = JSON.parse($("impDevice").value);
       session = JSON.parse($("impSession").value);
     } catch {
-      setStatus("poolStatus", "device.json 或 session.json 不是合法 JSON", "err", 3500);
+      setStatus("poolStatus", t("impInvalidPair"), "err", 3500);
       return;
     }
-    setStatus("poolStatus", "正在导入凭证", "");
+    setStatus("poolStatus", t("importingCreds"), "");
     $("nativeImportSubmit").disabled = true;
     try {
       const res = await api("/_admin/accounts/import", {
@@ -3206,9 +3819,9 @@ function wireEvents() {
           state.confirmedOverview = cloneObj(res.data.overview);
           renderOverview(cloneObj(res.data.overview));
         }
-        setStatus("poolStatus", "原生账号已导入", "ok", 3000);
+        setStatus("poolStatus", t("importedAccount"), "ok", 3000);
       } else {
-        setStatus("poolStatus", res.data?.msg || "导入失败", "err", 4000);
+        setStatus("poolStatus", res.data?.msg || t("importFail"), "err", 4000);
       }
     } finally {
       $("nativeImportSubmit").disabled = false;
@@ -3240,8 +3853,8 @@ function wireEvents() {
     if (!state.lastProbeRaw) return;
     try {
       await navigator.clipboard.writeText(state.lastProbeRaw);
-      $("probeCopyBtn").textContent = "已复制";
-      setTimeout(() => { $("probeCopyBtn").textContent = "复制 JSON"; }, 1400);
+      $("probeCopyBtn").textContent = t("probeCopied");
+      setTimeout(() => { $("probeCopyBtn").textContent = t("probeCopy"); }, 1400);
     } catch {}
   });
 
@@ -3257,8 +3870,8 @@ function wireEvents() {
         ov.cacheEpoch = (ov.cacheEpoch || 1) + 1;
       },
       request: () => api("/_admin/cache/purge", { method: "POST", body: "{}" }),
-      successMsg: (d) => "已清理 " + (d?.deletedEntries ?? 0) + " 条（Epoch #" + d?.cacheEpoch + "）",
-      failMsg: "清理失败",
+      successMsg: (d) => t("purgeOk", { deleted: d?.deletedEntries ?? 0, epoch: d?.cacheEpoch }),
+      failMsg: t("purgeFail"),
     });
   });
 
@@ -3287,13 +3900,14 @@ function wireEvents() {
         };
       },
       request: () => api("/_admin/config", { method: "PUT", body: JSON.stringify(payload) }),
-      successMsg: "策略已保存",
-      failMsg: "保存失败",
+      successMsg: t("policySaved"),
+      failMsg: t("saveFail"),
     });
   });
 }
 
 async function boot() {
+  initLang();
   initTheme();
   initEyeButtons();
   selectProbeEndpoint("/status");

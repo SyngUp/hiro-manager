@@ -1,5 +1,7 @@
 # Hiro Manager
 
+**English** | [简体中文](README.zh-CN.md)
+
 Native TypeScript Cloudflare Worker + configurable SQLite Durable Object (`HiroManager`) for managing Apple Music Wrapper pools — unifying native `amcore-hiro-ts` Apple ID accounts, remote Wrapper / Wrapper Lite bridges, **EAFP** load balancing, **per-source rate limiting**, **two-tier caching**, **SQLite time-series telemetry**, and decoupled `aes128cbc` / `x86_64` white-box key output behind a single edge endpoint.
 
 <picture>
@@ -15,7 +17,7 @@ Native TypeScript Cloudflare Worker + configurable SQLite Durable Object (`HiroM
 - **EAFP Load Balancing & Per-Source Limits**: zero upfront pre-checks, passive health-tier routing, exponential backoff with self-healing, cross-region peer `404` blind-trial suspension, and independent per-source RPM & concurrency caps with automatic spillover.
 - **Decoupled Input × Output Key Pipeline**: normalizes every native or remote FairPlay response into a verified ~115 B `aes128cbc` payload, and synthesizes `x86_64` white-box templates on the fly in ~0.12 ms.
 - **Two-Tier Caching + Live Analytics**: per-PoP L1 Edge Cache + DO SQLite L2 Cache with `cacheEpoch` instant invalidation, batched L1 edge-hit reporting, and `1h / 24h / 7d` hit-rate & source-performance dashboards.
-- **Modern `/admin` Console**: dark/light adaptive Material 3 Expressive interface with a floating bottom capsule dock, SSR 0-RTT login, 0ms optimistic updates, inline device slot & rate-limit controls, and a built-in API probe inspector.
+- **Modern Bilingual `/admin` Console**: dark/light adaptive Material 3 Expressive interface with built-in **English / 简体中文** i18n, a floating bottom capsule dock, SSR 0-RTT login, 0ms optimistic updates, inline device slot & rate-limit controls, and a built-in API probe inspector.
 
 ---
 
