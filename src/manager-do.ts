@@ -392,6 +392,7 @@ export class HiroManagerCoordinator {
     const now = this.now();
     for (const s of sources) {
       s.isDefault = Boolean(defId && s.id === defId);
+      s.weight = this.sourceMeta.getWeight(s.id);
       s.limits = this.sourceMeta.getLimits(s.id);
       s.health = this.eafp.getHealthView(s.id, now);
     }
@@ -1309,13 +1310,41 @@ export class HiroManagerCoordinator {
       if (!sources.some((s) => s.id === id)) {
         return jsonReply(404, { ok: false, msg: "Source not found" });
       }
-      const limits = this.sourceMeta.setLimits(id, {
-        maxPerMinute: body.maxPerMinute,
-        maxConcurrency: body.maxConcurrency,
+      const saved = this.sourceMeta.setLimits(id, {
+        ...("weight" in body ? { weight: body.weight } : {}),
+        ...("maxPerMinute" in body ? { maxPerMinute: body.maxPerMinute } : {}),
+        ...("maxConcurrency" in body ? { maxConcurrency: body.maxConcurrency } : {}),
         ...("maxPlaybackConcurrency" in body ? { maxPlaybackConcurrency: body.maxPlaybackConcurrency } : {}),
       });
+      if ("weight" in body) {
+        this.eafp.resetWeights();
+      }
       const overview = await this.buildOverviewPayload();
-      return jsonReply(200, { ok: true, id, limits, overview });
+      return jsonReply(200, {
+        ok: true,
+        id,
+        weight: saved.weight,
+        limits: {
+          maxPerMinute: saved.maxPerMinute,
+          maxConcurrency: saved.maxConcurrency,
+          maxPlaybackConcurrency: saved.maxPlaybackConcurrency,
+        },
+        overview,
+      });
+    }
+
+    if (path === "/admin/sources/weight" && method === "POST") {
+      const body = await readJson();
+      const id = String(body.id || "").trim();
+      if (!id) return jsonReply(400, { ok: false, msg: "Missing source id" });
+      const sources = await this.listUnifiedSources();
+      if (!sources.some((s) => s.id === id)) {
+        return jsonReply(404, { ok: false, msg: "Source not found" });
+      }
+      const weight = this.sourceMeta.setWeight(id, body.weight);
+      this.eafp.resetWeights();
+      const overview = await this.buildOverviewPayload();
+      return jsonReply(200, { ok: true, id, weight, overview });
     }
 
     if (path === "/admin/relays/save" && method === "POST") {

@@ -149,6 +149,7 @@ export interface UnifiedSource {
   url?: string;
   hasToken?: boolean;
   token?: string;
+  weight?: number;
   limits?: SourceRateLimit;
   health?: SourceHealthView;
 }

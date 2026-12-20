@@ -42,8 +42,8 @@
   - **`failover`（主备故障转移）**：始终优先命中标记为**默认**（或匹配 `?region=`）的主源，仅主源返回 `404` 或 `5xx` 时按健康度顺延切备。
   - 单次请求覆盖：`?instance=<id>` 定向命中指定源；`?region=<cc>` 在 `/m3u8` 与 `/key` 上参与跨区 EAFP 负载均衡（同辈 `404` 立即跳回主区源），在 `/lyrics` 与 `failover` 模式下优先命中对应商店地区。
   - `GET /status` 汇总全部启用源的 `regions`、`clientCount`、`ready` 与 `capabilities.keyFormats`（仅启用单个远程桥接时透传上游状态元数据并叠加当前配置的输出能力）。
-- **单源独立限流与桥接播放互斥保护**：
-  - 可在 `/admin` 为每个原生账号或远程桥接独立设置每分钟上限（`maxPerMinute`，60 秒滑动窗口）、最大并发上限（`maxConcurrency`）与可选播放并发上限（`maxPlaybackConcurrency`，留空不限），通过 `POST /_admin/sources/limits` 实时生效。
+- **单源流量权重、独立限流与桥接播放互斥保护**：
+  - 可在 `/admin` 为每个原生账号或远程桥接独立配置**流量权重**（`1–100`，默认 `1`，在均衡模式下驱动平滑加权轮询与按权最低并发调度，在主备模式下决定备源优先级），以及每分钟上限（`maxPerMinute`，60 秒滑动窗口）、最大并发上限（`maxConcurrency`）与可选播放并发上限（`maxPlaybackConcurrency`，留空不限），通过 `POST /_admin/sources/limits` 或 `POST /_admin/sources/weight` 实时生效。
   - 远程 `relay` 桥接在未显式放开并发时默认启用单播放槽（同时仅放行 1 路 `/key` 或 `/m3u8`），贴合上游 `wrapper-lite` 内部播放互斥锁且不阻塞 `/lyrics`；繁忙时通过 EAFP 立刻溢出到健康备源（若仅剩繁忙桥接则最多短暂等待 `2 s`）。
   - 某候选源触发单源上限时，EAFP 调度自动跳过该源并将流量溢出至其他健康源；仅当全部可用候选源均达上限时才返回 `429` 与 `Retry-After`。
 

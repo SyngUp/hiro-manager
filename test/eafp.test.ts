@@ -921,3 +921,111 @@ test("relay playback concurrency isolates /key and /m3u8 from /lyrics, spills ov
   assert.equal(rKey1.status, 200);
   assert.equal(rKey4.status, 200);
 });
+
+test("per-source weights drive smooth weighted round-robin, weighted load balancing, and failover backup priority while preserving limits", async () => {
+  const hits: string[] = [];
+  const sql = makeDoSqlAdapter();
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        hits.push(u.hostname);
+        if (u.hostname === "a.example" && u.searchParams.get("adamId") === "9999") {
+          return new Response(JSON.stringify({ code: 502, msg: "primary down" }), { status: 502 });
+        }
+        const adamId = u.searchParams.get("adamId") || "1";
+        return new Response(
+          JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId, m3u8: `https://${u.hostname}/${adamId}.m3u8` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    },
+  );
+  const a = coordinator.relaySources.upsert({ name: "Node A", url: "https://a.example", regions: ["us"] });
+  const b = coordinator.relaySources.upsert({ name: "Node B", url: "https://b.example", regions: ["us"] });
+  const c = coordinator.relaySources.upsert({ name: "Node C", url: "https://c.example", regions: ["us"] });
+  coordinator.configStore.save({ defaultSourceId: a.id, routingStrategy: "round-robin" });
+  const env = makeEnv(coordinator);
+
+  // Set maxPlaybackConcurrency first, then update weight via /_admin/sources/limits without touching playback cap.
+  await handleFetch(
+    new Request("https://hiro.example/_admin/sources/limits", {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ id: a.id, maxPlaybackConcurrency: 12 }),
+    }),
+    env,
+  );
+  const wA = await handleFetch(
+    new Request("https://hiro.example/_admin/sources/limits", {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ id: a.id, weight: 3, maxPerMinute: null, maxConcurrency: null }),
+    }),
+    env,
+  );
+  assert.equal(wA.status, 200);
+  const wAJson = (await wA.json()) as { ok: boolean; weight: number; limits: { maxPlaybackConcurrency: number | null } };
+  assert.equal(wAJson.weight, 3);
+  assert.equal(wAJson.limits.maxPlaybackConcurrency, 12);
+
+  // Use /_admin/sources/weight alias to set Node C weight=2 (Node B stays default 1).
+  const wC = await handleFetch(
+    new Request("https://hiro.example/_admin/sources/weight", {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ id: c.id, weight: 2 }),
+    }),
+    env,
+  );
+  assert.equal(wC.status, 200);
+  const wCJson = (await wC.json()) as { ok: boolean; weight: number };
+  assert.equal(wCJson.weight, 2);
+
+  // 1. Over 12 distinct tracks, 3:1:2 weights produce exact 6:2:4 smooth distribution (never 6 in a row!).
+  hits.length = 0;
+  for (let i = 1; i <= 12; i++) {
+    const r = await handleFetch(
+      new Request(`https://hiro.example/m3u8?adamId=${8100 + i}`, { headers: PUBLIC_HEADERS }),
+      env,
+      null,
+      { cache: null },
+    );
+    assert.equal(r.status, 200);
+  }
+  assert.equal(hits.filter((h) => h === "a.example").length, 6);
+  assert.equal(hits.filter((h) => h === "b.example").length, 2);
+  assert.equal(hits.filter((h) => h === "c.example").length, 4);
+  // Smoothness check: A should never run 3 consecutive times in a 3:1:2 pool.
+  for (let i = 0; i <= hits.length - 3; i++) {
+    assert.notDeepEqual(hits.slice(i, i + 3), ["a.example", "a.example", "a.example"]);
+  }
+
+  // 2. Failover mode: default Node A stays #1; when A fails, higher-weight Node C (w=2) wins over Node B (w=1)!
+  await handleFetch(
+    new Request("https://hiro.example/_admin/config", {
+      method: "PUT",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ routingStrategy: "failover" }),
+    }),
+    env,
+  );
+  hits.length = 0;
+  const rFailover = await handleFetch(
+    new Request("https://hiro.example/m3u8?adamId=9999", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(rFailover.status, 200);
+  assert.deepEqual(hits, ["a.example", "c.example"]);
+
+  // 3. Reloading a fresh coordinator over the same SQLite database preserves weights cleanly.
+  const reloaded = new HiroManagerCoordinator({ ALLOWED_ORIGINS: "https://demo.amdl.dev" }, { sql });
+  const reloadedSources = await reloaded.listUnifiedSources();
+  assert.equal(reloadedSources.find((s) => s.id === a.id)?.weight, 3);
+  assert.equal(reloadedSources.find((s) => s.id === b.id)?.weight, 1);
+  assert.equal(reloadedSources.find((s) => s.id === c.id)?.weight, 2);
+});

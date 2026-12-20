@@ -19,6 +19,7 @@ const HARD_DEGRADE_STREAK = 3;
 interface SourceHealthRecord {
   inFlight: number;
   playbackInFlight: number;
+  currentWeight: number;
   okCount: number;
   failCount: number;
   consecutiveFailures: number;
@@ -26,6 +27,12 @@ interface SourceHealthRecord {
   cooldownUntil: number;
   lastLatencyMs: number | null;
   lastError: string;
+}
+
+function effectiveSourceWeight(source: UnifiedSource): number {
+  const raw = source.weight;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 1) return 1;
+  return Math.min(100, Math.floor(raw));
 }
 
 export function isPlaybackRouteKind(routeKind: WrapperRouteKind): boolean {
@@ -199,7 +206,6 @@ export class EafpPoolTracker {
   private readonly resourceAffinity = new Map<string, AffinityRecord>();
   private readonly blindSuspends = new Map<string, number>();
   private readonly playbackWaiters = new Map<string, Set<() => void>>();
-  private rrCursor = 0;
 
   private ensureRecord(sourceId: string): SourceHealthRecord {
     let rec = this.records.get(sourceId);
@@ -207,6 +213,7 @@ export class EafpPoolTracker {
       rec = {
         inFlight: 0,
         playbackInFlight: 0,
+        currentWeight: 0,
         okCount: 0,
         failCount: 0,
         consecutiveFailures: 0,
@@ -218,6 +225,12 @@ export class EafpPoolTracker {
       this.records.set(sourceId, rec);
     }
     return rec;
+  }
+
+  resetWeights(): void {
+    for (const rec of this.records.values()) {
+      rec.currentWeight = 0;
+    }
   }
 
   private pruneSourceMinute(sourceId: string, now: number): number[] {
@@ -528,6 +541,7 @@ export class EafpPoolTracker {
   resetSource(sourceId?: string, regions?: string[]): void {
     if (!sourceId) {
       for (const rec of this.records.values()) {
+        rec.currentWeight = 0;
         rec.consecutiveFailures = 0;
         rec.hardDegraded = false;
         rec.cooldownUntil = 0;
@@ -540,6 +554,7 @@ export class EafpPoolTracker {
     }
     const rec = this.records.get(sourceId);
     if (rec) {
+      rec.currentWeight = 0;
       rec.consecutiveFailures = 0;
       rec.hardDegraded = false;
       rec.cooldownUntil = 0;
@@ -740,46 +755,83 @@ export class EafpPoolTracker {
     if (candidates.length === 0) return null;
     if (candidates.length === 1) return candidates[0]!;
 
-    const start = strategy === "round-robin" ? this.rrCursor++ % candidates.length : 0;
-
-    let best: UnifiedSource | null = null;
+    // 1. Always prefer the healthiest tier (0: healthy > 1: cooldown > 2: degraded).
     let bestTier = 3;
-    let bestCooldown = Infinity;
-    let bestLoad = Infinity;
-
-    for (let offset = 0; offset < candidates.length; offset++) {
-      const cand = candidates[(start + offset) % candidates.length]!;
+    const tierInfo = candidates.map((cand) => {
       const rec = this.records.get(cand.id);
       const cooldown = rec && rec.cooldownUntil > now ? rec.cooldownUntil - now : 0;
       const degraded = Boolean(rec && cooldown > 0 && rec.hardDegraded);
-      const load = rec ? rec.inFlight : 0;
       const tier = degraded ? 2 : cooldown > 0 ? 1 : 0;
+      if (tier < bestTier) bestTier = tier;
+      return {
+        cand,
+        tier,
+        cooldown,
+        load: rec ? rec.inFlight : 0,
+        weight: effectiveSourceWeight(cand),
+      };
+    });
 
-      let better = false;
-      if (!best || tier < bestTier) {
-        better = true;
-      } else if (tier === bestTier) {
-        if (tier > 0) {
-          if (cooldown < bestCooldown || (cooldown === bestCooldown && load < bestLoad)) {
-            better = true;
-          }
-        } else if (strategy === "round-robin") {
-          // Load balancing: least in-flight load, tie-broken by round-robin start offset.
-          if (load < bestLoad) {
-            better = true;
-          }
+    const inTier = tierInfo.filter((x) => x.tier === bestTier);
+    if (inTier.length === 1) return inTier[0]!.cand;
+
+    // 2. Cooldown / degraded tiers: pick shortest remaining cooldown, tie-broken by lowest weighted load.
+    if (bestTier > 0) {
+      let best = inTier[0]!;
+      for (let i = 1; i < inTier.length; i++) {
+        const cur = inTier[i]!;
+        if (
+          cur.cooldown < best.cooldown ||
+          (cur.cooldown === best.cooldown && cur.load * best.weight < best.load * cur.weight)
+        ) {
+          best = cur;
         }
-        // Failover mode: preserve canonical priority order (default first) within Tier 0.
       }
+      return best.cand;
+    }
 
-      if (better) {
-        best = cand;
-        bestTier = tier;
-        bestCooldown = cooldown;
-        bestLoad = load;
+    // 3. Failover mode (Tier 0): default source stays first; among peers, higher weight takes priority.
+    if (strategy === "failover") {
+      let best = inTier[0]!;
+      for (let i = 1; i < inTier.length; i++) {
+        const cur = inTier[i]!;
+        if (best.cand.isDefault) break;
+        if (cur.cand.isDefault || cur.weight > best.weight) {
+          best = cur;
+        }
+      }
+      return best.cand;
+    }
+
+    // 4. Round-robin EAFP load balancing (Tier 0):
+    //    Prefer lowest weighted in-flight load (inFlight / weight), then smooth weighted round-robin (SWRR)
+    //    among tied candidates so traffic follows exact weight ratios without burstiness.
+    let minLoadEntry = inTier[0]!;
+    for (let i = 1; i < inTier.length; i++) {
+      const cur = inTier[i]!;
+      if (cur.load * minLoadEntry.weight < minLoadEntry.load * cur.weight) {
+        minLoadEntry = cur;
       }
     }
-    return best;
+    const minLoadPool = inTier.filter(
+      (x) => x.load * minLoadEntry.weight === minLoadEntry.load * x.weight,
+    );
+    if (minLoadPool.length === 1) return minLoadPool[0]!.cand;
+
+    let totalWeight = 0;
+    let bestEntry = minLoadPool[0]!;
+    let bestCurrentWeight = -Infinity;
+    for (const entry of minLoadPool) {
+      const rec = this.ensureRecord(entry.cand.id);
+      rec.currentWeight += entry.weight;
+      totalWeight += entry.weight;
+      if (rec.currentWeight > bestCurrentWeight) {
+        bestCurrentWeight = rec.currentWeight;
+        bestEntry = entry;
+      }
+    }
+    this.ensureRecord(bestEntry.cand.id).currentWeight -= totalWeight;
+    return bestEntry.cand;
   }
 
   private getAffinity(key: string, now: number): string | null {

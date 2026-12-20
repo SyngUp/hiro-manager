@@ -33,6 +33,13 @@ function parseOptionalPosInt(value: unknown): number | null {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+export function parseSourceWeight(value: unknown, fallback = 1): number {
+  if (value === null || value === undefined || value === "") return fallback;
+  const n = Number.parseInt(String(value).trim(), 10);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.min(100, n);
+}
+
 function parseOptionalBool(value: unknown): boolean | null {
   if (value === null || value === undefined || value === "") return null;
   if (typeof value === "boolean") return value;
@@ -389,6 +396,7 @@ export class SourceMetaStore {
     string,
     {
       enabled: boolean;
+      weight: number;
       maxPerMinute: number | null;
       maxConcurrency: number | null;
       maxPlaybackConcurrency: number | null;
@@ -402,13 +410,19 @@ export class SourceMetaStore {
         CREATE TABLE IF NOT EXISTS source_meta (
           id TEXT PRIMARY KEY,
           enabled INTEGER NOT NULL DEFAULT 1,
+          weight INTEGER NOT NULL DEFAULT 1,
           max_per_minute INTEGER,
           max_concurrency INTEGER,
           max_playback_concurrency INTEGER,
           updated_at INTEGER NOT NULL
         )
       `);
-      // Safe idempotent migration for existing DO SQLite tables created before per-source limits.
+      // Safe idempotent migration for existing DO SQLite tables created before per-source limits/weights.
+      try {
+        this.sql.exec("ALTER TABLE source_meta ADD COLUMN weight INTEGER");
+      } catch {
+        // Column already exists.
+      }
       try {
         this.sql.exec("ALTER TABLE source_meta ADD COLUMN max_per_minute INTEGER");
       } catch {
@@ -429,6 +443,7 @@ export class SourceMetaStore {
 
   private getRow(id: string): {
     enabled: boolean;
+    weight: number;
     maxPerMinute: number | null;
     maxConcurrency: number | null;
     maxPlaybackConcurrency: number | null;
@@ -437,6 +452,7 @@ export class SourceMetaStore {
       return (
         this.mem.get(id) ?? {
           enabled: true,
+          weight: 1,
           maxPerMinute: null,
           maxConcurrency: null,
           maxPlaybackConcurrency: null,
@@ -444,21 +460,32 @@ export class SourceMetaStore {
       );
     }
     for (const row of this.sql.exec(
-      "SELECT enabled, max_per_minute, max_concurrency, max_playback_concurrency FROM source_meta WHERE id = ?",
+      "SELECT enabled, weight, max_per_minute, max_concurrency, max_playback_concurrency FROM source_meta WHERE id = ?",
       id,
     )) {
       return {
         enabled: Number(row.enabled) !== 0,
+        weight: parseSourceWeight(row.weight, 1),
         maxPerMinute: parseOptionalPosInt(row.max_per_minute),
         maxConcurrency: parseOptionalPosInt(row.max_concurrency),
         maxPlaybackConcurrency: parseOptionalPosInt(row.max_playback_concurrency),
       };
     }
-    return { enabled: true, maxPerMinute: null, maxConcurrency: null, maxPlaybackConcurrency: null };
+    return {
+      enabled: true,
+      weight: 1,
+      maxPerMinute: null,
+      maxConcurrency: null,
+      maxPlaybackConcurrency: null,
+    };
   }
 
   isEnabled(id: string): boolean {
     return this.getRow(id).enabled;
+  }
+
+  getWeight(id: string): number {
+    return this.getRow(id).weight;
   }
 
   getLimits(id: string): SourceRateLimit {
@@ -472,14 +499,22 @@ export class SourceMetaStore {
 
   setEnabled(id: string, enabled: boolean): void {
     const cur = this.getRow(id);
-    this.writeRow(id, enabled, cur.maxPerMinute, cur.maxConcurrency, cur.maxPlaybackConcurrency);
+    this.writeRow(id, enabled, cur.weight, cur.maxPerMinute, cur.maxConcurrency, cur.maxPlaybackConcurrency);
+  }
+
+  setWeight(id: string, weight: unknown): number {
+    const cur = this.getRow(id);
+    const nextWeight = parseSourceWeight(weight, 1);
+    this.writeRow(id, cur.enabled, nextWeight, cur.maxPerMinute, cur.maxConcurrency, cur.maxPlaybackConcurrency);
+    return nextWeight;
   }
 
   setLimits(
     id: string,
-    limits: { maxPerMinute?: unknown; maxConcurrency?: unknown; maxPlaybackConcurrency?: unknown },
-  ): SourceRateLimit {
+    limits: { maxPerMinute?: unknown; maxConcurrency?: unknown; maxPlaybackConcurrency?: unknown; weight?: unknown },
+  ): SourceRateLimit & { weight: number } {
     const cur = this.getRow(id);
+    const weight = "weight" in limits ? parseSourceWeight(limits.weight, 1) : cur.weight;
     const maxPerMinute =
       "maxPerMinute" in limits ? parseOptionalPosInt(limits.maxPerMinute) : cur.maxPerMinute;
     const maxConcurrency =
@@ -488,26 +523,28 @@ export class SourceMetaStore {
       "maxPlaybackConcurrency" in limits
         ? parseOptionalPosInt(limits.maxPlaybackConcurrency)
         : cur.maxPlaybackConcurrency;
-    this.writeRow(id, cur.enabled, maxPerMinute, maxConcurrency, maxPlaybackConcurrency);
-    return { maxPerMinute, maxConcurrency, maxPlaybackConcurrency };
+    this.writeRow(id, cur.enabled, weight, maxPerMinute, maxConcurrency, maxPlaybackConcurrency);
+    return { weight, maxPerMinute, maxConcurrency, maxPlaybackConcurrency };
   }
 
   private writeRow(
     id: string,
     enabled: boolean,
+    weight: number,
     maxPerMinute: number | null,
     maxConcurrency: number | null,
     maxPlaybackConcurrency: number | null,
   ): void {
     if (!this.sql) {
-      this.mem.set(id, { enabled, maxPerMinute, maxConcurrency, maxPlaybackConcurrency });
+      this.mem.set(id, { enabled, weight, maxPerMinute, maxConcurrency, maxPlaybackConcurrency });
       return;
     }
     this.sql.exec(
-      `INSERT OR REPLACE INTO source_meta (id, enabled, max_per_minute, max_concurrency, max_playback_concurrency, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO source_meta (id, enabled, weight, max_per_minute, max_concurrency, max_playback_concurrency, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       id,
       enabled ? 1 : 0,
+      weight,
       maxPerMinute,
       maxConcurrency,
       maxPlaybackConcurrency,

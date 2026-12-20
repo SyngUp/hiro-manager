@@ -1880,7 +1880,8 @@ const I18N = {
     kindNative: "Native TS",
     kindRelay: "Bridge",
     tagDefault: "Default",
-    tagLimit: "Limit {spec}",
+    weightSpec: "W{w}",
+    weightSpecShare: "W{w} · {pct}%",
     limitSpecRpm: "{used}/{max}/m",
     limitSpecConc: "{max} conc",
     healthDegraded: "Degraded",
@@ -1893,7 +1894,7 @@ const I18N = {
     statFail: "{n} err",
     starCurrent: "Current default source",
     starMake: "Set as default source",
-    actLimits: "Limits",
+    actLimits: "Routing",
     actCheck: "Check",
     actSlots: "Slots",
     actExport: "Export",
@@ -1908,17 +1909,20 @@ const I18N = {
     emptyFilteredDesc: "Switch filter or add a new source above.",
     emptyPoolTitle: "Source pool is empty",
     emptyPoolDesc: "Sign in with an Apple ID, add a remote bridge, or import credentials to start routing.",
-    limTrayTitle: "Source Rate Limits · {name}",
-    limRpmLabel: "Max requests per minute",
-    limRpmHelp: "Leave blank for unlimited; excess traffic spills over via EAFP",
-    limConcLabel: "Max concurrent requests",
-    limConcHelp: "Leave blank for unlimited to prevent overloading a single source",
+    limTrayTitle: "Traffic Weight & Limits · {name}",
+    limWeightLabel: "Traffic weight",
+    limWeightHelp: "Relative share across sources (1–100)",
+    limRpmLabel: "Requests / min",
+    limRpmHelp: "Blank = unlimited; spills via EAFP",
+    limConcLabel: "Max concurrency",
+    limConcHelp: "Blank = unlimited per-source cap",
+    unitWeight: "×",
     limUnlimitedPh: "Unlimited",
-    limClear: "Clear limits",
-    limSave: "Save limits",
-    limClearedMsg: "Source limits cleared",
-    limSavedMsg: "Source limits updated",
-    limSaveFail: "Failed to save source limits",
+    limClear: "Reset defaults",
+    limSave: "Save",
+    limClearedMsg: "Reset to default weight & limits",
+    limSavedMsg: "Weight & limits updated",
+    limSaveFail: "Failed to save weight & limits",
     slotsRemoving: "Removing device slot",
     slotsRemoved: "Device slot removed",
     slotsRemoveFail: "Failed to remove slot",
@@ -2125,7 +2129,8 @@ const I18N = {
     kindNative: "原生 TS",
     kindRelay: "远程桥接",
     tagDefault: "默认",
-    tagLimit: "限流 {spec}",
+    weightSpec: "权重 {w}",
+    weightSpecShare: "权重 {w} · {pct}%",
     limitSpecRpm: "{used}/{max} 分",
     limitSpecConc: "{max} 并发",
     healthDegraded: "降级",
@@ -2138,7 +2143,7 @@ const I18N = {
     statFail: "{n} 失败",
     starCurrent: "当前默认优先源",
     starMake: "设为默认优先源",
-    actLimits: "限流",
+    actLimits: "权重限流",
     actCheck: "检查",
     actSlots: "槽位",
     actExport: "导出",
@@ -2153,17 +2158,20 @@ const I18N = {
     emptyFilteredDesc: "切换筛选条件或点击上方添加新的来源。",
     emptyPoolTitle: "账号源池为空",
     emptyPoolDesc: "点击上方登录 Apple ID、添加远程桥接或导入凭证，即可开始统一调度。",
-    limTrayTitle: "单源独立限流 · {name}",
-    limRpmLabel: "单源每分钟上限",
-    limRpmHelp: "留空不限制，触发后 EAFP 自动溢出至其他健康源",
-    limConcLabel: "单源最大并发上限",
-    limConcHelp: "留空不限制，避免单一账号或桥接被并发打满",
+    limTrayTitle: "流量权重与限流 · {name}",
+    limWeightLabel: "流量权重",
+    limWeightHelp: "按比例分流，默认 1（1–100）",
+    limRpmLabel: "每分钟上限",
+    limRpmHelp: "留空不限，触发后自动溢出",
+    limConcLabel: "最大并发上限",
+    limConcHelp: "留空不限，避免单源过载",
+    unitWeight: "倍",
     limUnlimitedPh: "不限",
-    limClear: "清除单源限制",
-    limSave: "保存单源限流",
-    limClearedMsg: "已清除单源限流",
-    limSavedMsg: "单源限流已生效",
-    limSaveFail: "保存单源限流失败",
+    limClear: "恢复默认",
+    limSave: "保存",
+    limClearedMsg: "已恢复默认权重与限流",
+    limSavedMsg: "权重与限流已生效",
+    limSaveFail: "保存权重与限流失败",
     slotsRemoving: "正在移除设备槽位",
     slotsRemoved: "设备槽位已移除",
     slotsRemoveFail: "移除槽位失败",
@@ -2945,18 +2953,31 @@ function buildSourceMetaText(s) {
   return parts.join(" · ");
 }
 
-function buildLimitTagHtml(s) {
+function buildLimitTagHtml(s, allSources) {
   const lim = s.limits;
-  if (!lim || (lim.maxPerMinute == null && lim.maxConcurrency == null)) return "";
   const parts = [];
-  if (lim.maxPerMinute != null) {
+  const hasCustomWeights = allSources.some((x) => (x.weight ?? 1) !== 1);
+  if (hasCustomWeights) {
+    const w = s.weight ?? 1;
+    const totalEnabledWeight = allSources
+      .filter((x) => x.enabled)
+      .reduce((acc, x) => acc + (x.weight ?? 1), 0);
+    if (s.enabled && totalEnabledWeight > 0) {
+      const pct = Math.round((w / totalEnabledWeight) * 100);
+      parts.push(t("weightSpecShare", { w, pct }));
+    } else if (w !== 1) {
+      parts.push(t("weightSpec", { w }));
+    }
+  }
+  if (lim?.maxPerMinute != null) {
     const used = s.health?.rpmUsed ?? 0;
     parts.push(t("limitSpecRpm", { used, max: lim.maxPerMinute }));
   }
-  if (lim.maxConcurrency != null) {
+  if (lim?.maxConcurrency != null) {
     parts.push(t("limitSpecConc", { max: lim.maxConcurrency }));
   }
-  return '<span class="src-tag-limit">' + escapeHtml(t("tagLimit", { spec: parts.join(" · ") })) + "</span>";
+  if (!parts.length) return "";
+  return '<span class="src-tag-limit">' + escapeHtml(parts.join(" · ")) + "</span>";
 }
 
 function buildHealthTagHtml(s) {
@@ -3005,7 +3026,7 @@ function renderSources(allSources) {
       const defEl = item.querySelector(".src-tag-default");
       if (defEl) defEl.classList.toggle("hidden", !(s.isDefault && s.enabled));
       const limitSlot = item.querySelector(".src-limit-slot");
-      if (limitSlot) limitSlot.innerHTML = buildLimitTagHtml(s);
+      if (limitSlot) limitSlot.innerHTML = buildLimitTagHtml(s, allSources);
       const healthSlot = item.querySelector(".src-health-slot");
       if (healthSlot) {
         healthSlot.innerHTML = buildHealthTagHtml(s);
@@ -3055,7 +3076,7 @@ function renderSources(allSources) {
               '<span class="src-name">' + escapeHtml(s.name) + "</span>" +
               kindHtml +
               '<span class="src-tag-default' + (isDef ? "" : " hidden") + '">' + escapeHtml(t("tagDefault")) + "</span>" +
-              '<span class="src-limit-slot">' + buildLimitTagHtml(s) + "</span>" +
+              '<span class="src-limit-slot">' + buildLimitTagHtml(s, allSources) + "</span>" +
               '<span class="src-health-slot" style="display:inline-flex;align-items:center;gap:6px">' + buildHealthTagHtml(s) + "</span>" +
             "</div>" +
             '<div class="src-meta">' + escapeHtml(buildSourceMetaText(s)) + "</div>" +
@@ -3118,11 +3139,20 @@ function openLimitsTray(src) {
     closeRowTray();
     return;
   }
+  const curWeight = src.weight ?? 1;
   const maxMin = src.limits?.maxPerMinute ?? "";
   const maxConc = src.limits?.maxConcurrency ?? "";
   const html =
     '<form class="src-limits-form">' +
-      '<div class="grid-2">' +
+      '<div class="grid-3">' +
+        '<div class="field">' +
+          '<label class="field-label">' + escapeHtml(t("limWeightLabel")) + "</label>" +
+          '<p class="field-help">' + escapeHtml(t("limWeightHelp")) + "</p>" +
+          '<div class="input-unit-wrap">' +
+            '<input class="num-input lim-weight" type="number" min="1" max="100" value="' + escapeHtml(curWeight) + '" />' +
+            '<span class="input-unit">' + escapeHtml(t("unitWeight")) + "</span>" +
+          "</div>" +
+        "</div>" +
         '<div class="field">' +
           '<label class="field-label">' + escapeHtml(t("limRpmLabel")) + "</label>" +
           '<p class="field-help">' + escapeHtml(t("limRpmHelp")) + "</p>" +
@@ -3148,32 +3178,43 @@ function openLimitsTray(src) {
 
   openRowTray(src.id, "limits", t("limTrayTitle", { name: src.name }), html, (tray) => {
     const form = tray.querySelector(".src-limits-form");
+    const weightInput = tray.querySelector(".lim-weight");
     const rpmInput = tray.querySelector(".lim-rpm");
     const concInput = tray.querySelector(".lim-conc");
-    const submitLimits = (nextRpm, nextConc) => {
+    const submitLimits = (nextWeight, nextRpm, nextConc) => {
       closeRowTray();
       optimisticMutate({
         statusId: "poolStatus",
         apply(ov) {
           const target = (ov.sources || []).find((s) => s.id === src.id);
-          if (target) target.limits = { maxPerMinute: nextRpm, maxConcurrency: nextConc };
+          if (target) {
+            target.weight = nextWeight;
+            target.limits = { ...(target.limits || {}), maxPerMinute: nextRpm, maxConcurrency: nextConc };
+          }
         },
         request: () =>
           api("/_admin/sources/limits", {
             method: "POST",
-            body: JSON.stringify({ id: src.id, maxPerMinute: nextRpm, maxConcurrency: nextConc }),
+            body: JSON.stringify({
+              id: src.id,
+              weight: nextWeight,
+              maxPerMinute: nextRpm,
+              maxConcurrency: nextConc,
+            }),
           }),
-        successMsg: nextRpm == null && nextConc == null ? t("limClearedMsg") : t("limSavedMsg"),
+        successMsg: nextWeight === 1 && nextRpm == null && nextConc == null ? t("limClearedMsg") : t("limSavedMsg"),
         failMsg: t("limSaveFail"),
       });
     };
     form.addEventListener("submit", (e) => {
       e.preventDefault();
+      const rawW = parseInt(weightInput.value.trim(), 10);
+      const nextWeight = Number.isFinite(rawW) ? Math.min(100, Math.max(1, rawW)) : 1;
       const rpm = rpmInput.value.trim() ? Math.max(1, parseInt(rpmInput.value, 10)) : null;
       const conc = concInput.value.trim() ? Math.max(1, parseInt(concInput.value, 10)) : null;
-      submitLimits(Number.isFinite(rpm) ? rpm : null, Number.isFinite(conc) ? conc : null);
+      submitLimits(nextWeight, Number.isFinite(rpm) ? rpm : null, Number.isFinite(conc) ? conc : null);
     });
-    tray.querySelector(".lim-clear").addEventListener("click", () => submitLimits(null, null));
+    tray.querySelector(".lim-clear").addEventListener("click", () => submitLimits(1, null, null));
   });
 }
 
