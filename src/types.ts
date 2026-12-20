@@ -53,6 +53,7 @@ export interface WorkerEnv {
   ALLOW_CF_ACCESS?: string;
   ALLOWED_ORIGINS?: string;
   ENFORCE_ORIGIN?: string;
+  DO_INSTANCE_NAME?: string;
   DO_LOCATION_HINT?: string;
   IP_PER_MINUTE?: string;
   IP_PER_DAY?: string;

@@ -28,7 +28,7 @@ import type {
 
 export { HiroManager };
 
-const DO_SINGLETON_NAME = "global-us-hiro-manager";
+const DEFAULT_DO_NAME = "hiro-manager";
 const EDGE_META_TTL_MS = 10_000;
 const EDGE_HIT_FLUSH_INTERVAL_MS = 30_000;
 const EDGE_HIT_FLUSH_THRESHOLD = 20;
@@ -92,10 +92,11 @@ async function flushEdgeHitsToDo(env: WorkerEnv): Promise<void> {
 }
 
 function getDoStub(env: WorkerEnv): DurableObjectStubLike {
-  const locationHint = String(env.DO_LOCATION_HINT || "wnam").trim() || "wnam";
+  const name = String(env.DO_INSTANCE_NAME || DEFAULT_DO_NAME).trim() || DEFAULT_DO_NAME;
+  const locationHint = String(env.DO_LOCATION_HINT || "").trim();
   const ns = env.HIRO_MANAGER!;
-  const id = ns.idFromName(DO_SINGLETON_NAME);
-  return ns.get(id, { locationHint });
+  const id = ns.idFromName(name);
+  return locationHint ? ns.get(id, { locationHint }) : ns.get(id);
 }
 
 function invalidateEdgeMeta(env: WorkerEnv): void {

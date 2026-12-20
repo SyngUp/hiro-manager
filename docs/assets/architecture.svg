@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 610" width="1260" height="610" role="img" aria-labelledby="t d">
 <title id="t">hiro-manager Cloudflare Worker and SQLite Durable Object architecture</title>
-<desc id="d">Clients (AMDL Desktop/Web, AM-hook/Temari, and custom CLI callers) and the authenticated /admin console connect to a single Cloudflare Worker (244 KiB gz) backed by one US-pinned SQLite Durable Object (HiroManager). Public wrapper traffic passes Origin/CORS validation and per-PoP L1 Edge Cache (scoped by cacheEpoch and key format) before entering the DO, where an in-memory LRU + DO SQLite L2 cache serves 0-quota DO-HITs storing only ~115 B canonical aes128cbc keys. Cache misses coalesce via single-flight and per-IP /48 + global origin-miss quotas, then route through the unified source pool mixing multiple native amcore-hiro-ts Apple ID accounts (using Workers fetch plus cloudflare:sockets pure-TS TLS 1.3 for Apple GSA private CAs) and multiple remote Wrapper/Wrapper Lite bridges with region preference and automatic failover. Upstream white-box templates are 3-block verified into canonical 115 B aes128cbc payloads, and the decoupled Key Format Transcoder emits aes128cbc and/or synthesizes x86_64 white-box templates in ~0.12 ms via pure-TS GF(2) re-encoding.</desc>
+<desc id="d">Clients (AMDL Desktop/Web, AM-hook/Temari, and custom CLI callers) and the authenticated /admin console connect to a single Cloudflare Worker backed by one configurable SQLite Durable Object (HiroManager). Public wrapper traffic passes Origin/CORS validation and per-PoP L1 Edge Cache (scoped by cacheEpoch and key format) before entering the DO, where an in-memory LRU + DO SQLite L2 cache serves 0-quota DO-HITs storing only ~115 B canonical aes128cbc keys. Cache misses coalesce via single-flight and per-IP /48 + global + per-source origin-miss quotas, then route through the unified source pool mixing multiple native amcore-hiro-ts Apple ID accounts (using Workers fetch plus cloudflare:sockets pure-TS TLS 1.3 for Apple GSA private CAs) and multiple remote Wrapper/Wrapper Lite bridges with EAFP load balancing, passive cooldowns, and automatic failover. Upstream white-box templates are 3-block verified into canonical 115 B aes128cbc payloads, and the decoupled Key Format Transcoder emits aes128cbc and/or synthesizes x86_64 white-box templates in ~0.12 ms via pure-TS GF(2) re-encoding.</desc>
 <defs>
 <pattern id="minor" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M 20 0 L 0 0 0 20" fill="none" stroke="#7fb0e6" stroke-opacity="0.13" stroke-width="0.6"/></pattern>
 <pattern id="major" width="100" height="100" patternUnits="userSpaceOnUse"><rect width="100" height="100" fill="url(#minor)"/><path d="M 100 0 L 0 0 0 100" fill="none" stroke="#9cc3ee" stroke-opacity="0.26" stroke-width="1"/></pattern>
@@ -19,7 +19,7 @@
 <text x="38" y="476" text-anchor="start" font-size="13" font-weight="600">Admin surface</text>
 <rect x="336" y="112" width="514" height="478" fill="#ffffff" fill-opacity="0.03" stroke="#b9d3f2" stroke-opacity="0.85" stroke-width="1.2" stroke-dasharray="6 4"/>
 <line x1="336" y1="142" x2="850" y2="142" stroke="#b9d3f2" stroke-opacity="0.85" stroke-width="1.2" stroke-dasharray="6 4"/>
-<text x="593.0" y="132" text-anchor="middle" font-size="13" font-weight="600">Cloudflare Worker + US SQLite DO (244 KiB gz)</text>
+<text x="593.0" y="132" text-anchor="middle" font-size="13" font-weight="600">Cloudflare Worker + SQLite DO (~270 KiB gz)</text>
 <rect x="992" y="112" width="244" height="224" fill="#ffffff" fill-opacity="0.03" stroke="#b9d3f2" stroke-opacity="0.85" stroke-width="1.2" stroke-dasharray="6 4"/>
 <line x1="992" y1="142" x2="1236" y2="142" stroke="#b9d3f2" stroke-opacity="0.85" stroke-width="1.2" stroke-dasharray="6 4"/>
 <text x="1006" y="132" text-anchor="start" font-size="13" font-weight="600">Native amcore-hiro-ts</text>
@@ -73,7 +73,7 @@
 <text x="136" y="536.3" text-anchor="middle" font-size="13">HMAC Cookie · CSRF</text>
 <text x="136" y="553.3" text-anchor="middle" font-size="13">pool · formats · probe</text>
 
-<!-- Center: Worker + US SQLite DO -->
+<!-- Center: Worker + SQLite DO -->
 <rect x="352.0" y="158" width="196" height="50" rx="3" fill="#2dd4bf" fill-opacity="0.18" stroke="#5eead4" stroke-width="1.5"/>
 <text x="450" y="179.3" text-anchor="middle" font-size="13">Edge Gate &amp; L1 Cache</text>
 <text x="450" y="196.3" text-anchor="middle" font-size="13">CORS · caches.default</text>
@@ -90,7 +90,7 @@
 <rect x="634.0" y="266" width="196" height="67" rx="3" fill="#a78bfa" fill-opacity="0.2" stroke="#c4b5fd" stroke-width="1.5"/>
 <text x="732" y="287.3" text-anchor="middle" font-size="13">Unified Source Pool</text>
 <text x="732" y="304.3" text-anchor="middle" font-size="13">native TS + N bridges</text>
-<text x="732" y="321.3" text-anchor="middle" font-size="13">round-robin / failover</text>
+<text x="732" y="321.3" text-anchor="middle" font-size="13">EAFP LB / failover</text>
 
 <rect x="634.0" y="392" width="196" height="67" rx="3" fill="#a78bfa" fill-opacity="0.2" stroke="#c4b5fd" stroke-width="1.5"/>
 <text x="732" y="413.3" text-anchor="middle" font-size="13">Key Format Transcoder</text>
