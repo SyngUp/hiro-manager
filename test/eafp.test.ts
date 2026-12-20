@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import { extractResourceKey } from "../src/eafp-pool.ts";
 import { HiroManagerCoordinator } from "../src/manager-do.ts";
 import { parseWrapperRoute } from "../src/policy.ts";
 import type { SqlStorageLike, WorkerEnv } from "../src/types.ts";
@@ -338,4 +339,40 @@ test("bugfixes: lyrics syllable=false preserved, relay token clearing works, pro
   ]);
   assert.ok(burst.every((r) => r.status === 200));
   assert.equal(metaCalls, 1);
+
+  // 5. /lyrics cacheKey isolates region even with explicit language, and resourceKey differentiates language/syllable.
+  const lyrJp = parseWrapperRoute(new URL("https://x/lyrics?adamId=123&language=ja-JP&region=jp"));
+  const lyrUs = parseWrapperRoute(new URL("https://x/lyrics?adamId=123&language=ja-JP&region=us"));
+  assert.equal(lyrJp.ok && lyrUs.ok, true);
+  if (lyrJp.ok && lyrUs.ok) {
+    assert.notEqual(lyrJp.cacheKey, lyrUs.cacheKey);
+  }
+  assert.notEqual(
+    extractResourceKey("lyrics", "/lyrics?adamId=123&language=ja-JP&syllable=true"),
+    extractResourceKey("lyrics", "/lyrics?adamId=123&language=en-US&syllable=0"),
+  );
+
+  // 6. Resetting an unrelated source preserves existing cross-region blind-trial suspension for other regions.
+  const now = 5_000_000;
+  const srcJp = { id: "s-jp", kind: "relay" as const, name: "JP", regions: ["jp"], enabled: true, isDefault: true };
+  const srcUs = { id: "s-us", kind: "relay" as const, name: "US", regions: ["us"], enabled: true, isDefault: false };
+  const srcCn = { id: "s-cn", kind: "relay" as const, name: "CN", regions: ["cn"], enabled: true, isDefault: false };
+  coordinator.eafp.recordOutcome(
+    srcUs,
+    { kind: "not-found", reason: "404", shouldHoldGlobalSlot: false },
+    { routeKind: "m3u8", resourceKey: "999", targetRegion: "jp", isPeer: true, latencyMs: 10, now },
+  );
+  // Resetting CN source must NOT clear US peer's blind-trial suspension!
+  coordinator.eafp.resetSource(srcCn.id, srcCn.regions);
+  const pickAfterCnReset = coordinator.eafp.pickNextCandidate([srcJp, srcUs], {
+    strategy: "round-robin",
+    routeKind: "m3u8",
+    resourceKey: "1000",
+    region: "jp",
+    instance: "",
+    preferPrimary: false,
+    tried: new Set(),
+    now: now + 1000,
+  });
+  assert.equal(pickAfterCnReset?.source.id, "s-jp");
 });

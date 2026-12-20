@@ -273,7 +273,7 @@ export function parseWrapperRoute(
     const qs = params.toString();
     const scope = cleanInstance
       ? `&instance=${encodeURIComponent(cleanInstance)}`
-      : cleanRegion && !language
+      : cleanRegion
         ? `&region=${cleanRegion}`
         : "";
     return {

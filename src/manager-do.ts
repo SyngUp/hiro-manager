@@ -1044,7 +1044,13 @@ export class HiroManagerCoordinator {
     if (path === "/admin/sources/reset-health" && method === "POST") {
       const body = await readJson();
       const id = String(body.id || "").trim();
-      this.eafp.resetSource(id || undefined);
+      if (id) {
+        const sources = await this.listUnifiedSources();
+        const target = sources.find((s) => s.id === id);
+        this.eafp.resetSource(id, target?.regions);
+      } else {
+        this.eafp.resetSource();
+      }
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, { ok: true, id: id || null, overview });
     }

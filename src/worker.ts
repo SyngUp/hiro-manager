@@ -32,6 +32,7 @@ const EDGE_META_TTL_MS = 10_000;
 
 const edgeMetaByBinding = new WeakMap<DurableObjectNamespaceLike, { value: EdgeMeta; expiresAt: number }>();
 const edgeMetaFlightByBinding = new WeakMap<DurableObjectNamespaceLike, Promise<EdgeMeta | null>>();
+const edgeMetaGenByBinding = new WeakMap<DurableObjectNamespaceLike, number>();
 
 function getDoStub(env: WorkerEnv): DurableObjectStubLike {
   const locationHint = String(env.DO_LOCATION_HINT || "wnam").trim() || "wnam";
@@ -42,8 +43,10 @@ function getDoStub(env: WorkerEnv): DurableObjectStubLike {
 
 function invalidateEdgeMeta(env: WorkerEnv): void {
   if (env.HIRO_MANAGER) {
-    edgeMetaByBinding.delete(env.HIRO_MANAGER);
-    edgeMetaFlightByBinding.delete(env.HIRO_MANAGER);
+    const ns = env.HIRO_MANAGER;
+    edgeMetaGenByBinding.set(ns, (edgeMetaGenByBinding.get(ns) ?? 0) + 1);
+    edgeMetaByBinding.delete(ns);
+    edgeMetaFlightByBinding.delete(ns);
   }
 }
 
@@ -56,6 +59,7 @@ async function loadEdgeMeta(env: WorkerEnv, nowMs = Date.now()): Promise<EdgeMet
   const inflight = edgeMetaFlightByBinding.get(ns);
   if (inflight) return inflight;
 
+  const startGen = edgeMetaGenByBinding.get(ns) ?? 0;
   const run = async (): Promise<EdgeMeta | null> => {
     try {
       const stub = getDoStub(env);
@@ -63,10 +67,13 @@ async function loadEdgeMeta(env: WorkerEnv, nowMs = Date.now()): Promise<EdgeMet
       if (res.ok) {
         const data = (await res.json()) as EdgeMeta;
         if (data && typeof data === "object" && typeof data.cacheEpoch === "number") {
-          edgeMetaByBinding.set(ns, {
-            value: data,
-            expiresAt: Date.now() + EDGE_META_TTL_MS,
-          });
+          // Guard against stale in-flight /meta responses overwriting a newer invalidation.
+          if ((edgeMetaGenByBinding.get(ns) ?? 0) === startGen) {
+            edgeMetaByBinding.set(ns, {
+              value: data,
+              expiresAt: Date.now() + EDGE_META_TTL_MS,
+            });
+          }
           return data;
         }
       }

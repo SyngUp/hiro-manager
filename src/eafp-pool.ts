@@ -135,6 +135,12 @@ export function extractResourceKey(routeKind: WrapperRouteKind, upstreamPath: st
       const uri = (u.searchParams.get("uri") || "").trim();
       return uri ? `${adamId}:${uri}` : adamId;
     }
+    if (routeKind === "lyrics") {
+      const lang = (u.searchParams.get("language") || "").trim().toLowerCase();
+      const script = (u.searchParams.get("script") || "").trim().toLowerCase();
+      const syl = (u.searchParams.get("syllable") || "").trim().toLowerCase();
+      return `${adamId}|${lang}|${script}|${syl}`;
+    }
     return adamId;
   } catch {
     return "";
@@ -329,7 +335,7 @@ export class EafpPoolTracker {
     rec.cooldownUntil = Math.max(rec.cooldownUntil, opts.now + backoff);
   }
 
-  resetSource(sourceId?: string): void {
+  resetSource(sourceId?: string, regions?: string[]): void {
     if (!sourceId) {
       for (const rec of this.records.values()) {
         rec.consecutiveFailures = 0;
@@ -352,7 +358,15 @@ export class EafpPoolTracker {
     for (const k of this.resourceDenies.keys()) {
       if (k.startsWith(prefix)) this.resourceDenies.delete(k);
     }
-    this.blindSuspends.clear();
+    if (regions && regions.length > 0) {
+      const regionSet = new Set(regions.map((r) => r.trim().toLowerCase()).filter(Boolean));
+      for (const k of this.blindSuspends.keys()) {
+        const parts = k.split("|");
+        if (parts[1] && regionSet.has(parts[1])) {
+          this.blindSuspends.delete(k);
+        }
+      }
+    }
   }
 
   prune(now: number, activeSourceIds?: ReadonlySet<string>): void {

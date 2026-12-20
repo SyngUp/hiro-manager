@@ -718,7 +718,8 @@ export function renderAdminHtml({
     transition: background 0.14s var(--ease), opacity 0.18s var(--ease);
   }
   .source-row:hover { background: color-mix(in srgb, var(--surface-raised) 45%, transparent); }
-  .source-item.disabled .source-identity { opacity: 0.52; }
+  .source-item.disabled .source-identity { opacity: 0.72; }
+  .source-item.disabled .src-name { color: var(--fg-secondary); }
 
   .source-identity {
     display: flex;
@@ -757,6 +758,20 @@ export function renderAdminHtml({
   .src-tag-default { font-size: 12px; font-weight: 600; color: var(--accent); }
   .src-tag-warn { font-size: 12px; font-weight: 500; color: var(--warn); font-variant-numeric: tabular-nums; }
   .src-tag-err { font-size: 12px; font-weight: 500; color: var(--err); font-variant-numeric: tabular-nums; }
+  .inline-reset-link {
+    border: 0;
+    background: transparent;
+    color: var(--fg-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    transition: color 0.14s var(--ease), background 0.14s var(--ease);
+  }
+  .inline-reset-link:hover { color: var(--fg); background: var(--surface-raised); }
 
   .src-meta {
     margin-top: 2px;
@@ -790,7 +805,7 @@ export function renderAdminHtml({
   }
   .star-btn:hover:not(:disabled) { background: var(--surface-raised); color: var(--fg); }
   .star-btn.is-default { color: var(--accent); cursor: default; opacity: 1; }
-  .star-btn:disabled:not(.is-default) { opacity: 0.32; cursor: not-allowed; }
+  .star-btn:disabled:not(.is-default) { opacity: 0.45; cursor: not-allowed; }
 
   .controls-sep {
     width: 1px;
@@ -800,7 +815,11 @@ export function renderAdminHtml({
   }
 
   @media (max-width: 760px) {
+    .panel-head { padding: 14px 16px; }
+    .panel-head .btn-row { width: 100%; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .panel-head .btn-row .btn { min-width: 0 !important; padding: 0 8px; }
     .source-row { flex-direction: column; align-items: stretch; gap: 10px; padding: 14px 16px; }
+    .src-meta { white-space: normal; overflow: visible; text-overflow: unset; line-height: 1.45; }
     .source-controls { justify-content: flex-end; flex-wrap: wrap; }
   }
 
@@ -890,10 +909,9 @@ export function renderAdminHtml({
   }
   .endpoint-pills {
     display: inline-flex;
-    gap: 4px;
+    gap: 2px;
     padding: 3px;
     background: var(--surface-raised);
-    border: 1px solid var(--border);
     border-radius: var(--radius);
   }
   .ep-btn {
@@ -930,10 +948,9 @@ export function renderAdminHtml({
     padding-top: 4px;
   }
   .probe-console {
-    margin-top: 16px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--bg);
+    border-top: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg) 65%, var(--surface));
+    border-radius: 0 0 var(--radius-lg) var(--radius-lg);
     overflow: hidden;
   }
   .probe-console-head {
@@ -941,10 +958,9 @@ export function renderAdminHtml({
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 8px 12px;
+    padding: 9px 20px;
     border-bottom: 1px solid var(--border);
-    background: var(--surface-raised);
-    min-height: 36px;
+    min-height: 38px;
     flex-wrap: wrap;
   }
   .probe-meta-strip {
@@ -963,13 +979,13 @@ export function renderAdminHtml({
   .status-code.err { color: var(--err); }
   .probe-code {
     margin: 0;
-    padding: 14px 16px;
+    padding: 14px 20px 18px;
     font-family: var(--mono);
     font-size: 12px;
     line-height: 1.55;
     white-space: pre-wrap;
     word-break: break-all;
-    max-height: 360px;
+    max-height: 460px;
     overflow: auto;
     color: var(--fg);
   }
@@ -1059,9 +1075,9 @@ export function renderAdminHtml({
             <div id="mSourcesSub" class="metric-s">原生 0 · 桥接 0</div>
           </div>
           <div class="metric-cell">
-            <div class="metric-k">调度模式</div>
-            <div id="mStrategy" class="metric-v">EAFP 均衡</div>
-            <div id="mStrategySub" class="metric-s">健康分级 · 异常自动避障</div>
+            <div class="metric-k">源池健康</div>
+            <div id="mHealth" class="metric-v">全部健康</div>
+            <div id="mHealthSub" class="metric-s">暂无回源记录</div>
           </div>
           <div class="metric-cell">
             <div class="metric-k">密钥输出</div>
@@ -1098,9 +1114,9 @@ export function renderAdminHtml({
           <div class="panel-head-left">
             <h2 class="panel-title">统一账号源池</h2>
             <span id="poolStatus" class="inline-status"></span>
+            <button id="resetAllHealthBtn" class="inline-reset-link hidden" type="button">全部恢复</button>
           </div>
           <div class="btn-row">
-            <button id="resetAllHealthBtn" class="btn btn-sm btn-ghost hidden" type="button">重置冷却</button>
             <button id="toggleImportDrawer" class="btn btn-sm" style="min-width:78px" type="button">导入凭证</button>
             <button id="toggleRelayDrawer" class="btn btn-sm" style="min-width:96px" type="button">添加远程桥接</button>
             <button id="toggleLoginDrawer" class="btn btn-primary btn-sm" style="min-width:104px" type="button">登录 Apple ID</button>
@@ -1342,16 +1358,15 @@ export function renderAdminHtml({
               </label>
             </div>
           </div>
-
-          <div class="probe-console">
-            <div class="probe-console-head">
-              <div id="probeMetaStrip" class="probe-meta-strip">
-                <span>就绪，点击「发送测试」验证实时路由与输出</span>
-              </div>
-              <button id="probeCopyBtn" class="btn btn-ghost btn-xs hidden" type="button">复制 JSON</button>
+        </div>
+        <div class="probe-console">
+          <div class="probe-console-head">
+            <div id="probeMetaStrip" class="probe-meta-strip">
+              <span>就绪，点击「发送测试」验证实时路由与输出</span>
             </div>
-            <pre id="probeOutput" class="probe-code">{}</pre>
+            <button id="probeCopyBtn" class="btn btn-ghost btn-xs hidden" type="button">复制 JSON</button>
           </div>
+          <pre id="probeOutput" class="probe-code">{}</pre>
         </div>
       </section>
     </div>
@@ -1375,10 +1390,7 @@ export function renderAdminHtml({
             </div>
           </div>
           <div class="setting-row" style="border-top:1px solid var(--border)">
-            <div>
-              <div class="setting-title">拒绝缺少 Origin 头的公网直连请求</div>
-              <div class="setting-desc">开启后仅放行白名单来源，拦截无 Origin 公网直连</div>
-            </div>
+            <div class="setting-title">拒绝缺少 Origin 头的公网直连请求</div>
             <label class="switch">
               <input id="cfgEnforceOrigin" type="checkbox" />
               <span class="slider"></span>
@@ -1409,14 +1421,7 @@ export function renderAdminHtml({
                 </div>
               </div>
             </div>
-            <div class="grid-2">
-              <div class="field">
-                <label class="field-label" for="cfgGlobalConc">全局回源并发上限</label>
-                <div class="input-unit-wrap">
-                  <input id="cfgGlobalConc" class="num-input" type="number" min="1" />
-                  <span class="input-unit">并发</span>
-                </div>
-              </div>
+            <div class="grid-3">
               <div class="field">
                 <label class="field-label" for="cfgGlobalMin">全局每分钟上限</label>
                 <div class="input-unit-wrap">
@@ -1424,6 +1429,14 @@ export function renderAdminHtml({
                   <span class="input-unit">次/分</span>
                 </div>
               </div>
+              <div class="field">
+                <label class="field-label" for="cfgGlobalConc">全局回源并发上限</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgGlobalConc" class="num-input" type="number" min="1" />
+                  <span class="input-unit">并发</span>
+                </div>
+              </div>
+              <div></div>
             </div>
           </div>
         </section>
@@ -1433,7 +1446,7 @@ export function renderAdminHtml({
         <div class="setting-row">
           <div>
             <div class="setting-title">L2 缓存与边缘代次</div>
-            <div id="cachePolicySummary" class="setting-desc">当前缓存 0 条（0 B）· Cache Epoch #1</div>
+            <div id="cachePolicySummary" class="setting-desc">当前缓存 0 条（0 B，内存 0 条）</div>
           </div>
           <div class="btn-row">
             <span id="cacheStatus" class="inline-status"></span>
@@ -1458,6 +1471,7 @@ const ICONS = {
 const state = {
   overview: null,
   confirmedOverview: null,
+  confirmedSeq: 0,
   mutationSeq: 0,
   pendingMutations: 0,
   activeTab: "sources",
@@ -1616,7 +1630,8 @@ async function optimisticMutate({ statusId, apply, request, successMsg, failMsg 
   state.pendingMutations = Math.max(0, state.pendingMutations - 1);
 
   if (res.ok && res.data?.ok !== false) {
-    if (res.data?.overview) {
+    if (res.data?.overview && seq > state.confirmedSeq) {
+      state.confirmedSeq = seq;
       state.confirmedOverview = cloneObj(res.data.overview);
       if (seq === state.mutationSeq) {
         state.overview = cloneObj(res.data.overview);
@@ -1720,14 +1735,27 @@ function renderOverview(ov, opts = {}) {
   $("topEpoch").textContent = "Epoch #" + ov.cacheEpoch;
   $("mEnabled").textContent = String(enabledSources.length);
   $("mTotal").textContent = "/ " + sources.length;
-  const srcSub = "原生 " + nativeCount + " · 桥接 " + relayCount + (degradedCount > 0 ? " · " + degradedCount + " 冷却中" : "");
-  $("mSourcesSub").textContent = srcSub;
-  $("mSourcesSub").className = "metric-s" + (degradedCount > 0 ? " warn" : "");
+  $("mSourcesSub").textContent = "原生 " + nativeCount + " · 桥接 " + relayCount;
   $("resetAllHealthBtn").classList.toggle("hidden", degradedCount === 0);
 
+  const healthyCount = enabledSources.length - degradedCount;
+  const latencies = enabledSources.map((s) => s.health?.lastLatencyMs).filter((v) => typeof v === "number");
+  const avgLatency = latencies.length ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null;
+  if (enabledSources.length === 0) {
+    $("mHealth").textContent = "无启用源";
+    $("mHealthSub").textContent = "请启用至少一个账号源";
+    $("mHealthSub").className = "metric-s";
+  } else if (degradedCount > 0) {
+    $("mHealth").textContent = healthyCount + " 正常 · " + degradedCount + " 冷却";
+    $("mHealthSub").textContent = avgLatency !== null ? "最近平均延迟 " + avgLatency + " ms" : "异常源已自动降权";
+    $("mHealthSub").className = "metric-s warn";
+  } else {
+    $("mHealth").textContent = "全部健康";
+    $("mHealthSub").textContent = avgLatency !== null ? "最近平均延迟 " + avgLatency + " ms" : "无异常冷却源";
+    $("mHealthSub").className = "metric-s";
+  }
+
   const strat = ov.routingStrategy === "failover" ? "failover" : "round-robin";
-  $("mStrategy").textContent = strat === "round-robin" ? "EAFP 均衡" : "主备转移";
-  $("mStrategySub").textContent = strat === "round-robin" ? "无前置预检 · 自动避障" : "优先默认源 · 异常切备";
   $("strategySeg").dataset.index = strat === "failover" ? "1" : "0";
   $("stratRRBtn").classList.toggle("active", strat === "round-robin");
   $("stratRRBtn").setAttribute("aria-pressed", strat === "round-robin" ? "true" : "false");
@@ -1747,7 +1775,7 @@ function renderOverview(ov, opts = {}) {
   $("mInFlight").textContent = "· " + (ov.metrics?.activeGlobalInFlight || 0) + " 并发";
   $("mCacheSub").textContent = fmtBytes(c.sqliteBytes) + " · 24h 客户端 " + (ov.metrics?.activeClients24h || 0);
   $("cachePolicySummary").textContent =
-    "当前 L2 缓存 " + cacheCount + " 条（" + fmtBytes(c.sqliteBytes) + "，内存 " + c.memoryEntries + " 条）· Cache Epoch #" + ov.cacheEpoch;
+    "当前缓存 " + cacheCount + " 条（" + fmtBytes(c.sqliteBytes) + "，内存 " + c.memoryEntries + " 条）";
 
   // Output switches
   const aesOn = Boolean(ov.output?.aes128cbc);
@@ -1808,7 +1836,8 @@ function buildHealthTagHtml(s) {
   const rem = fmtCooldown(h.cooldownRemainingMs);
   const cls = h.status === "degraded" ? "src-tag-err" : "src-tag-warn";
   const label = (h.status === "degraded" ? "降级" : "冷却") + (rem ? " " + rem : "");
-  return '<span class="' + cls + '" title="' + escapeHtml(h.lastError || "") + '">' + escapeHtml(label) + "</span>";
+  return '<span class="' + cls + '" title="' + escapeHtml(h.lastError || "") + '">' + escapeHtml(label) + "</span>" +
+    '<button class="inline-reset-link" data-act="reset-health" data-id="' + escapeHtml(s.id) + '" type="button">恢复</button>';
 }
 
 function healthDotClass(s) {
@@ -1844,7 +1873,12 @@ function renderSources(sources) {
       const defEl = item.querySelector(".src-tag-default");
       if (defEl) defEl.classList.toggle("hidden", !(s.isDefault && s.enabled));
       const healthSlot = item.querySelector(".src-health-slot");
-      if (healthSlot) healthSlot.innerHTML = buildHealthTagHtml(s);
+      if (healthSlot) {
+        healthSlot.innerHTML = buildHealthTagHtml(s);
+        healthSlot.querySelectorAll('button[data-act="reset-health"]').forEach((btn) => {
+          btn.addEventListener("click", () => handleSourceAction("reset-health", btn.dataset.id, btn));
+        });
+      }
       const metaEl = item.querySelector(".src-meta");
       if (metaEl) metaEl.textContent = buildSourceMetaText(s);
       const starBtn = item.querySelector('[data-act="default"]');
@@ -1858,10 +1892,6 @@ function renderSources(sources) {
       if (toggleInput && toggleInput.checked !== Boolean(s.enabled)) {
         toggleInput.checked = Boolean(s.enabled);
       }
-      const resetBtn = item.querySelector('[data-act="reset-health"]');
-      if (resetBtn) {
-        resetBtn.classList.toggle("hidden", !(s.enabled && s.health && s.health.status !== "healthy"));
-      }
     });
     return;
   }
@@ -1872,7 +1902,6 @@ function renderSources(sources) {
     const kindHtml = s.kind === "native"
       ? '<span class="src-tag-native">原生 TS</span>'
       : '<span class="src-tag-relay">远程桥接</span>';
-    const showReset = Boolean(s.enabled && s.health && s.health.status !== "healthy");
     const secondaryBtns = s.kind === "native"
       ? '<button class="btn btn-ghost btn-xs" data-act="check" data-id="' + escapeHtml(s.id) + '" type="button">检查</button>' +
         '<button class="btn btn-ghost btn-xs" data-act="slots" data-id="' + escapeHtml(s.id) + '" type="button">槽位</button>' +
@@ -1890,13 +1919,12 @@ function renderSources(sources) {
               '<span class="src-name">' + escapeHtml(s.name) + "</span>" +
               kindHtml +
               '<span class="src-tag-default' + (isDef ? "" : " hidden") + '">默认</span>' +
-              '<span class="src-health-slot">' + buildHealthTagHtml(s) + "</span>" +
+              '<span class="src-health-slot" style="display:inline-flex;align-items:center;gap:6px">' + buildHealthTagHtml(s) + "</span>" +
             "</div>" +
             '<div class="src-meta">' + escapeHtml(buildSourceMetaText(s)) + "</div>" +
           "</div>" +
         "</div>" +
         '<div class="source-controls">' +
-          '<button class="btn btn-ghost btn-xs' + (showReset ? "" : " hidden") + '" data-act="reset-health" data-id="' + escapeHtml(s.id) + '" type="button">恢复</button>' +
           '<button class="star-btn' + (isDef ? " is-default" : "") + '" data-act="default" data-id="' + escapeHtml(s.id) + '" type="button" ' + (!s.enabled || isDef ? "disabled " : "") + 'title="' + (isDef ? "当前默认优先源" : "设为默认优先源") + '" aria-label="设为默认优先源">' +
             (isDef ? ICONS.starFilled : ICONS.star) +
           "</button>" +
@@ -2275,6 +2303,7 @@ async function loadOverviewDirect() {
   if (res.status === 503) { showView("disabled"); return; }
   if (res.status === 401) { showView("login"); $("adminPassword").focus(); return; }
   if (res.ok && res.data?.ok) {
+    state.confirmedSeq = state.mutationSeq;
     state.confirmedOverview = cloneObj(res.data);
     showView("app");
     renderOverview(res.data);
