@@ -330,9 +330,7 @@ export class RelaySourceStore {
       existing?.name ||
       new URL(resolved.baseUrl).hostname;
     const finalToken =
-      input.token !== undefined && String(input.token).trim() !== ""
-        ? resolved.token
-        : resolved.token || (existing ? existing.token : "");
+      resolved.token || (input.token !== undefined ? "" : existing ? existing.token : "");
     const finalRegions = normalizeRegionsList(input.regions);
     const rec: RelaySourceRecord = {
       id: finalId,

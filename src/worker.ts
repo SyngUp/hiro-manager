@@ -31,6 +31,7 @@ const DO_SINGLETON_NAME = "global-us-hiro-manager";
 const EDGE_META_TTL_MS = 10_000;
 
 const edgeMetaByBinding = new WeakMap<DurableObjectNamespaceLike, { value: EdgeMeta; expiresAt: number }>();
+const edgeMetaFlightByBinding = new WeakMap<DurableObjectNamespaceLike, Promise<EdgeMeta | null>>();
 
 function getDoStub(env: WorkerEnv): DurableObjectStubLike {
   const locationHint = String(env.DO_LOCATION_HINT || "wnam").trim() || "wnam";
@@ -40,31 +41,49 @@ function getDoStub(env: WorkerEnv): DurableObjectStubLike {
 }
 
 function invalidateEdgeMeta(env: WorkerEnv): void {
-  if (env.HIRO_MANAGER) edgeMetaByBinding.delete(env.HIRO_MANAGER);
+  if (env.HIRO_MANAGER) {
+    edgeMetaByBinding.delete(env.HIRO_MANAGER);
+    edgeMetaFlightByBinding.delete(env.HIRO_MANAGER);
+  }
 }
 
 async function loadEdgeMeta(env: WorkerEnv, nowMs = Date.now()): Promise<EdgeMeta | null> {
   if (!env.HIRO_MANAGER) return null;
-  const cached = edgeMetaByBinding.get(env.HIRO_MANAGER);
+  const ns = env.HIRO_MANAGER;
+  const cached = edgeMetaByBinding.get(ns);
   if (cached && cached.expiresAt > nowMs) return cached.value;
 
-  try {
-    const stub = getDoStub(env);
-    const res = await stub.fetch("https://hiro-manager.internal/meta", { method: "GET" });
-    if (res.ok) {
-      const data = (await res.json()) as EdgeMeta;
-      if (data && typeof data === "object" && typeof data.cacheEpoch === "number") {
-        edgeMetaByBinding.set(env.HIRO_MANAGER, {
-          value: data,
-          expiresAt: nowMs + EDGE_META_TTL_MS,
-        });
-        return data;
+  const inflight = edgeMetaFlightByBinding.get(ns);
+  if (inflight) return inflight;
+
+  const run = async (): Promise<EdgeMeta | null> => {
+    try {
+      const stub = getDoStub(env);
+      const res = await stub.fetch("https://hiro-manager.internal/meta", { method: "GET" });
+      if (res.ok) {
+        const data = (await res.json()) as EdgeMeta;
+        if (data && typeof data === "object" && typeof data.cacheEpoch === "number") {
+          edgeMetaByBinding.set(ns, {
+            value: data,
+            expiresAt: Date.now() + EDGE_META_TTL_MS,
+          });
+          return data;
+        }
       }
+    } catch {
+      // Fallback to static env when DO binding does not implement /meta.
     }
-  } catch {
-    // Fallback to static env when DO binding does not implement /meta.
-  }
-  return null;
+    return null;
+  };
+
+  const flight = run().finally(() => {
+    if (edgeMetaFlightByBinding.get(ns) === flight) {
+      edgeMetaFlightByBinding.delete(ns);
+    }
+  });
+
+  edgeMetaFlightByBinding.set(ns, flight);
+  return flight;
 }
 
 function scopedL1CacheKey(
@@ -329,6 +348,10 @@ export async function handleFetch(
   if (keyFmt) extraHeaders["x-relay-key-format"] = keyFmt;
   const sourceHdr = doResponse.headers.get("x-relay-source");
   if (sourceHdr) extraHeaders["x-relay-source"] = sourceHdr;
+  const failoverHdr = doResponse.headers.get("x-relay-failover");
+  if (failoverHdr) extraHeaders["x-relay-failover"] = failoverHdr;
+  const attemptsHdr = doResponse.headers.get("x-relay-attempts");
+  if (attemptsHdr) extraHeaders["x-relay-attempts"] = attemptsHdr;
 
   const { edgeTTL: maxEdgeTTL } = cacheTTLsForKind(route.kind, doResponse.status, bodyText);
   const l2Remaining = Number(doResponse.headers.get("x-relay-l2-remaining"));

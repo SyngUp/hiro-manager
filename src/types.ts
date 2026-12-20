@@ -1,6 +1,18 @@
 export type KeyFormat = "aes128cbc" | "x86";
 export type SourceKind = "native" | "relay";
 export type RoutingStrategy = "round-robin" | "failover";
+export type SourceHealthStatus = "healthy" | "cooldown" | "degraded";
+
+export interface SourceHealthView {
+  status: SourceHealthStatus;
+  inFlight: number;
+  okCount: number;
+  failCount: number;
+  consecutiveFailures: number;
+  cooldownRemainingMs: number;
+  lastLatencyMs: number | null;
+  lastError: string;
+}
 
 export interface SqlCursorLike {
   [Symbol.iterator](): Iterator<Record<string, unknown>>;
@@ -129,6 +141,7 @@ export interface UnifiedSource {
   url?: string;
   hasToken?: boolean;
   token?: string;
+  health?: SourceHealthView;
 }
 
 export interface RelayResult {

@@ -1,0 +1,341 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+
+import { HiroManagerCoordinator } from "../src/manager-do.ts";
+import { parseWrapperRoute } from "../src/policy.ts";
+import type { SqlStorageLike, WorkerEnv } from "../src/types.ts";
+import { handleFetch } from "../src/worker.ts";
+
+function makeDoSqlAdapter(): SqlStorageLike {
+  const db = new DatabaseSync(":memory:");
+  return {
+    exec(query: string, ...params: unknown[]) {
+      const trimmed = query.trim().toUpperCase();
+      const stmt = db.prepare(query);
+      if (trimmed.startsWith("SELECT")) {
+        return (stmt.all(...(params as [])) as Record<string, unknown>[])[Symbol.iterator]();
+      }
+      stmt.run(...(params as []));
+      return [][Symbol.iterator]();
+    },
+  };
+}
+
+function makeEnv(coordinator: HiroManagerCoordinator, extra: Partial<WorkerEnv> = {}): WorkerEnv {
+  return {
+    ALLOWED_ORIGINS: "https://demo.amdl.dev",
+    ENFORCE_ORIGIN: "true",
+    ADMIN_PASSWORD: "admin-secret-password",
+    HIRO_MANAGER: {
+      idFromName: () => "singleton",
+      get: () => ({
+        fetch: (input: RequestInfo | URL, init?: RequestInit) => coordinator.handle(new Request(input, init)),
+      }),
+    },
+    ...extra,
+  };
+}
+
+const ADMIN_HEADERS = {
+  authorization: "Bearer admin-secret-password",
+  "content-type": "application/json",
+};
+
+const PUBLIC_HEADERS = {
+  origin: "https://demo.amdl.dev",
+  "sec-fetch-site": "same-site",
+};
+
+test("EAFP load balancing passively cools down failing sources, fails over on exceptions & 200-error envelopes, and self-heals", async () => {
+  let now = 1_000_000;
+  let aMode: "502" | "throw" | "json500" | "ok" = "502";
+  const hits: string[] = [];
+
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      now: () => now,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        hits.push(u.hostname);
+        if (u.hostname === "a.example") {
+          if (aMode === "throw") throw new Error("socket reset");
+          if (aMode === "502") {
+            return new Response(JSON.stringify({ code: 502, msg: "bad gateway" }), { status: 502 });
+          }
+          if (aMode === "json500") {
+            return new Response(JSON.stringify({ code: 500, msg: "upstream error" }), { status: 200 });
+          }
+        }
+        const adamId = u.searchParams.get("adamId") || "1";
+        return new Response(
+          JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId, m3u8: `https://${u.hostname}/${adamId}.m3u8` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    },
+  );
+  const a = coordinator.relaySources.upsert({ name: "Node A", url: "https://a.example", regions: ["us"] });
+  coordinator.relaySources.upsert({ name: "Node B", url: "https://b.example", regions: ["us"] });
+  coordinator.configStore.save({ defaultSourceId: a.id, routingStrategy: "round-robin" });
+  const env = makeEnv(coordinator);
+
+  // 1. Request 1 tries A first -> 502 -> EAFP fails over to B seamlessly, putting A into 10s cooldown.
+  const r1 = await handleFetch(new Request("https://hiro.example/m3u8?adamId=101", { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-relay-failover"), "1");
+  assert.equal(r1.headers.get("x-relay-attempts"), "2");
+  assert.deepEqual(hits, ["a.example", "b.example"]);
+
+  // 2. While A is in cooldown, next 3 requests go straight to healthy B without hitting A!
+  hits.length = 0;
+  for (const id of ["102", "103", "104"]) {
+    const r = await handleFetch(new Request(`https://hiro.example/m3u8?adamId=${id}`, { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-relay-failover"), null);
+  }
+  assert.deepEqual(hits, ["b.example", "b.example", "b.example"]);
+
+  // 3. Advance clock past A's 10s cooldown, set A to throw -> still fails over cleanly to B!
+  now += 15_000;
+  aMode = "throw";
+  hits.length = 0;
+  const rThrow = await handleFetch(new Request("https://hiro.example/m3u8?adamId=105", { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+  assert.equal(rThrow.status, 200);
+  assert.ok(hits.includes("b.example"));
+
+  // 4. Reset health via admin endpoint, test HTTP 200 with logical { code: 500 } envelope -> fails over to B!
+  const resetRes = await handleFetch(
+    new Request("https://hiro.example/_admin/sources/reset-health", {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ id: a.id }),
+    }),
+    env,
+  );
+  assert.equal(resetRes.status, 200);
+  const resetJson = (await resetRes.json()) as { ok: boolean; overview: { sources: Array<{ id: string; health: { status: string } }> } };
+  assert.equal(resetJson.ok, true);
+  assert.equal(resetJson.overview.sources.find((s) => s.id === a.id)?.health.status, "healthy");
+
+  aMode = "json500";
+  hits.length = 0;
+  for (const id of ["106", "107"]) {
+    const r = await handleFetch(new Request(`https://hiro.example/m3u8?adamId=${id}`, { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+    assert.equal(r.status, 200);
+    const body = (await r.json()) as { code: number; data: { m3u8: string } };
+    assert.equal(body.code, 0);
+    assert.match(body.data.m3u8, /b\.example/);
+  }
+  assert.equal(coordinator.eafp.getHealthView(a.id, now).status, "cooldown");
+
+  // 5. After cooldown expires and A recovers, A returns to Tier 0 healthy on first 200!
+  now += 60_000;
+  aMode = "ok";
+  hits.length = 0;
+  for (const id of ["108", "109"]) {
+    const r = await handleFetch(new Request(`https://hiro.example/m3u8?adamId=${id}`, { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+    assert.equal(r.status, 200);
+  }
+  assert.ok(hits.includes("a.example"));
+  assert.ok(hits.includes("b.example"));
+  assert.equal(coordinator.eafp.getHealthView(a.id, now).status, "healthy");
+});
+
+test("EAFP cross-region load balancing tries peers without pre-check and immediately suspends blind peer trials after regional 404", async () => {
+  let now = 2_000_000;
+  const hits: string[] = [];
+
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      now: () => now,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        hits.push(`${u.hostname}:${u.searchParams.get("adamId")}`);
+        const adamId = u.searchParams.get("adamId") || "";
+        // Tracks 9001..9005 are JP-exclusive (US peer returns 404).
+        if (u.hostname === "us-peer.example" && adamId.startsWith("900")) {
+          return new Response(JSON.stringify({ code: 404, msg: "regional unavailable" }), { status: 404 });
+        }
+        return new Response(
+          JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId, m3u8: `https://${u.hostname}/${adamId}.m3u8` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    },
+  );
+  const jp = coordinator.relaySources.upsert({ name: "JP Primary", url: "https://jp-primary.example", regions: ["jp"] });
+  const us = coordinator.relaySources.upsert({ name: "US Peer", url: "https://us-peer.example", regions: ["us"] });
+  coordinator.configStore.save({ defaultSourceId: jp.id, routingStrategy: "round-robin" });
+  const env = makeEnv(coordinator);
+
+  // 1. Global tracks requested with ?region=jp load-balance across BOTH jp-primary and us-peer (EAFP, no pre-check!).
+  for (const id of ["5001", "5002"]) {
+    const r = await handleFetch(
+      new Request(`https://hiro.example/m3u8?adamId=${id}&region=jp`, { headers: PUBLIC_HEADERS }),
+      env,
+      null,
+      { cache: null },
+    );
+    assert.equal(r.status, 200);
+  }
+  assert.deepEqual(hits, ["jp-primary.example:5001", "us-peer.example:5002"]);
+
+  // 2. Burst of 4 JP-exclusive tracks: at most ONE wasted attempt hits us-peer, then blind trials suspend for 60s!
+  hits.length = 0;
+  for (const id of ["9001", "9002", "9003", "9004"]) {
+    const r = await handleFetch(
+      new Request(`https://hiro.example/m3u8?adamId=${id}&region=jp`, { headers: PUBLIC_HEADERS }),
+      env,
+      null,
+      { cache: null },
+    );
+    assert.equal(r.status, 200);
+  }
+  const usRefusals = hits.filter((h) => h.startsWith("us-peer.example:")).length;
+  assert.equal(usRefusals, 1, `expected at most 1 blind peer attempt before suspension, got: ${hits.join(", ")}`);
+  // Regional 404 must NOT degrade US peer's overall health!
+  assert.equal(coordinator.eafp.getHealthView(us.id, now).status, "healthy");
+
+  // 3. After 60s suspension expires, US peer re-enters cross-region EAFP pool automatically.
+  now += 65_000;
+  hits.length = 0;
+  for (const id of ["5010", "5011"]) {
+    const r = await handleFetch(
+      new Request(`https://hiro.example/m3u8?adamId=${id}&region=jp`, { headers: PUBLIC_HEADERS }),
+      env,
+      null,
+      { cache: null },
+    );
+    assert.equal(r.status, 200);
+  }
+  assert.ok(hits.some((h) => h.startsWith("us-peer.example:")));
+});
+
+test("EAFP prefers least in-flight load over busy source", async () => {
+  const hits: string[] = [];
+  let releaseFirst!: () => void;
+  const firstPending = new Promise<void>((r) => {
+    releaseFirst = r;
+  });
+
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        hits.push(u.hostname);
+        if (u.hostname === "slow-a.example") {
+          await firstPending;
+        }
+        const adamId = u.searchParams.get("adamId") || "1";
+        return new Response(
+          JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId, m3u8: `https://${u.hostname}/${adamId}.m3u8` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    },
+  );
+  const a = coordinator.relaySources.upsert({ name: "Slow A", url: "https://slow-a.example", regions: ["us"] });
+  coordinator.relaySources.upsert({ name: "Fast B", url: "https://fast-b.example", regions: ["us"] });
+  coordinator.configStore.save({ defaultSourceId: a.id, routingStrategy: "round-robin" });
+  const env = makeEnv(coordinator);
+
+  // Start request 1 on slow-a (stays in-flight).
+  const p1 = handleFetch(new Request("https://hiro.example/m3u8?adamId=701", { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // While slow-a has inFlight=1, requests 2 and 3 should BOTH prefer idle fast-b!
+  const r2 = await handleFetch(new Request("https://hiro.example/m3u8?adamId=702", { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+  const r3 = await handleFetch(new Request("https://hiro.example/m3u8?adamId=703", { headers: PUBLIC_HEADERS }), env, null, { cache: null });
+  assert.equal(r2.status, 200);
+  assert.equal(r3.status, 200);
+
+  releaseFirst();
+  const r1 = await p1;
+  assert.equal(r1.status, 200);
+  assert.deepEqual(hits, ["slow-a.example", "fast-b.example", "fast-b.example"]);
+});
+
+test("bugfixes: lyrics syllable=false preserved, relay token clearing works, probe bypassCache does not write L2, edge meta coalesces", async () => {
+  // 1. /lyrics syllable=false / 0 must preserve syllable=0 in upstreamPath!
+  const lyrFalse = parseWrapperRoute(new URL("https://x/lyrics?adamId=123&syllable=false"));
+  assert.equal(lyrFalse.ok, true);
+  if (lyrFalse.ok) assert.match(lyrFalse.upstreamPath, /syllable=0/);
+
+  const lyrZero = parseWrapperRoute(new URL("https://x/lyrics?adamId=123&syllable=0"));
+  assert.equal(lyrZero.ok, true);
+  if (lyrZero.ok) assert.match(lyrZero.upstreamPath, /syllable=0/);
+
+  // 2. Relay token can be explicitly cleared when editing, while omitting token preserves it.
+  let metaCalls = 0;
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    {
+      sql: makeDoSqlAdapter(),
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        if (u.pathname === "/status") {
+          return new Response(JSON.stringify({ code: 0, msg: "SUCCESS", data: { ready: true, regions: ["jp"] } }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId: "888", m3u8: "https://cdn/888.m3u8" } }),
+          { status: 200 },
+        );
+      },
+    },
+  );
+  const saved = coordinator.relaySources.upsert({ name: "Bridge", url: "https://b.example", token: "secret-tok", regions: ["jp"] });
+  assert.equal(saved.token, "secret-tok");
+
+  const kept = coordinator.relaySources.upsert({ id: saved.id, name: "Bridge Renamed", url: "https://b.example", regions: ["jp"] });
+  assert.equal(kept.token, "secret-tok");
+
+  const cleared = coordinator.relaySources.upsert({ id: saved.id, name: "Bridge NoAuth", url: "https://b.example", token: "", regions: ["jp"] });
+  assert.equal(cleared.token, "");
+
+  // 3. Admin probe with bypassCache=true does not write into L2 cache.
+  const env: WorkerEnv = {
+    ALLOWED_ORIGINS: "https://demo.amdl.dev",
+    ENFORCE_ORIGIN: "true",
+    ADMIN_PASSWORD: "admin-secret-password",
+    HIRO_MANAGER: {
+      idFromName: () => "singleton",
+      get: () => ({
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+          if (u.pathname === "/meta") {
+            metaCalls++;
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          return coordinator.handle(new Request(input, init));
+        },
+      }),
+    },
+  };
+
+  const probeBypass = await handleFetch(
+    new Request("https://hiro.example/_admin/probe", {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ endpoint: "/m3u8", adamId: "888", bypassCache: true }),
+    }),
+    env,
+  );
+  assert.equal(probeBypass.status, 200);
+  assert.equal(coordinator.l2.stats(Date.now()).memoryEntries, 0);
+
+  // 4. Cold-isolate concurrent requests coalesce /meta RPC into 1 call.
+  const burst = await Promise.all([
+    handleFetch(new Request("https://hiro.example/status", { headers: PUBLIC_HEADERS }), env, null, { cache: null }),
+    handleFetch(new Request("https://hiro.example/status", { headers: PUBLIC_HEADERS }), env, null, { cache: null }),
+    handleFetch(new Request("https://hiro.example/status", { headers: PUBLIC_HEADERS }), env, null, { cache: null }),
+  ]);
+  assert.ok(burst.every((r) => r.status === 200));
+  assert.equal(metaCalls, 1);
+});

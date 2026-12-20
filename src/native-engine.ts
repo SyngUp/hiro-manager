@@ -394,7 +394,8 @@ export class NativeWrapperEngine implements NativeEngineLike {
 
     if (routeKind === "lyrics") {
       const adamId = (url.searchParams.get("adamId") || "").trim();
-      const syllable = (url.searchParams.get("syllable") || "1") !== "0";
+      const syllableParam = (url.searchParams.get("syllable") || "1").trim().toLowerCase();
+      const syllable = syllableParam !== "0" && syllableParam !== "false";
       const language = (url.searchParams.get("language") || "").trim();
       const script = (url.searchParams.get("script") || "").trim();
       try {

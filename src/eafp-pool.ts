@@ -1,0 +1,540 @@
+import type { WrapperRouteKind } from "./policy.ts";
+import type { RelayResult, RoutingStrategy, SourceHealthStatus, SourceHealthView, SourceKind, UnifiedSource } from "./types.ts";
+
+const BASE_TRANSIENT_COOLDOWN_MS = 10_000;
+const MAX_TRANSIENT_COOLDOWN_MS = 120_000;
+const AUTH_DEGRADED_COOLDOWN_MS = 60_000;
+const MAX_AUTH_DEGRADED_COOLDOWN_MS = 300_000;
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 15_000;
+const MIN_RATE_LIMIT_COOLDOWN_MS = 5_000;
+const MAX_RATE_LIMIT_COOLDOWN_MS = 120_000;
+const REGIONAL_DENY_TTL_MS = 15 * 60_000;
+const PEER_BLIND_SUSPEND_TTL_MS = 60_000;
+const MAX_DENY_ENTRIES = 4096;
+const HARD_DEGRADE_STREAK = 3;
+
+interface SourceHealthRecord {
+  inFlight: number;
+  okCount: number;
+  failCount: number;
+  consecutiveFailures: number;
+  hardDegraded: boolean;
+  cooldownUntil: number;
+  lastLatencyMs: number | null;
+  lastError: string;
+}
+
+export type OutcomeKind =
+  | "success"
+  | "client-error"
+  | "not-found"
+  | "rate-limited"
+  | "hard-degraded"
+  | "transient-error";
+
+export interface ClassifiedOutcome {
+  kind: OutcomeKind;
+  retryAfterMs?: number;
+  reason: string;
+  shouldHoldGlobalSlot: boolean;
+}
+
+function parseEnvelopeCode(bodyText: string): { code: number | null; msg: string } {
+  if (!bodyText || bodyText[0] !== "{") return { code: null, msg: "" };
+  try {
+    const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return { code: null, msg: "" };
+    const code = typeof parsed.code === "number" ? parsed.code : null;
+    const msg = typeof parsed.msg === "string" ? parsed.msg : "";
+    return { code, msg };
+  } catch {
+    return { code: null, msg: "" };
+  }
+}
+
+function parseRetryAfterMs(raw: string | undefined): number {
+  if (!raw) return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+  const secs = Number(raw.trim());
+  if (Number.isFinite(secs) && secs > 0) {
+    return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, Math.round(secs * 1000)));
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) {
+      return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, delta));
+    }
+  }
+  return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+}
+
+/**
+ * Classifies an attempted upstream/native call for EAFP failover & passive health tracking.
+ * Distinguishes client errors (400), regional/track misses (404 — no source health penalty),
+ * rate limits (429), auth/session failures (hard degraded), and transient 5xx/timeouts.
+ */
+export function classifyRelayOutcome(result: RelayResult, sourceKind: SourceKind): ClassifiedOutcome {
+  const { status, bodyText, extraHeaders } = result;
+  const env = parseEnvelopeCode(bodyText);
+  const logicalStatus = status === 200 && env.code !== null && env.code !== 0 ? env.code : status;
+
+  if (logicalStatus === 200) {
+    return { kind: "success", reason: "", shouldHoldGlobalSlot: false };
+  }
+  if (logicalStatus === 400) {
+    return { kind: "client-error", reason: env.msg || "HTTP 400", shouldHoldGlobalSlot: false };
+  }
+  if (logicalStatus === 404) {
+    return { kind: "not-found", reason: env.msg || "Not found", shouldHoldGlobalSlot: false };
+  }
+  if (logicalStatus === 429) {
+    return {
+      kind: "rate-limited",
+      retryAfterMs: parseRetryAfterMs(extraHeaders["retry-after"]),
+      reason: env.msg || "HTTP 429 Rate Limited",
+      shouldHoldGlobalSlot: false,
+    };
+  }
+  if (logicalStatus === 401 || logicalStatus === 403 || (logicalStatus === 503 && sourceKind === "native")) {
+    return {
+      kind: "hard-degraded",
+      reason: env.msg || `HTTP ${logicalStatus}`,
+      shouldHoldGlobalSlot: false,
+    };
+  }
+  return {
+    kind: "transient-error",
+    reason: env.msg || `HTTP ${logicalStatus}`,
+    shouldHoldGlobalSlot: logicalStatus === 504,
+  };
+}
+
+export interface SelectCandidateOptions {
+  strategy: RoutingStrategy;
+  routeKind: WrapperRouteKind;
+  resourceKey: string;
+  region: string;
+  instance: string;
+  hasExplicitLanguage?: boolean;
+  preferPrimary: boolean;
+  tried: ReadonlySet<string>;
+  now: number;
+}
+
+export interface CandidatePick {
+  source: UnifiedSource;
+  isPeer: boolean;
+}
+
+export function extractResourceKey(routeKind: WrapperRouteKind, upstreamPath: string): string {
+  try {
+    const u = new URL(`https://res.internal${upstreamPath}`);
+    const adamId = (u.searchParams.get("adamId") || "").trim();
+    if (!adamId || adamId === "0") return "";
+    if (routeKind === "key") {
+      const uri = (u.searchParams.get("uri") || "").trim();
+      return uri ? `${adamId}:${uri}` : adamId;
+    }
+    return adamId;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * EAFP (Easier to Ask for Forgiveness than Permission) multi-source pool tracker.
+ *
+ * - Zero upfront health/catalog pre-checks before routing requests.
+ * - Ranks candidates by: Health Tier (healthy > cooling down > degraded) ->
+ *   Least active in-flight load -> Fair round-robin cursor (or primary-first in failover).
+ * - Under `round-robin` (EAFP load balancing), stateless playback endpoints (`/m3u8`, `/key`)
+ *   with a target `region` balance directly across primary-region sources AND non-denied,
+ *   non-suspended peer-region sources. On a peer `404` regional refusal, that source is
+ *   negative-cached for the resource, blind cross-region trials to that peer region are
+ *   immediately suspended for 60s without penalizing overall source health, and the current
+ *   request immediately jumps to untried primary-region sources first.
+ */
+export class EafpPoolTracker {
+  private readonly records = new Map<string, SourceHealthRecord>();
+  private readonly resourceDenies = new Map<string, number>();
+  private readonly blindSuspends = new Map<string, number>();
+  private rrCursor = 0;
+
+  private ensureRecord(sourceId: string): SourceHealthRecord {
+    let rec = this.records.get(sourceId);
+    if (!rec) {
+      rec = {
+        inFlight: 0,
+        okCount: 0,
+        failCount: 0,
+        consecutiveFailures: 0,
+        hardDegraded: false,
+        cooldownUntil: 0,
+        lastLatencyMs: null,
+        lastError: "",
+      };
+      this.records.set(sourceId, rec);
+    }
+    return rec;
+  }
+
+  getHealthView(sourceId: string, now: number): SourceHealthView {
+    const rec = this.records.get(sourceId);
+    if (!rec) {
+      return {
+        status: "healthy",
+        inFlight: 0,
+        okCount: 0,
+        failCount: 0,
+        consecutiveFailures: 0,
+        cooldownRemainingMs: 0,
+        lastLatencyMs: null,
+        lastError: "",
+      };
+    }
+    const cooldownRemainingMs = rec.cooldownUntil > now ? rec.cooldownUntil - now : 0;
+    let status: SourceHealthStatus = "healthy";
+    if (cooldownRemainingMs > 0) {
+      status = rec.hardDegraded ? "degraded" : "cooldown";
+    }
+    return {
+      status,
+      inFlight: rec.inFlight,
+      okCount: rec.okCount,
+      failCount: rec.failCount,
+      consecutiveFailures: rec.consecutiveFailures,
+      cooldownRemainingMs,
+      lastLatencyMs: rec.lastLatencyMs,
+      lastError: cooldownRemainingMs > 0 ? rec.lastError : "",
+    };
+  }
+
+  isDegraded(sourceId: string, now: number): boolean {
+    const rec = this.records.get(sourceId);
+    return Boolean(rec && rec.cooldownUntil > now && rec.hardDegraded);
+  }
+
+  isCoolingDown(sourceId: string, now: number): boolean {
+    const rec = this.records.get(sourceId);
+    return Boolean(rec && rec.cooldownUntil > now);
+  }
+
+  beginAttempt(sourceId: string): void {
+    const rec = this.ensureRecord(sourceId);
+    rec.inFlight++;
+  }
+
+  endAttempt(sourceId: string): void {
+    const rec = this.records.get(sourceId);
+    if (rec && rec.inFlight > 0) rec.inFlight--;
+  }
+
+  recordSuccess(
+    source: UnifiedSource,
+    opts: {
+      routeKind: WrapperRouteKind;
+      resourceKey: string;
+      targetRegion: string;
+      isPeer: boolean;
+      latencyMs: number;
+      now: number;
+    },
+  ): void {
+    const rec = this.ensureRecord(source.id);
+    rec.okCount++;
+    rec.consecutiveFailures = 0;
+    rec.hardDegraded = false;
+    rec.cooldownUntil = 0;
+    rec.lastError = "";
+    rec.lastLatencyMs = Math.max(0, Math.round(opts.latencyMs));
+
+    if (opts.resourceKey) {
+      this.resourceDenies.delete(this.denyKey(source.id, opts.routeKind, opts.resourceKey));
+    }
+    if (opts.isPeer && opts.targetRegion) {
+      for (const peerRegion of source.regions) {
+        this.blindSuspends.delete(this.suspendKey(opts.targetRegion, peerRegion, opts.routeKind));
+      }
+    }
+  }
+
+  recordOutcome(
+    source: UnifiedSource,
+    outcome: ClassifiedOutcome,
+    opts: {
+      routeKind: WrapperRouteKind;
+      resourceKey: string;
+      targetRegion: string;
+      isPeer: boolean;
+      latencyMs: number;
+      now: number;
+    },
+  ): void {
+    if (outcome.kind === "success") {
+      this.recordSuccess(source, opts);
+      return;
+    }
+    if (outcome.kind === "client-error") {
+      return;
+    }
+    if (outcome.kind === "not-found") {
+      // Regional/track 404 does NOT penalize overall source health.
+      if (opts.resourceKey) {
+        this.setBounded(
+          this.resourceDenies,
+          this.denyKey(source.id, opts.routeKind, opts.resourceKey),
+          opts.now + REGIONAL_DENY_TTL_MS,
+        );
+      }
+      if (opts.isPeer && opts.targetRegion) {
+        const peerRegions = source.regions.length > 0 ? source.regions : ["*"];
+        for (const peerRegion of peerRegions) {
+          this.setBounded(
+            this.blindSuspends,
+            this.suspendKey(opts.targetRegion, peerRegion, opts.routeKind),
+            opts.now + PEER_BLIND_SUSPEND_TTL_MS,
+          );
+        }
+      }
+      return;
+    }
+
+    const rec = this.ensureRecord(source.id);
+    rec.failCount++;
+    rec.consecutiveFailures++;
+    rec.lastError = outcome.reason;
+    rec.lastLatencyMs = Math.max(0, Math.round(opts.latencyMs));
+
+    if (outcome.kind === "rate-limited") {
+      rec.hardDegraded = rec.consecutiveFailures >= HARD_DEGRADE_STREAK;
+      rec.cooldownUntil = Math.max(rec.cooldownUntil, opts.now + (outcome.retryAfterMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS));
+      return;
+    }
+    if (outcome.kind === "hard-degraded") {
+      rec.hardDegraded = true;
+      const backoff = Math.min(
+        MAX_AUTH_DEGRADED_COOLDOWN_MS,
+        AUTH_DEGRADED_COOLDOWN_MS * Math.pow(2, Math.min(rec.consecutiveFailures - 1, 3)),
+      );
+      rec.cooldownUntil = Math.max(rec.cooldownUntil, opts.now + backoff);
+      return;
+    }
+
+    // Transient 5xx / timeout / transport error
+    rec.hardDegraded = rec.consecutiveFailures >= HARD_DEGRADE_STREAK;
+    const backoff = Math.min(
+      MAX_TRANSIENT_COOLDOWN_MS,
+      BASE_TRANSIENT_COOLDOWN_MS * Math.pow(2, Math.min(rec.consecutiveFailures - 1, 4)),
+    );
+    rec.cooldownUntil = Math.max(rec.cooldownUntil, opts.now + backoff);
+  }
+
+  resetSource(sourceId?: string): void {
+    if (!sourceId) {
+      for (const rec of this.records.values()) {
+        rec.consecutiveFailures = 0;
+        rec.hardDegraded = false;
+        rec.cooldownUntil = 0;
+        rec.lastError = "";
+      }
+      this.resourceDenies.clear();
+      this.blindSuspends.clear();
+      return;
+    }
+    const rec = this.records.get(sourceId);
+    if (rec) {
+      rec.consecutiveFailures = 0;
+      rec.hardDegraded = false;
+      rec.cooldownUntil = 0;
+      rec.lastError = "";
+    }
+    const prefix = `${sourceId}|`;
+    for (const k of this.resourceDenies.keys()) {
+      if (k.startsWith(prefix)) this.resourceDenies.delete(k);
+    }
+    this.blindSuspends.clear();
+  }
+
+  prune(now: number, activeSourceIds?: ReadonlySet<string>): void {
+    for (const [k, exp] of this.resourceDenies) {
+      if (exp <= now) this.resourceDenies.delete(k);
+    }
+    for (const [k, exp] of this.blindSuspends) {
+      if (exp <= now) this.blindSuspends.delete(k);
+    }
+    if (activeSourceIds) {
+      for (const id of this.records.keys()) {
+        if (!activeSourceIds.has(id)) this.records.delete(id);
+      }
+    }
+  }
+
+  pickNextCandidate(sources: UnifiedSource[], opts: SelectCandidateOptions): CandidatePick | null {
+    const enabled = sources.filter((s) => s.enabled && !opts.tried.has(s.id));
+    if (enabled.length === 0) return null;
+
+    if (opts.instance) {
+      const exact = enabled.find((s) => s.id === opts.instance);
+      return exact ? { source: exact, isPeer: false } : null;
+    }
+
+    // Preserve default-first canonical order as baseline.
+    const ordered = [
+      ...enabled.filter((s) => s.isDefault),
+      ...enabled.filter((s) => !s.isDefault),
+    ];
+
+    const isResourceDenied = (s: UnifiedSource): boolean => {
+      if (!opts.resourceKey) return false;
+      const exp = this.resourceDenies.get(this.denyKey(s.id, opts.routeKind, opts.resourceKey));
+      if (!exp) return false;
+      if (exp <= opts.now) {
+        this.resourceDenies.delete(this.denyKey(s.id, opts.routeKind, opts.resourceKey));
+        return false;
+      }
+      return true;
+    };
+
+    const isPeerBlindSuspended = (s: UnifiedSource, targetRegion: string): boolean => {
+      if (!targetRegion) return false;
+      const peerRegions = s.regions.length > 0 ? s.regions : ["*"];
+      for (const pr of peerRegions) {
+        const key = this.suspendKey(targetRegion, pr, opts.routeKind);
+        const exp = this.blindSuspends.get(key);
+        if (exp && exp > opts.now) return true;
+        if (exp) this.blindSuspends.delete(key);
+      }
+      return false;
+    };
+
+    if (!opts.region) {
+      const eligible = ordered.filter((s) => !isResourceDenied(s));
+      const pool = eligible.length > 0 ? eligible : ordered;
+      const chosen = this.rankBest(pool, opts.strategy, opts.now);
+      return chosen ? { source: chosen, isPeer: false } : null;
+    }
+
+    const primaryExact = ordered.filter((s) => s.regions.includes(opts.region));
+    const wildcardRelays = ordered.filter((s) => s.kind === "relay" && s.regions.length === 0);
+    const primarySet = new Set<string>([...primaryExact, ...wildcardRelays].map((s) => s.id));
+    const peers = ordered.filter((s) => !primarySet.has(s.id));
+
+    const primaryAll = [...primaryExact, ...wildcardRelays];
+    const isPeerId = (id: string): boolean => !primarySet.has(id);
+
+    // Lyrics without explicit language depend on storefront default language; keep primary region first.
+    const allowCrossRegionEafp =
+      opts.strategy === "round-robin" &&
+      (opts.routeKind === "m3u8" ||
+        opts.routeKind === "key" ||
+        opts.routeKind === "prefetch-key" ||
+        (opts.routeKind === "lyrics" && Boolean(opts.hasExplicitLanguage)));
+
+    if (!allowCrossRegionEafp) {
+      // Failover mode (or language-sensitive lyrics): strict region priority (exact -> wildcard -> peers),
+      // while still preferring healthy & non-denied sources within each tier.
+      for (const bucket of [primaryExact, wildcardRelays, peers]) {
+        if (bucket.length === 0) continue;
+        const fresh = bucket.filter((s) => !isResourceDenied(s));
+        const pool = fresh.length > 0 ? fresh : bucket;
+        const chosen = this.rankBest(pool, opts.strategy, opts.now);
+        if (chosen) return { source: chosen, isPeer: isPeerId(chosen.id) };
+      }
+      return null;
+    }
+
+    // EAFP Load Balancing with target region:
+    // 1. After a peer regional 404 on this request, jump directly to untried primary-region sources first.
+    if (opts.preferPrimary && primaryAll.length > 0) {
+      const freshPrimary = primaryAll.filter((s) => !isResourceDenied(s));
+      const pool = freshPrimary.length > 0 ? freshPrimary : primaryAll;
+      const chosen = this.rankBest(pool, "round-robin", opts.now);
+      if (chosen) return { source: chosen, isPeer: false };
+    }
+
+    // 2. Normal EAFP: balance equally across non-denied primary sources AND non-denied, non-suspended peers
+    //    without upfront permission checks.
+    const eafpEligible = ordered.filter((s) => {
+      if (isResourceDenied(s)) return false;
+      if (isPeerId(s.id) && isPeerBlindSuspended(s, opts.region)) return false;
+      return true;
+    });
+
+    if (eafpEligible.length > 0) {
+      const chosen = this.rankBest(eafpEligible, "round-robin", opts.now);
+      if (chosen) return { source: chosen, isPeer: isPeerId(chosen.id) };
+    }
+
+    // 3. Fallback if all peers were blind-suspended or resource-denied: try remaining primary first, then any remaining.
+    if (primaryAll.length > 0) {
+      const chosen = this.rankBest(primaryAll, "round-robin", opts.now);
+      if (chosen) return { source: chosen, isPeer: false };
+    }
+    const fallback = this.rankBest(ordered, "round-robin", opts.now);
+    return fallback ? { source: fallback, isPeer: isPeerId(fallback.id) } : null;
+  }
+
+  private rankBest(candidates: UnifiedSource[], strategy: RoutingStrategy, now: number): UnifiedSource | null {
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0]!;
+
+    const start = strategy === "round-robin" ? this.rrCursor++ % candidates.length : 0;
+
+    let best: UnifiedSource | null = null;
+    let bestTier = 3;
+    let bestCooldown = Infinity;
+    let bestLoad = Infinity;
+
+    for (let offset = 0; offset < candidates.length; offset++) {
+      const cand = candidates[(start + offset) % candidates.length]!;
+      const rec = this.records.get(cand.id);
+      const cooldown = rec && rec.cooldownUntil > now ? rec.cooldownUntil - now : 0;
+      const degraded = Boolean(rec && cooldown > 0 && rec.hardDegraded);
+      const load = rec ? rec.inFlight : 0;
+      const tier = degraded ? 2 : cooldown > 0 ? 1 : 0;
+
+      let better = false;
+      if (!best || tier < bestTier) {
+        better = true;
+      } else if (tier === bestTier) {
+        if (tier > 0) {
+          if (cooldown < bestCooldown || (cooldown === bestCooldown && load < bestLoad)) {
+            better = true;
+          }
+        } else if (strategy === "round-robin") {
+          // Load balancing: least in-flight load, tie-broken by round-robin start offset.
+          if (load < bestLoad) {
+            better = true;
+          }
+        }
+        // Failover mode: preserve canonical priority order (default first) within Tier 0.
+      }
+
+      if (better) {
+        best = cand;
+        bestTier = tier;
+        bestCooldown = cooldown;
+        bestLoad = load;
+      }
+    }
+    return best;
+  }
+
+  private denyKey(sourceId: string, routeKind: WrapperRouteKind, resourceKey: string): string {
+    return `${sourceId}|${routeKind}|${resourceKey}`;
+  }
+
+  private suspendKey(targetRegion: string, peerRegion: string, routeKind: WrapperRouteKind): string {
+    return `${targetRegion}|${peerRegion}|${routeKind}`;
+  }
+
+  private setBounded(map: Map<string, number>, key: string, value: number): void {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > MAX_DENY_ENTRIES) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+}

@@ -231,6 +231,7 @@ export function parseWrapperRoute(
     params.set("uri", uri);
     const qs = params.toString();
     const isPrefetch = adamId === PREFETCH_ADAM_ID && uri === PREFETCH_KEY_URI;
+    const scope = cleanInstance ? `&instance=${encodeURIComponent(cleanInstance)}` : "";
     return {
       ok: true,
       kind: isPrefetch ? "prefetch-key" : "key",
@@ -238,7 +239,7 @@ export function parseWrapperRoute(
       instance: cleanInstance,
       targetKeyFormat: fmtRes.format,
       upstreamPath: `/key?${qs}`,
-      cacheKey: `${CACHE_KEY_ORIGIN}/key?${qs}`,
+      cacheKey: `${CACHE_KEY_ORIGIN}/key?${qs}${scope}`,
       edgeTTL: isPrefetch ? CACHE_TTLS.prefetchKeyEdge : CACHE_TTLS.keyEdge,
       doTTL: isPrefetch ? CACHE_TTLS.prefetchKeyDO : CACHE_TTLS.keyDO,
       browserTTL: isPrefetch ? 86400 : 21600,
@@ -268,14 +269,20 @@ export function parseWrapperRoute(
     if (language) params.set("language", language);
     if (script) params.set("script", script);
     if (syllableRaw === "true" || syllableRaw === "1") params.set("syllable", "true");
+    else if (syllableRaw === "false" || syllableRaw === "0") params.set("syllable", "0");
     const qs = params.toString();
+    const scope = cleanInstance
+      ? `&instance=${encodeURIComponent(cleanInstance)}`
+      : cleanRegion && !language
+        ? `&region=${cleanRegion}`
+        : "";
     return {
       ok: true,
       kind: "lyrics",
       region: cleanRegion,
       instance: cleanInstance,
       upstreamPath: `/lyrics?${qs}`,
-      cacheKey: `${CACHE_KEY_ORIGIN}/lyrics?${qs}`,
+      cacheKey: `${CACHE_KEY_ORIGIN}/lyrics?${qs}${scope}`,
       edgeTTL: CACHE_TTLS.lyricsEdge,
       doTTL: CACHE_TTLS.lyricsDO,
       browserTTL: 21600,
