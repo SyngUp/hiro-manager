@@ -62,10 +62,8 @@ export function renderAdminHtml({
     --shadow-pill: 0 1px 3px rgba(15, 23, 42, 0.06);
     --shadow-dock: 0 10px 34px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.06);
 
-    --r-xl: 30px;
-    --r-lg: 26px;
-    --r-md: 18px;
-    --r-seam: 8px;
+    --r-card: 26px;
+    --r-field: 16px;
     --r-pill: 9999px;
 
     --ease: cubic-bezier(0.2, 0, 0, 1);
@@ -402,10 +400,10 @@ export function renderAdminHtml({
   .inline-status.warn { color: var(--warn); }
   .inline-status.err { color: var(--err); }
 
-  /* ── Sculpted Continuous-Curve Surfaces ── */
+  /* ── Sculpted Continuous-Curve Surfaces (Unified 26px) ── */
   .surface-card {
     background: var(--surface);
-    border-radius: var(--r-xl);
+    border-radius: var(--r-card);
     corner-shape: superellipse(1.55);
     box-shadow: var(--shadow-soft);
     overflow: hidden;
@@ -423,7 +421,7 @@ export function renderAdminHtml({
 
   .hero-card {
     background: var(--surface);
-    border-radius: var(--r-xl);
+    border-radius: var(--r-card);
     corner-shape: superellipse(1.55);
     padding: 24px 26px;
     box-shadow: var(--shadow-soft);
@@ -548,7 +546,7 @@ export function renderAdminHtml({
   /* Right Pulse & Endpoint Mix Card */
   .pulse-card {
     background: var(--surface);
-    border-radius: var(--r-xl);
+    border-radius: var(--r-card);
     corner-shape: superellipse(1.55);
     padding: 24px 26px;
     box-shadow: var(--shadow-soft);
@@ -617,7 +615,7 @@ export function renderAdminHtml({
 
   .chart-card {
     background: var(--surface);
-    border-radius: var(--r-xl);
+    border-radius: var(--r-card);
     corner-shape: superellipse(1.55);
     padding: 22px 24px 18px;
     box-shadow: var(--shadow-soft);
@@ -665,7 +663,7 @@ export function renderAdminHtml({
   }
   .src-perf-card {
     background: var(--surface);
-    border-radius: var(--r-lg);
+    border-radius: var(--r-card);
     corner-shape: superellipse(1.55);
     padding: 20px 18px 18px;
     box-shadow: var(--shadow-soft);
@@ -791,26 +789,16 @@ export function renderAdminHtml({
   .seg-btn:hover { color: var(--fg); }
   .seg-btn.active { color: var(--on-primary-container); }
 
-  /* ── Material 3 Expressive Grouped List ── */
-  .m3-group { display: flex; flex-direction: column; gap: 3px; }
+  /* ── Unified Card List (Consistent 26px Continuous Curves, No Mixed Seams) ── */
+  .m3-group { display: flex; flex-direction: column; gap: 10px; }
   .m3-item {
     background: var(--surface);
-    border-radius: var(--r-seam);
+    border-radius: var(--r-card);
     corner-shape: superellipse(1.55);
     box-shadow: var(--shadow-soft);
-    transition: border-radius 0.22s var(--ease), margin 0.22s var(--ease), background 0.16s var(--ease);
+    overflow: hidden;
+    transition: background 0.16s var(--ease);
   }
-  .m3-group > .m3-item:first-child {
-    border-top-left-radius: var(--r-lg);
-    border-top-right-radius: var(--r-lg);
-  }
-  .m3-group > .m3-item:last-child {
-    border-bottom-left-radius: var(--r-lg);
-    border-bottom-right-radius: var(--r-lg);
-  }
-  .m3-item.tray-expanded { border-radius: var(--r-lg); margin: 5px 0; }
-  .m3-group > .m3-item.tray-expanded:first-child { margin-top: 0; }
-  .m3-group > .m3-item.tray-expanded:last-child { margin-bottom: 0; }
 
   /* ── Pill Buttons ── */
   .btn {
@@ -899,7 +887,7 @@ export function renderAdminHtml({
   .drawer-inner { overflow: hidden; }
   .drawer-card {
     background: var(--surface);
-    border-radius: var(--r-lg);
+    border-radius: var(--r-card);
     corner-shape: superellipse(1.55);
     padding: 22px 24px;
     box-shadow: var(--shadow-soft);
@@ -926,8 +914,8 @@ export function renderAdminHtml({
     background: var(--surface-high);
     color: var(--fg);
     border: 2px solid transparent;
-    border-radius: var(--r-md);
-    corner-shape: superellipse(1.45);
+    border-radius: var(--r-field);
+    corner-shape: superellipse(1.5);
     font-size: 14px;
     outline: none;
     transition: background 0.16s var(--ease), border-color 0.16s var(--ease);
@@ -1103,7 +1091,6 @@ export function renderAdminHtml({
   .row-tray-body {
     padding: 16px 22px 20px 46px;
     background: var(--surface-low);
-    border-radius: 0 0 var(--r-lg) var(--r-lg);
   }
   @media (max-width: 760px) { .row-tray-body { padding: 14px 18px 18px; } }
   .tray-head {
@@ -1129,7 +1116,7 @@ export function renderAdminHtml({
 
   .empty-state {
     background: var(--surface);
-    border-radius: var(--r-lg);
+    border-radius: var(--r-card);
     corner-shape: superellipse(1.55);
     padding: 44px 24px;
     text-align: center;
@@ -1189,8 +1176,8 @@ export function renderAdminHtml({
   .probe-console {
     background: var(--surface-low);
     margin: 0 12px 12px;
-    border-radius: 22px;
-    corner-shape: superellipse(1.55);
+    border-radius: var(--r-field);
+    corner-shape: superellipse(1.5);
     overflow: hidden;
   }
   .probe-console-head {
