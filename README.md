@@ -21,9 +21,9 @@ Unlike fixed "native vs relay" toggles, Hiro Manager treats every **native Apple
 - **Remote Wrapper Bridges (`kind: "relay"`)**:
   - Add any number of upstream Wrapper / Wrapper Lite / Native-Lite endpoints in `/admin` (persisted in DO SQLite `relay_sources` table), with automatic URL credential splitting (`https://<token>@host`), optional explicit Bearer tokens, and automatic `/status` region discovery.
 - **Selectable Multi-Source Routing (`routingStrategy`)**:
-  - **`round-robin` (Load Balancing, default)**: distributes requests evenly across all eligible enabled sources via smooth round-robin rotation, automatically failing over to the remaining candidates if the selected source returns `404` (e.g. region-exclusive track) or `5xx`.
-  - **`failover` (Primary-First Failover)**: always prefers the source marked as **Default**, falling over to backup sources in order only when the primary returns `404` or `5xx`.
-  - Optional per-request overrides: `?instance=<id>` targets a specific source directly; `?region=<cc>` prioritizes sources covering that storefront country before falling back.
+  - **`round-robin` (EAFP Load Balancing, default)**: follows **EAFP** (*Easier to Ask for Forgiveness than Permission*) — dispatches directly without upfront health or catalog pre-checks, ranks sources by passive health tier (healthy > cooling down > degraded) → least active in-flight load → round-robin cursor, automatically fails over on `404` / `429` / `5xx` / thrown errors with exponential passive cooldowns and self-healing, and suspends blind cross-region trials for 60 s after a peer regional `404` without penalizing overall source health.
+  - **`failover` (Primary-First Failover)**: always prefers the source marked as **Default** (or matching `?region=`), falling over to backup sources in health-ranked order only when the primary returns `404` or `5xx`.
+  - Optional per-request overrides: `?instance=<id>` targets a specific source directly; `?region=<cc>` participates in cross-region EAFP balancing for `/m3u8` and `/key` (immediately jumping to primary-region sources on a peer `404`) and prefers matching storefronts first for `/lyrics` and `failover` mode.
   - `GET /status` aggregates `regions`, `clientCount`, `ready`, and `capabilities.keyFormats` across all enabled sources (when only a single relay bridge is enabled, upstream status metadata is preserved directly with Hiro Manager's configured `capabilities.keyFormats`).
 
 ---

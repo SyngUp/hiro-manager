@@ -139,8 +139,11 @@ async function handleAdminRoutes(request: Request, env: WorkerEnv, url: URL): Pr
     if (method !== "GET" && method !== "HEAD") {
       return adminJson(405, { ok: false, msg: "Method not allowed" });
     }
+    const enabled = isAdminEnabled(env);
+    const authenticated = enabled ? (await checkAdminAuth(request, env)).ok : false;
     const html = renderAdminHtml({
-      adminEnabled: isAdminEnabled(env),
+      adminEnabled: enabled,
+      authenticated,
       origin: url.origin,
     });
     return new Response(method === "HEAD" ? null : html, {
