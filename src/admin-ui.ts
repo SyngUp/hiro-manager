@@ -295,6 +295,27 @@ export function renderAdminHtml({
     .topbar { padding: 0 16px; height: 60px; }
     .origin-copy { display: none; }
   }
+  @media (max-width: 560px) {
+    .epoch-chip { display: none; }
+    .brand-title { overflow: hidden; text-overflow: ellipsis; }
+  }
+
+  /* ── Bottom Viewport Scroll Fade Scrim (U-03) ── */
+  .dock-scrim {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 100px;
+    z-index: 35;
+    pointer-events: none;
+    background: linear-gradient(
+      to bottom,
+      transparent 0%,
+      color-mix(in srgb, var(--bg) 72%, transparent) 55%,
+      var(--bg) 100%
+    );
+  }
 
   /* ── Floating Bottom Capsule Navigation Dock ── */
   .bottom-dock {
@@ -849,6 +870,8 @@ export function renderAdminHtml({
   .btn-ghost:hover:not(:disabled) { background: var(--surface-high); color: var(--fg); }
   .btn-danger-ghost { background: transparent; color: var(--fg-muted); }
   .btn-danger-ghost:hover:not(:disabled) { background: var(--err-container); color: var(--on-err-container); }
+  .btn-danger-tonal { background: var(--surface); color: var(--err); box-shadow: var(--shadow-pill); }
+  .btn-danger-tonal:hover:not(:disabled) { background: var(--err-container); color: var(--on-err-container); }
   .btn-danger-confirm { background: var(--err-container); color: var(--on-err-container); }
   .btn-danger-confirm:hover:not(:disabled) { background: var(--err); color: #ffffff; }
   .btn-sm { height: 34px; padding: 0 15px; font-size: 13px; }
@@ -1272,11 +1295,12 @@ export function renderAdminHtml({
     font-size: 13px;
     border-radius: var(--r-pill);
     padding-left: 15px;
+    text-overflow: ellipsis;
   }
   @media (max-width: 820px) {
     .logs-search-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .logs-search-row .logs-search-input { grid-column: 1 / -1; }
-    .logs-search-row select { padding-left: 11px; padding-right: 26px; font-size: 12px; background-position: right 9px center; }
+    .logs-search-row select { padding: 0 28px 0 12px; font-size: 12px; background-position: right 10px center; overflow: hidden; white-space: nowrap; }
   }
 
   .logs-live-btn.active {
@@ -1287,10 +1311,11 @@ export function renderAdminHtml({
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    background: currentColor;
-    opacity: 0.45;
+    background: var(--fg-secondary);
+    opacity: 0.72;
   }
   .logs-live-btn.active .live-dot {
+    background: currentColor;
     opacity: 1;
     animation: livePulse 1.8s ease-in-out infinite;
   }
@@ -1441,8 +1466,8 @@ export function renderAdminHtml({
     .log-status { grid-column: 3; grid-row: 1; font-size: 12px; }
     .log-kind { grid-column: 4; grid-row: 1; display: block; font-size: 11.5px; }
     .log-dur { grid-column: 5; grid-row: 1; font-size: 11.5px; }
-    .log-chev { grid-column: 6; grid-row: 1 / span 2; }
-    .log-summary-cell { grid-column: 2 / 6; grid-row: 2; }
+    .log-chev { grid-column: 6; grid-row: 1; align-self: center; }
+    .log-summary-cell { grid-column: 2 / 7; grid-row: 2; }
     .log-summary-sub, .log-tags { display: none; }
   }
 
@@ -1492,6 +1517,12 @@ export function renderAdminHtml({
     color: var(--fg);
     overflow-wrap: anywhere;
     word-break: normal;
+  }
+  .log-kv-sub {
+    display: block;
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--fg-muted);
   }
 
   .trace-block {
@@ -2008,7 +2039,7 @@ export function renderAdminHtml({
             </button>
             <button id="logsRefreshBtn" class="btn btn-tonal btn-sm" type="button" data-i18n="logsRefresh">Refresh</button>
             <button id="logsExportBtn" class="btn btn-tonal btn-sm" type="button" data-i18n="logsExport">Export</button>
-            <button id="logsClearBtn" class="btn btn-danger-ghost btn-sm" style="min-width:74px" type="button" data-i18n="logsClear">Clear</button>
+            <button id="logsClearBtn" class="btn btn-danger-tonal btn-sm" style="min-width:74px" type="button" data-i18n="logsClear">Clear</button>
           </div>
         </div>
 
@@ -2161,7 +2192,8 @@ export function renderAdminHtml({
   </main>
 </div>
 
-<!-- Floating Bottom Capsule Navigation Dock -->
+<!-- Bottom Scroll Fade Scrim + Floating Bottom Capsule Navigation Dock -->
+<div id="dockScrim" class="dock-scrim hidden" aria-hidden="true"></div>
 <nav id="bottomDock" class="bottom-dock hidden" role="tablist" data-i18n-aria="navAria" aria-label="Primary navigation">
   <button class="dock-btn active" data-tab="overview" role="tab" aria-selected="true" type="button">
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
@@ -2452,11 +2484,11 @@ const I18N = {
     logsLevelWarn: "Warn+",
     logsLevelErr: "Error",
     logsWindowAria: "Log window",
-    logsSearchPh: "Search adamId, IP, path, source, error, CF-Ray...",
+    logsSearchPh: "Search adamId, IP, path, source, error",
     logsCacheAria: "Cache state",
-    logsCacheAll: "All cache states",
+    logsCacheAll: "All cache",
     logsStatusAria: "Status filter",
-    logsStatusAll: "All statuses",
+    logsStatusAll: "All status",
     logsStatusFailover: "EAFP Failover",
     logsSourceAria: "Source filter",
     logsSourceAll: "All sources",
@@ -2737,7 +2769,7 @@ const I18N = {
     logsClearConfirm: "确认清空",
     logsCatAria: "日志分类",
     logsCatAll: "全部",
-    logsCatRelay: "回源/DO",
+    logsCatRelay: "回源",
     logsCatEdge: "边缘",
     logsCatProbe: "自测",
     logsCatAdmin: "审计",
@@ -2746,14 +2778,14 @@ const I18N = {
     logsLevelWarn: "警告+",
     logsLevelErr: "错误",
     logsWindowAria: "时间窗口",
-    logsSearchPh: "搜索 adamId、IP、路径、源名、报错、CF-Ray...",
+    logsSearchPh: "搜索 adamId、IP、路径、源或报错",
     logsCacheAria: "缓存状态",
-    logsCacheAll: "全部缓存态",
+    logsCacheAll: "全部缓存",
     logsStatusAria: "状态筛选",
     logsStatusAll: "全部状态",
     logsStatusFailover: "EAFP 故障转移",
     logsSourceAria: "源筛选",
-    logsSourceAll: "全部账号源",
+    logsSourceAll: "全部源",
     logsLoadMore: "加载更早日志",
     logsLoading: "正在读取日志",
     logsStatsLine: "{hours}h · {window} 条 · {bytes} · {warn} 警告 · {err} 错误",
@@ -3108,6 +3140,7 @@ function showView(name) {
   $("loginView").classList.toggle("hidden", name !== "login");
   $("appView").classList.toggle("hidden", name !== "app");
   $("bottomDock").classList.toggle("hidden", name !== "app");
+  $("dockScrim").classList.toggle("hidden", name !== "app");
   $("topEpoch").classList.toggle("hidden", name !== "app");
   $("logoutBtn").classList.toggle("hidden", name !== "app");
 }
@@ -4144,7 +4177,7 @@ function resetLogsClearConfirm() {
   if (btn) {
     btn.textContent = t("logsClear");
     btn.classList.remove("btn-danger-confirm");
-    btn.classList.add("btn-danger-ghost");
+    btn.classList.add("btn-danger-tonal");
   }
 }
 
@@ -4188,7 +4221,7 @@ function statusClassForLog(rec) {
 function renderLogDetailHtml(rec) {
   const d = rec.detail || {};
   const metaItems = [];
-  metaItems.push({ k: t("logsMetaTime"), v: fmtLogTimeFull(rec.ts) + " (" + new Date(rec.ts).toISOString() + ")" });
+  metaItems.push({ k: t("logsMetaTime"), v: fmtLogTimeFull(rec.ts), sub: "UTC " + new Date(rec.ts).toISOString() });
 
   const reqLine = [rec.method, rec.path].filter(Boolean).join(" ");
   if (reqLine) metaItems.push({ k: t("logsMetaPath"), v: reqLine });
@@ -4267,7 +4300,7 @@ function renderLogDetailHtml(rec) {
     '<div class="log-detail-body">' +
       '<div class="log-meta-grid">' +
         metaItems.map((m) =>
-          '<div' + (m.wide ? ' class="log-meta-wide"' : "") + '><div class="log-kv-k">' + escapeHtml(m.k) + '</div><div class="log-kv-v">' + escapeHtml(m.v) + "</div></div>",
+          '<div' + (m.wide ? ' class="log-meta-wide"' : "") + '><div class="log-kv-k">' + escapeHtml(m.k) + '</div><div class="log-kv-v">' + escapeHtml(m.v) + (m.sub ? '<span class="log-kv-sub">' + escapeHtml(m.sub) + "</span>" : "") + "</div></div>",
         ).join("") +
       "</div>" +
       traceHtml +
@@ -4894,7 +4927,7 @@ function wireEvents() {
     if (!state.logs.confirmClearArmed) {
       state.logs.confirmClearArmed = true;
       btn.textContent = t("logsClearConfirm");
-      btn.classList.remove("btn-danger-ghost");
+      btn.classList.remove("btn-danger-tonal");
       btn.classList.add("btn-danger-confirm");
       state.logs.confirmClearTimer = setTimeout(resetLogsClearConfirm, 3200);
       return;
