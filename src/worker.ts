@@ -320,6 +320,20 @@ export async function handleFetch(
 ): Promise<Response> {
   const url = new URL(request.url);
   const pathname = url.pathname.replace(/\/+$/, "") || "/";
+  const method = request.method.toUpperCase();
+
+  if (pathname === "/" && (method === "GET" || method === "HEAD")) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        location: `/admin${url.search}`,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "referrer-policy": "no-referrer",
+      },
+    });
+  }
 
   if (pathname === "/admin" || pathname.startsWith("/_admin/")) {
     return handleAdminRoutes(request, env, url);
@@ -327,7 +341,6 @@ export async function handleFetch(
 
   const globalCaches = (globalThis as { caches?: { default?: CacheLike } }).caches;
   const cache: CacheLike | null = deps.cache !== undefined ? deps.cache : (globalCaches?.default ?? null);
-  const method = request.method.toUpperCase();
 
   if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
     return jsonResponse(405, { code: 405, msg: "Method not allowed" });

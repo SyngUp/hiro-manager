@@ -114,6 +114,30 @@ test("admin panel fails closed without ADMIN_PASSWORD, signs HttpOnly cookies, a
   assert.ok(!localCookie.includes("Secure"));
 });
 
+test("root path redirects GET/HEAD directly to /admin while preserving query string and rejecting non-read methods", async () => {
+  const coordinator = new HiroManagerCoordinator({}, { sql: makeDoSqlAdapter() });
+  const env = makeEnv(coordinator);
+
+  const rootGet = await handleFetch(new Request("https://hiro.example/"), env);
+  assert.equal(rootGet.status, 302);
+  assert.equal(rootGet.headers.get("location"), "/admin");
+  assert.equal(rootGet.headers.get("cache-control"), "no-store");
+
+  const rootWithQuery = await handleFetch(new Request("https://hiro.example/?lang=zh"), env);
+  assert.equal(rootWithQuery.status, 302);
+  assert.equal(rootWithQuery.headers.get("location"), "/admin?lang=zh");
+
+  const rootHead = await handleFetch(new Request("https://hiro.example/", { method: "HEAD" }), env);
+  assert.equal(rootHead.status, 302);
+  assert.equal(rootHead.headers.get("location"), "/admin");
+
+  const rootPost = await handleFetch(new Request("https://hiro.example/", { method: "POST" }), env);
+  assert.equal(rootPost.status, 405);
+
+  const nonRootNoOrigin = await handleFetch(new Request("https://hiro.example/status"), env);
+  assert.equal(nonRootNoOrigin.status, 403);
+});
+
 test("SqliteStateStore persists native accounts across NativeWrapperEngine reloads", async () => {
   const sql = makeDoSqlAdapter();
   const e1 = new NativeWrapperEngine({ http: new WorkersHttpClient(), stateStore: new SqliteStateStore(sql) });
