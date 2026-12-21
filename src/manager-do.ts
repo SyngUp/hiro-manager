@@ -16,6 +16,12 @@ import {
   extractResourceKey,
   isPlaybackRouteKind,
 } from "./eafp-pool.ts";
+import {
+  EventLogStore,
+  type EventLogInput,
+  type EventLogStoreOptions,
+  type LogLevel,
+} from "./event-log.ts";
 import { L2Cache, type L2CacheOptions } from "./l2-cache.ts";
 import { NativeWrapperEngine, type NativeEngineLike, type NativeImportInput, type NativeLoginInput } from "./native-engine.ts";
 import { cacheTTLsForKind, parseBridgeUrl, parseWrapperRoute, type WrapperRouteKind } from "./policy.ts";
@@ -145,6 +151,144 @@ function safeParseJson(text: string): unknown {
   }
 }
 
+function extractAdamIdFromPath(upstreamPath: string): string {
+  try {
+    return (new URL(`https://res.internal${upstreamPath}`).searchParams.get("adamId") || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function extractEnvelopeErrorMsg(status: number, bodyText: string): string {
+  if (!bodyText || bodyText[0] !== "{") return status >= 400 ? `HTTP ${status}` : "";
+  try {
+    const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return status >= 400 ? `HTTP ${status}` : "";
+    const code = typeof parsed.code === "number" ? parsed.code : null;
+    const msg = typeof parsed.msg === "string" ? parsed.msg.trim() : "";
+    if (status >= 400 || (code !== null && code !== 0)) {
+      return msg || `HTTP ${code ?? status}`;
+    }
+    return "";
+  } catch {
+    return status >= 400 ? `HTTP ${status}` : "";
+  }
+}
+
+function levelForStatus(status: number, failover = false): LogLevel {
+  if (status >= 500 || status === 0) return "error";
+  if (status >= 400 || failover) return "warn";
+  return "info";
+}
+
+function stripSourcePrefix(raw: string): string {
+  return String(raw || "").replace(/^(?:native|relay):/, "");
+}
+
+interface RequestMetaPayload {
+  clientIp: string;
+  clientKey: string;
+  country?: string;
+  colo?: string;
+  asn?: number | null;
+  ray?: string;
+  origin?: string;
+  fetchSite?: string;
+  userAgent?: string;
+  method?: string;
+  requestPath?: string;
+}
+
+function normalizeRequestMeta(raw: unknown, fallbackClientKey: string, fallbackPath: string): RequestMetaPayload {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const clientIp = String(obj.clientIp || fallbackClientKey || "unknown").trim();
+  const clientKey = String(obj.clientKey || fallbackClientKey || "unknown").trim();
+  return {
+    clientIp,
+    clientKey,
+    ...(obj.country ? { country: String(obj.country) } : {}),
+    ...(obj.colo ? { colo: String(obj.colo) } : {}),
+    ...(typeof obj.asn === "number" ? { asn: obj.asn } : {}),
+    ...(obj.ray ? { ray: String(obj.ray) } : {}),
+    ...(obj.origin ? { origin: String(obj.origin) } : {}),
+    ...(obj.fetchSite ? { fetchSite: String(obj.fetchSite) } : {}),
+    ...(obj.userAgent ? { userAgent: String(obj.userAgent) } : {}),
+    method: String(obj.method || "GET"),
+    requestPath: String(obj.requestPath || fallbackPath),
+  };
+}
+
+function extractAdminActor(request: Request): {
+  actor: string;
+  clientIp: string;
+  country?: string;
+  colo?: string;
+  ray?: string;
+} {
+  return {
+    actor: (request.headers.get("x-admin-actor") || "admin").trim(),
+    clientIp: (request.headers.get("x-admin-client-ip") || "unknown").trim(),
+    ...(request.headers.get("x-admin-country") ? { country: request.headers.get("x-admin-country")!.trim() } : {}),
+    ...(request.headers.get("x-admin-colo") ? { colo: request.headers.get("x-admin-colo")!.trim() } : {}),
+    ...(request.headers.get("x-admin-ray") ? { ray: request.headers.get("x-admin-ray")!.trim() } : {}),
+  };
+}
+
+interface AttemptTrace {
+  attempt: number;
+  sourceId: string;
+  sourceName: string;
+  sourceKind: "native" | "relay";
+  sourceRegions: string[];
+  weight: number;
+  isPeer: boolean;
+  pickReason: string;
+  waitedPlaybackSlotMs?: number;
+  status: number;
+  outcome: string;
+  reason?: string;
+  latencyMs: number;
+  keyFormat?: string;
+  upstreamUrl?: string;
+}
+
+interface CatalogProbeTrace {
+  probed: true;
+  probedRegions: string[];
+  matchedRegions: string[];
+  needLyrics: boolean;
+  ok: boolean;
+  latencyMs: number;
+}
+
+interface PoolExecutionTrace {
+  attempts: AttemptTrace[];
+  catalogProbe?: CatalogProbeTrace;
+  winningSourceId: string;
+  winningSourceName: string;
+  winningSourceKind: string;
+  failover: boolean;
+  l2Cached: boolean;
+  l2TtlSec: number;
+  heldGlobalSlot: boolean;
+  errorMsg: string;
+  rateLimitedRetryAfterSec?: number;
+}
+
+function createEmptyPoolTrace(): PoolExecutionTrace {
+  return {
+    attempts: [],
+    winningSourceId: "",
+    winningSourceName: "",
+    winningSourceKind: "",
+    failover: false,
+    l2Cached: false,
+    l2TtlSec: 0,
+    heldGlobalSlot: false,
+    errorMsg: "",
+  };
+}
+
 function renderKeyResultForFormat(canonicalResult: RelayResult, targetFormat: KeyFormat): RelayResult {
   if (canonicalResult.status !== 200) {
     return canonicalResult;
@@ -240,6 +384,7 @@ export interface ManagerCoordinatorOptions {
   retryBudgetMs?: number;
   abandonedHoldMs?: number;
   l2Options?: L2CacheOptions;
+  eventLogOptions?: EventLogStoreOptions;
   stateStore?: StateStore;
   workersHttp?: WorkersHttpClient;
   tcpConnect?: TcpConnectFn;
@@ -278,6 +423,7 @@ export class HiroManagerCoordinator {
   readonly eafp: EafpPoolTracker;
   readonly catalogProbe: CatalogProbe;
   readonly telemetry: TelemetryStore;
+  readonly eventLogs: EventLogStore;
   readonly workersHttp: WorkersHttpClient;
   readonly nativeEngine: NativeEngineLike;
 
@@ -308,6 +454,7 @@ export class HiroManagerCoordinator {
     this.l2 = new L2Cache(sql, options.l2Options);
     this.eafp = new EafpPoolTracker();
     this.telemetry = new TelemetryStore(sql);
+    this.eventLogs = new EventLogStore(sql, options.eventLogOptions);
 
     this.workersHttp =
       options.workersHttp ??
@@ -444,8 +591,24 @@ export class HiroManagerCoordinator {
     if (path === "/relay") return this.handleRelay(request);
     if (path === "/meta") return this.handleEdgeMeta();
     if (path === "/metrics/edge") return this.handleEdgeMetricsBatch(request);
+    if (path === "/logs/edge") return this.handleEdgeLogsBatch(request);
     if (path.startsWith("/admin/")) return this.handleAdmin(request, path);
     return jsonReply(404, { code: 404, msg: "Not found" });
+  }
+
+  private async handleEdgeLogsBatch(request: Request): Promise<Response> {
+    if (request.method.toUpperCase() !== "POST") {
+      return jsonReply(405, { ok: false, msg: "Method not allowed" });
+    }
+    try {
+      const body = (await request.json()) as { items?: EventLogInput[] };
+      if (Array.isArray(body?.items)) {
+        this.eventLogs.appendBatch(body.items, this.now());
+      }
+      return jsonReply(200, { ok: true });
+    } catch {
+      return jsonReply(400, { ok: false, msg: "Invalid logs batch" });
+    }
   }
 
   private async handleEdgeMetricsBatch(request: Request): Promise<Response> {
@@ -474,6 +637,7 @@ export class HiroManagerCoordinator {
   }
 
   private async handleRelay(request: Request): Promise<Response> {
+    const relayStartMs = this.now();
     let payload: Record<string, unknown>;
     try {
       payload = (await request.json()) as Record<string, unknown>;
@@ -489,6 +653,8 @@ export class HiroManagerCoordinator {
     const instance = String(payload?.instance || "");
     const clientKey = String(payload?.clientKey || "unknown");
     const quotaExempt = Boolean(payload?.quotaExempt);
+    const reqMeta = normalizeRequestMeta(payload?.requestMeta, clientKey, upstreamPath);
+    const adamId = extractAdamIdFromPath(upstreamPath);
 
     if (!upstreamPath || !flightKey) {
       return jsonReply(400, { code: 400, msg: "Missing relay target" });
@@ -498,11 +664,60 @@ export class HiroManagerCoordinator {
     this.syncLimits(eff);
     this.sweepIfNeeded();
 
+    const logRelay = (opts: {
+      level?: LogLevel;
+      status: number;
+      cacheState: string;
+      sourceId?: string;
+      summary: string;
+      detail?: Record<string, unknown>;
+    }) => {
+      const nowMs = this.now();
+      this.eventLogs.append(
+        {
+          ts: nowMs,
+          category: "relay",
+          level: opts.level ?? levelForStatus(opts.status, Boolean(opts.detail?.failover)),
+          action: routeKind,
+          method: reqMeta.method || "GET",
+          path: reqMeta.requestPath || upstreamPath,
+          status: opts.status,
+          cacheState: opts.cacheState,
+          sourceId: opts.sourceId || "",
+          region,
+          clientIp: reqMeta.clientIp,
+          durationMs: Math.max(0, nowMs - relayStartMs),
+          summary: opts.summary,
+          detail: {
+            routeKind,
+            upstreamPath,
+            adamId: adamId || undefined,
+            region: region || undefined,
+            instance: instance || undefined,
+            targetKeyFormat: targetKeyFormat || undefined,
+            cacheEpoch: eff.cacheEpoch,
+            routingStrategy: eff.routingStrategy,
+            quotaExempt,
+            ...reqMeta,
+            ...(opts.detail || {}),
+          },
+        },
+        nowMs,
+      );
+    };
+
     const isKeyRoute = routeKind === "key" || routeKind === "prefetch-key";
     let resolvedKeyFormat: KeyFormat = "aes128cbc";
     if (isKeyRoute) {
       const fmtCheck = resolveTargetKeyFormat(targetKeyFormat, eff.stored);
       if (!fmtCheck.ok) {
+        logRelay({
+          level: "warn",
+          status: fmtCheck.status,
+          cacheState: "",
+          summary: `${fmtCheck.status} ${fmtCheck.msg}`,
+          detail: { rejectKind: "format-disabled", msg: fmtCheck.msg },
+        });
         return jsonReply(fmtCheck.status, { code: fmtCheck.status, msg: fmtCheck.msg });
       }
       resolvedKeyFormat = fmtCheck.format;
@@ -510,27 +725,80 @@ export class HiroManagerCoordinator {
 
     const scopedFlightKey = `e${eff.cacheEpoch}:${flightKey}`;
 
-    const l2Hit = this.l2.get(scopedFlightKey, this.now());
-    if (l2Hit) {
+    const respondDoHit = (hit: { status: number; contentType: string; bodyText: string; keyFormat: string; remainingSec: number }): Response => {
       this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "do-hit" });
       const baseRes: RelayResult = {
-        status: l2Hit.status,
-        contentType: l2Hit.contentType,
-        bodyText: l2Hit.bodyText,
+        status: hit.status,
+        contentType: hit.contentType,
+        bodyText: hit.bodyText,
         extraHeaders: {
           "x-relay-cache": "DO-HIT",
-          "x-relay-l2-remaining": String(l2Hit.remainingSec),
-          ...(l2Hit.keyFormat ? { "x-relay-key-format": l2Hit.keyFormat } : {}),
+          "x-relay-l2-remaining": String(hit.remainingSec),
+          ...(hit.keyFormat ? { "x-relay-key-format": hit.keyFormat } : {}),
         },
       };
-      return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(baseRes, resolvedKeyFormat) : baseRes);
+      const rendered = isKeyRoute ? renderKeyResultForFormat(baseRes, resolvedKeyFormat) : baseRes;
+      const finalFmt = rendered.extraHeaders["x-relay-key-format"] || "";
+      logRelay({
+        status: rendered.status,
+        cacheState: "DO-HIT",
+        summary: [
+          "DO-HIT",
+          routeKind,
+          adamId ? `adamId=${adamId}` : "",
+          finalFmt,
+          `ttl=${hit.remainingSec}s`,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        detail: {
+          keyFormat: finalFmt || undefined,
+          l2RemainingSec: hit.remainingSec,
+          responseBytes: rendered.bodyText.length,
+          errorMsg: extractEnvelopeErrorMsg(rendered.status, rendered.bodyText) || undefined,
+        },
+      });
+      return buildRelayResponse(rendered);
+    };
+
+    const respondCoalesced = async (flight: Promise<RelayResult>): Promise<Response> => {
+      this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "coalesced" });
+      const canonical = await flight;
+      const rendered = isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical;
+      const srcHdr = rendered.extraHeaders["x-relay-source"] || "";
+      const finalFmt = rendered.extraHeaders["x-relay-key-format"] || "";
+      logRelay({
+        status: rendered.status,
+        cacheState: "COALESCED",
+        sourceId: stripSourcePrefix(srcHdr),
+        summary: [
+          "COALESCED",
+          routeKind,
+          adamId ? `adamId=${adamId}` : "",
+          srcHdr,
+          finalFmt,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        detail: {
+          coalesced: true,
+          winningSource: srcHdr || undefined,
+          keyFormat: finalFmt || undefined,
+          responseBytes: rendered.bodyText.length,
+          errorMsg: extractEnvelopeErrorMsg(rendered.status, rendered.bodyText) || undefined,
+        },
+      });
+      return buildRelayResponse(rendered);
+    };
+
+    const l2Hit = this.l2.get(scopedFlightKey, this.now());
+    if (l2Hit) {
+      return respondDoHit(l2Hit);
     }
 
     const existingFlight = this.inflight.get(scopedFlightKey);
     if (existingFlight) {
-      this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "coalesced" });
-      const canonical = await existingFlight;
-      return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
+      return respondCoalesced(existingFlight);
     }
 
     const sources = await this.listUnifiedSources(eff);
@@ -538,30 +806,24 @@ export class HiroManagerCoordinator {
       ? sources.some((s) => s.enabled && s.id === instance)
       : sources.some((s) => s.enabled);
     if (!hasEligible && routeKind !== "status") {
+      logRelay({
+        level: "error",
+        status: 503,
+        cacheState: "MISS",
+        summary: "503 No enabled source available",
+        detail: { rejectKind: "no-enabled-source", totalSources: sources.length },
+      });
       return jsonReply(503, { code: 503, msg: "No enabled native account or wrapper bridge available" });
     }
 
     // Re-check L2 & in-flight after async source listing so simultaneous arrivals coalesce before spending quota.
     const l2AfterList = this.l2.get(scopedFlightKey, this.now());
     if (l2AfterList) {
-      this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "do-hit" });
-      const baseRes: RelayResult = {
-        status: l2AfterList.status,
-        contentType: l2AfterList.contentType,
-        bodyText: l2AfterList.bodyText,
-        extraHeaders: {
-          "x-relay-cache": "DO-HIT",
-          "x-relay-l2-remaining": String(l2AfterList.remainingSec),
-          ...(l2AfterList.keyFormat ? { "x-relay-key-format": l2AfterList.keyFormat } : {}),
-        },
-      };
-      return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(baseRes, resolvedKeyFormat) : baseRes);
+      return respondDoHit(l2AfterList);
     }
     const flightAfterList = this.inflight.get(scopedFlightKey);
     if (flightAfterList) {
-      this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "coalesced" });
-      const canonical = await flightAfterList;
-      return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
+      return respondCoalesced(flightAfterList);
     }
 
     let releaseIP: ReleaseFn | null = null;
@@ -573,6 +835,18 @@ export class HiroManagerCoordinator {
       }
       releaseIP = await ipSem.acquire();
       if (!releaseIP) {
+        logRelay({
+          level: "warn",
+          status: 429,
+          cacheState: "MISS",
+          summary: `429 IP concurrency saturated (${clientKey})`,
+          detail: {
+            limitKind: "ip-concurrency",
+            retryAfterSec: 2,
+            limit: eff.limits.ipConcurrency,
+            activeGlobalInFlight: this.globalSem.active,
+          },
+        });
         return jsonReply(
           429,
           { code: 429, msg: "Too many concurrent requests from this client" },
@@ -584,13 +858,23 @@ export class HiroManagerCoordinator {
     try {
       const coalesced = this.inflight.get(scopedFlightKey);
       if (coalesced) {
-        this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "coalesced" });
-        const canonical = await coalesced;
-        return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
+        return respondCoalesced(coalesced);
       }
 
       const releaseGlobal = await this.globalSem.acquire();
       if (!releaseGlobal) {
+        logRelay({
+          level: "warn",
+          status: 429,
+          cacheState: "MISS",
+          summary: `429 Global concurrency saturated (${eff.limits.globalConcurrency})`,
+          detail: {
+            limitKind: "global-concurrency",
+            retryAfterSec: 2,
+            limit: eff.limits.globalConcurrency,
+            activeGlobalInFlight: this.globalSem.active,
+          },
+        });
         return jsonReply(
           429,
           { code: 429, msg: "Wrapper relay is saturated; retry shortly" },
@@ -600,15 +884,25 @@ export class HiroManagerCoordinator {
       const coalescedAfterGlobal = this.inflight.get(scopedFlightKey);
       if (coalescedAfterGlobal) {
         releaseGlobal(0);
-        this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "coalesced" });
-        const canonical = await coalescedAfterGlobal;
-        return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
+        return respondCoalesced(coalescedAfterGlobal);
       }
 
       if (!quotaExempt) {
         const retryIP = this.checkAndRecordIPQuota(clientKey, eff.limits);
         if (retryIP > 0) {
           releaseGlobal(0);
+          logRelay({
+            level: "warn",
+            status: 429,
+            cacheState: "MISS",
+            summary: `429 Per-IP quota exceeded (${clientKey}, retry ${retryIP}s)`,
+            detail: {
+              limitKind: "ip-quota",
+              retryAfterSec: retryIP,
+              ipPerMinute: eff.limits.ipPerMinute,
+              ipPerDay: eff.limits.ipPerDay,
+            },
+          });
           return jsonReply(
             429,
             { code: 429, msg: "Rate limit exceeded for this client; retry shortly" },
@@ -618,6 +912,17 @@ export class HiroManagerCoordinator {
         const retryGlobal = this.checkAndRecordGlobalQuota(eff.limits);
         if (retryGlobal > 0) {
           releaseGlobal(0);
+          logRelay({
+            level: "warn",
+            status: 429,
+            cacheState: "MISS",
+            summary: `429 Global RPM quota exceeded (retry ${retryGlobal}s)`,
+            detail: {
+              limitKind: "global-per-minute",
+              retryAfterSec: retryGlobal,
+              globalPerMinute: eff.limits.globalPerMinute,
+            },
+          });
           return jsonReply(
             429,
             { code: 429, msg: "Wrapper relay is busy; retry shortly" },
@@ -626,6 +931,7 @@ export class HiroManagerCoordinator {
         }
       }
 
+      const trace = createEmptyPoolTrace();
       const flight = this.executePoolRequest(
         sources,
         eff,
@@ -633,12 +939,47 @@ export class HiroManagerCoordinator {
         routeKind,
         scopedFlightKey,
         releaseGlobal,
-        { region, instance },
+        { region, instance, trace },
       );
       this.inflight.set(scopedFlightKey, flight);
       try {
         const canonical = await flight;
-        return buildRelayResponse(isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical);
+        const rendered = isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical;
+        const srcHdr = rendered.extraHeaders["x-relay-source"] || "";
+        const finalFmt = rendered.extraHeaders["x-relay-key-format"] || "";
+        const errMsg = trace.errorMsg || extractEnvelopeErrorMsg(rendered.status, rendered.bodyText);
+        const summaryParts = [
+          routeKind,
+          adamId ? `adamId=${adamId}` : "",
+          trace.winningSourceName || srcHdr || "",
+          finalFmt,
+          trace.failover ? `failover (${trace.attempts.length} tries)` : "",
+          errMsg ? `err: ${errMsg}` : "",
+        ].filter(Boolean);
+
+        logRelay({
+          status: rendered.status,
+          cacheState: rendered.extraHeaders["x-relay-cache"] || "MISS",
+          sourceId: trace.winningSourceId || stripSourcePrefix(srcHdr),
+          summary: summaryParts.join(" · "),
+          detail: {
+            keyFormat: finalFmt || undefined,
+            winningSource: srcHdr || undefined,
+            winningSourceName: trace.winningSourceName || undefined,
+            winningSourceKind: trace.winningSourceKind || undefined,
+            failover: trace.failover,
+            attemptsCount: trace.attempts.length,
+            attempts: trace.attempts,
+            catalogProbe: trace.catalogProbe,
+            l2Cached: trace.l2Cached,
+            l2TtlSec: trace.l2TtlSec || undefined,
+            heldGlobalSlot: trace.heldGlobalSlot || undefined,
+            retryAfterSec: trace.rateLimitedRetryAfterSec,
+            responseBytes: rendered.bodyText.length,
+            errorMsg: errMsg || undefined,
+          },
+        });
+        return buildRelayResponse(rendered);
       } finally {
         if (this.inflight.get(scopedFlightKey) === flight) {
           this.inflight.delete(scopedFlightKey);
@@ -660,10 +1001,11 @@ export class HiroManagerCoordinator {
     routeKind: WrapperRouteKind,
     scopedFlightKey: string,
     releaseGlobal: ReleaseFn,
-    opts: { region?: string; instance?: string; skipL2Write?: boolean } = {},
+    opts: { region?: string; instance?: string; skipL2Write?: boolean; trace?: PoolExecutionTrace } = {},
   ): Promise<RelayResult> {
     let holdMs = 0;
     const reqStartMs = this.now();
+    const trace = opts.trace;
     try {
       if (routeKind === "status") {
         const res = await this.executeAggregatedStatus(allSources, eff);
@@ -673,7 +1015,19 @@ export class HiroManagerCoordinator {
           kind: res.status === 200 ? "origin-ok" : "origin-err",
           latencyMs: this.now() - reqStartMs,
         });
-        if (!opts.skipL2Write) this.maybeCacheL2(scopedFlightKey, routeKind, res);
+        if (trace) {
+          trace.winningSourceId = stripSourcePrefix(res.extraHeaders["x-relay-source"] || "pool");
+          trace.winningSourceName = trace.winningSourceId === "pool" ? "Aggregated Pool" : trace.winningSourceId;
+          trace.winningSourceKind = "pool";
+          trace.errorMsg = extractEnvelopeErrorMsg(res.status, res.bodyText);
+        }
+        if (!opts.skipL2Write) {
+          const ttl = this.maybeCacheL2(scopedFlightKey, routeKind, res);
+          if (trace && ttl > 0) {
+            trace.l2Cached = true;
+            trace.l2TtlSec = ttl;
+          }
+        }
         return res;
       }
 
@@ -701,6 +1055,8 @@ export class HiroManagerCoordinator {
       let attempts = 0;
       let lastRes: RelayResult | null = null;
       let lastPrimaryRes: RelayResult | null = null;
+      let lastSource: UnifiedSource | null = null;
+      let lastPrimarySource: UnifiedSource | null = null;
       const retryDeadline = reqStartMs + this.retryBudgetMs;
 
       let waitedForPlaybackSlot = false;
@@ -710,6 +1066,7 @@ export class HiroManagerCoordinator {
         const loopNow = this.now();
         if (attempts > 0 && loopNow >= retryDeadline) break;
 
+        let waitedPlaybackMs = 0;
         let pick = this.eafp.pickNextCandidate(allSources, {
           strategy: eff.routingStrategy,
           routeKind,
@@ -735,7 +1092,9 @@ export class HiroManagerCoordinator {
           if (busyIds.length > 0) {
             waitedForPlaybackSlot = true;
             const waitMs = Math.min(this.playbackSlotWaitMs, Math.max(0, retryDeadline - loopNow));
+            const waitStart = this.now();
             if (waitMs > 0 && (await this.eafp.waitForPlaybackSlot(busyIds, waitMs))) {
+              waitedPlaybackMs = Math.max(0, this.now() - waitStart);
               pick = this.eafp.pickNextCandidate(allSources, {
                 strategy: eff.routingStrategy,
                 routeKind,
@@ -754,7 +1113,7 @@ export class HiroManagerCoordinator {
         }
         if (!pick) break;
 
-        const { source, isPeer } = pick;
+        const { source, isPeer, reason: pickReason } = pick;
         tried.add(source.id);
         attempts++;
 
@@ -791,6 +1150,29 @@ export class HiroManagerCoordinator {
         const outcome = classifyRelayOutcome(res, source.kind);
         if (outcome.shouldHoldGlobalSlot) {
           holdMs = this.abandonedHoldMs;
+          if (trace) trace.heldGlobalSlot = true;
+        }
+
+        if (trace) {
+          trace.attempts.push({
+            attempt: attempts,
+            sourceId: source.id,
+            sourceName: source.name,
+            sourceKind: source.kind,
+            sourceRegions: [...source.regions],
+            weight: source.weight ?? 1,
+            isPeer,
+            pickReason: pickReason || eff.routingStrategy,
+            ...(waitedPlaybackMs > 0 ? { waitedPlaybackSlotMs: waitedPlaybackMs } : {}),
+            status: res.status,
+            outcome: outcome.kind,
+            ...(outcome.reason ? { reason: outcome.reason } : {}),
+            latencyMs,
+            ...(res.extraHeaders["x-relay-key-format"]
+              ? { keyFormat: res.extraHeaders["x-relay-key-format"] }
+              : {}),
+            ...(source.kind === "relay" && source.url ? { upstreamUrl: source.url } : {}),
+          });
         }
 
         this.eafp.recordOutcome(source, outcome, {
@@ -816,7 +1198,11 @@ export class HiroManagerCoordinator {
         }
 
         lastRes = res;
-        if (!isPeer) lastPrimaryRes = res;
+        lastSource = source;
+        if (!isPeer) {
+          lastPrimaryRes = res;
+          lastPrimarySource = source;
+        }
 
         if (outcome.kind === "success" || outcome.kind === "client-error") {
           this.telemetry.recordEvent({
@@ -826,7 +1212,17 @@ export class HiroManagerCoordinator {
             failover: attempts > 1,
             latencyMs: nowAfter - reqStartMs,
           });
-          if (!opts.skipL2Write) this.maybeCacheL2(scopedFlightKey, routeKind, res);
+          let l2Ttl = 0;
+          if (!opts.skipL2Write) l2Ttl = this.maybeCacheL2(scopedFlightKey, routeKind, res);
+          if (trace) {
+            trace.winningSourceId = source.id;
+            trace.winningSourceName = source.name;
+            trace.winningSourceKind = source.kind;
+            trace.failover = attempts > 1;
+            trace.l2Cached = l2Ttl > 0;
+            trace.l2TtlSec = l2Ttl;
+            trace.errorMsg = outcome.kind === "success" ? "" : outcome.reason;
+          }
           return res;
         }
         if (outcome.kind === "not-found") {
@@ -855,12 +1251,24 @@ export class HiroManagerCoordinator {
             ) {
               catalogProbed = true;
               const probeTimeoutMs = Math.max(500, Math.min(4_000, retryDeadline - nowAfter));
+              const probeStart = this.now();
               const probe = await this.catalogProbe.probeMatchingRegions({
                 adamId,
                 regions: untriedRegions,
                 needLyrics: routeKind === "lyrics",
                 timeoutMs: probeTimeoutMs,
               });
+              const probeLatencyMs = Math.max(0, this.now() - probeStart);
+              if (trace) {
+                trace.catalogProbe = {
+                  probed: true,
+                  probedRegions: untriedRegions,
+                  matchedRegions: probe.ok ? [...probe.matchedRegions] : [],
+                  needLyrics: routeKind === "lyrics",
+                  ok: probe.ok,
+                  latencyMs: probeLatencyMs,
+                };
+              }
               if (probe.ok) {
                 allowedRegions = probe.matchedRegions;
               }
@@ -884,6 +1292,10 @@ export class HiroManagerCoordinator {
           kind: "origin-err",
           latencyMs: this.now() - reqStartMs,
         });
+        if (trace) {
+          trace.errorMsg = "Per-source rate limit reached";
+          trace.rateLimitedRetryAfterSec = throttledRetry;
+        }
         return {
           status: 429,
           contentType: "application/json; charset=utf-8",
@@ -896,6 +1308,7 @@ export class HiroManagerCoordinator {
       }
 
       const finalRes = lastPrimaryRes ?? lastRes;
+      const finalSource = lastPrimarySource ?? lastSource;
       if (finalRes) {
         this.telemetry.recordEvent({
           nowMs: this.now(),
@@ -904,8 +1317,21 @@ export class HiroManagerCoordinator {
           failover: attempts > 1,
           latencyMs: this.now() - reqStartMs,
         });
-        if (!opts.skipL2Write) this.maybeCacheL2(scopedFlightKey, routeKind, finalRes);
+        let l2Ttl = 0;
+        if (!opts.skipL2Write) l2Ttl = this.maybeCacheL2(scopedFlightKey, routeKind, finalRes);
+        if (trace) {
+          trace.winningSourceId = finalSource?.id || "";
+          trace.winningSourceName = finalSource?.name || "";
+          trace.winningSourceKind = finalSource?.kind || "";
+          trace.failover = attempts > 1;
+          trace.l2Cached = l2Ttl > 0;
+          trace.l2TtlSec = l2Ttl;
+          trace.errorMsg = extractEnvelopeErrorMsg(finalRes.status, finalRes.bodyText);
+        }
         return finalRes;
+      }
+      if (trace) {
+        trace.errorMsg = "No enabled source available";
       }
       return {
         status: 503,
@@ -915,6 +1341,10 @@ export class HiroManagerCoordinator {
       };
     } catch (err) {
       holdMs = this.abandonedHoldMs;
+      if (trace) {
+        trace.heldGlobalSlot = true;
+        trace.errorMsg = err instanceof Error ? err.message : "Wrapper execution error";
+      }
       return {
         status: 502,
         contentType: "application/json; charset=utf-8",
@@ -929,7 +1359,7 @@ export class HiroManagerCoordinator {
     }
   }
 
-  private maybeCacheL2(scopedFlightKey: string, routeKind: WrapperRouteKind, res: RelayResult): void {
+  private maybeCacheL2(scopedFlightKey: string, routeKind: WrapperRouteKind, res: RelayResult): number {
     const { doTTL } = cacheTTLsForKind(routeKind, res.status, res.bodyText);
     if (doTTL > 0) {
       const keyFormat = res.extraHeaders["x-relay-key-format"] || "";
@@ -945,7 +1375,9 @@ export class HiroManagerCoordinator {
         this.now(),
       );
       res.extraHeaders["x-relay-l2-remaining"] = String(doTTL);
+      return doTTL;
     }
+    return 0;
   }
 
   private async executeAggregatedStatus(allSources: UnifiedSource[], eff: EffectiveConfig): Promise<RelayResult> {
@@ -1186,6 +1618,8 @@ export class HiroManagerCoordinator {
 
   private async handleAdmin(request: Request, path: string): Promise<Response> {
     const method = request.method.toUpperCase();
+    const adminStartMs = this.now();
+    const actor = extractAdminActor(request);
     const readJson = async (): Promise<Record<string, unknown>> => {
       try {
         const parsed = await request.json();
@@ -1193,6 +1627,41 @@ export class HiroManagerCoordinator {
       } catch {
         return {};
       }
+    };
+    const logAdmin = (opts: {
+      action: string;
+      status: number;
+      level?: LogLevel;
+      sourceId?: string;
+      region?: string;
+      summary: string;
+      detail?: Record<string, unknown>;
+    }) => {
+      const nowMs = this.now();
+      this.eventLogs.append(
+        {
+          ts: nowMs,
+          category: "admin",
+          level: opts.level ?? (opts.status >= 500 ? "error" : opts.status >= 400 ? "warn" : "info"),
+          action: opts.action,
+          method,
+          path,
+          status: opts.status,
+          sourceId: opts.sourceId || "",
+          region: opts.region || "",
+          clientIp: actor.clientIp,
+          durationMs: Math.max(0, nowMs - adminStartMs),
+          summary: opts.summary,
+          detail: {
+            actor: actor.actor,
+            country: actor.country,
+            colo: actor.colo,
+            ray: actor.ray,
+            ...(opts.detail || {}),
+          },
+        },
+        nowMs,
+      );
     };
 
     if (path === "/admin/overview" && method === "GET") {
@@ -1206,6 +1675,40 @@ export class HiroManagerCoordinator {
       const rangeRaw = new URL(request.url).searchParams.get("range") || "24h";
       const range: TelemetryRange = rangeRaw === "1h" || rangeRaw === "7d" ? rangeRaw : "24h";
       return jsonReply(200, { ok: true, telemetry: this.telemetry.query(range, this.now()) });
+    }
+
+    if (path === "/admin/logs" && method === "GET") {
+      this.sweepIfNeeded();
+      const sp = new URL(request.url).searchParams;
+      const hoursRaw = Number(sp.get("hours") || "");
+      const limitRaw = Number(sp.get("limit") || "");
+      const beforeIdRaw = Number(sp.get("beforeId") || "");
+      const afterIdRaw = Number(sp.get("afterId") || "");
+      const result = this.eventLogs.query({
+        nowMs: this.now(),
+        hours: Number.isFinite(hoursRaw) && hoursRaw > 0 ? hoursRaw : undefined,
+        category: sp.get("category") || "",
+        level: sp.get("level") || "",
+        cacheState: sp.get("cache") || "",
+        statusFilter: sp.get("status") || "",
+        sourceId: sp.get("source") || "",
+        q: sp.get("q") || "",
+        beforeId: Number.isFinite(beforeIdRaw) && beforeIdRaw > 0 ? beforeIdRaw : undefined,
+        afterId: Number.isFinite(afterIdRaw) && afterIdRaw > 0 ? afterIdRaw : undefined,
+        limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 50,
+      });
+      return jsonReply(200, { ok: true, ...result });
+    }
+
+    if (path === "/admin/logs/clear" && method === "POST") {
+      const deleted = this.eventLogs.clear();
+      logAdmin({
+        action: "admin.logs.clear",
+        status: 200,
+        summary: `Cleared ${deleted} log entries`,
+        detail: { deletedRows: deleted },
+      });
+      return jsonReply(200, { ok: true, deleted });
     }
 
     if (path === "/admin/config" && (method === "PUT" || method === "POST")) {
@@ -1237,9 +1740,24 @@ export class HiroManagerCoordinator {
         nextPreview.defaultKeyFormat !== prev.defaultKeyFormat;
       if (cacheSensitiveChanged) patch.cacheEpoch = prev.cacheEpoch + 1;
 
-      this.configStore.save(patch);
+      const savedCfg = this.configStore.save(patch);
       const eff = this.effectiveConfig();
       this.syncLimits(eff);
+      const changes: Record<string, { before: unknown; after: unknown }> = {};
+      for (const k of allowedKeys) {
+        if (prev[k] !== savedCfg[k]) {
+          changes[k] = { before: prev[k], after: savedCfg[k] };
+        }
+      }
+      const changedKeys = Object.keys(changes);
+      logAdmin({
+        action: "admin.config.update",
+        status: 200,
+        summary: changedKeys.length > 0
+          ? `Updated config: ${changedKeys.join(", ")}${cacheSensitiveChanged ? ` (Epoch #${eff.cacheEpoch})` : ""}`
+          : "Saved config (no changes)",
+        detail: { changedKeys, changes, cacheInvalidated: cacheSensitiveChanged, cacheEpoch: eff.cacheEpoch },
+      });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, {
         ok: true,
@@ -1254,6 +1772,12 @@ export class HiroManagerCoordinator {
     if (path === "/admin/cache/purge" && method === "POST") {
       const deleted = this.l2.clear();
       const next = this.configStore.bumpCacheEpoch();
+      logAdmin({
+        action: "admin.cache.purge",
+        status: 200,
+        summary: `Purged ${deleted} L2 entries · Epoch #${next.cacheEpoch}`,
+        detail: { deletedEntries: deleted, cacheEpoch: next.cacheEpoch },
+      });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, { ok: true, deletedEntries: deleted, cacheEpoch: next.cacheEpoch, overview });
     }
@@ -1266,7 +1790,15 @@ export class HiroManagerCoordinator {
       const target = sources.find((s) => s.id === id);
       if (!target) return jsonReply(404, { ok: false, msg: "Source not found" });
       if (target.kind === "native") await this.nativeEngine.setDefaultAccount(id);
-      this.configStore.save({ defaultSourceId: id, cacheEpoch: this.configStore.load().cacheEpoch + 1 });
+      const next = this.configStore.save({ defaultSourceId: id, cacheEpoch: this.configStore.load().cacheEpoch + 1 });
+      logAdmin({
+        action: "admin.source.default",
+        status: 200,
+        sourceId: id,
+        region: target.regions[0] || "",
+        summary: `Set default source → ${target.name} (${target.kind})`,
+        detail: { id, name: target.name, kind: target.kind, regions: target.regions, cacheEpoch: next.cacheEpoch },
+      });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, { ok: true, defaultSourceId: id, overview });
     }
@@ -1283,7 +1815,14 @@ export class HiroManagerCoordinator {
         this.sourceMeta.setEnabled(id, enabled);
       }
       if (enabled) this.eafp.resetSource(id);
-      this.configStore.bumpCacheEpoch();
+      const next = this.configStore.bumpCacheEpoch();
+      logAdmin({
+        action: "admin.source.toggle",
+        status: 200,
+        sourceId: id,
+        summary: `${enabled ? "Enabled" : "Disabled"} source ${id}`,
+        detail: { id, enabled, cacheEpoch: next.cacheEpoch },
+      });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, { ok: true, id, enabled, overview });
     }
@@ -1298,6 +1837,13 @@ export class HiroManagerCoordinator {
       } else {
         this.eafp.resetSource();
       }
+      logAdmin({
+        action: "admin.source.reset-health",
+        status: 200,
+        sourceId: id,
+        summary: id ? `Reset health & cooldown for ${id}` : "Reset health & cooldowns for all sources",
+        detail: { id: id || "all" },
+      });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, { ok: true, id: id || null, overview });
     }
@@ -1319,6 +1865,13 @@ export class HiroManagerCoordinator {
       if ("weight" in body) {
         this.eafp.resetWeights();
       }
+      logAdmin({
+        action: "admin.source.limits",
+        status: 200,
+        sourceId: id,
+        summary: `Updated limits for ${id}: W${saved.weight}${saved.maxPerMinute ? ` · ${saved.maxPerMinute}/m` : ""}${saved.maxConcurrency ? ` · ${saved.maxConcurrency} conc` : ""}`,
+        detail: { id, ...saved },
+      });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, {
         ok: true,
@@ -1343,6 +1896,13 @@ export class HiroManagerCoordinator {
       }
       const weight = this.sourceMeta.setWeight(id, body.weight);
       this.eafp.resetWeights();
+      logAdmin({
+        action: "admin.source.weight",
+        status: 200,
+        sourceId: id,
+        summary: `Updated traffic weight for ${id} → W${weight}`,
+        detail: { id, weight },
+      });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, { ok: true, id, weight, overview });
     }
@@ -1351,6 +1911,7 @@ export class HiroManagerCoordinator {
       const body = await readJson();
       try {
         const regions = normalizeRegionsList(body.regions);
+        const isUpdate = Boolean(body.id && this.relaySources.get(String(body.id).trim()));
         const saved = this.relaySources.upsert({
           id: body.id ? String(body.id).trim() : "",
           name: String(body.name || ""),
@@ -1382,10 +1943,36 @@ export class HiroManagerCoordinator {
         } else {
           this.configStore.bumpCacheEpoch();
         }
+        logAdmin({
+          action: "admin.relay.save",
+          status: 200,
+          sourceId: saved.id,
+          region: saved.regions[0] || "",
+          summary: `${isUpdate ? "Updated" : "Added"} bridge ${saved.name} (${saved.url})${saved.regions.length ? ` · ${saved.regions.join(",")}` : ""}`,
+          detail: {
+            id: saved.id,
+            name: saved.name,
+            url: saved.url,
+            hasToken: Boolean(saved.token),
+            regions: saved.regions,
+            enabled: saved.enabled,
+            setDefault: Boolean(body.setDefault),
+            probe: probe
+              ? { ok: probe.ok, status: probe.status, elapsedMs: probe.elapsedMs, regions: probe.regions, ready: probe.ready }
+              : undefined,
+          },
+        });
         const overview = await this.buildOverviewPayload();
         return jsonReply(200, { ok: true, relay: saved, probe, overview });
       } catch (err) {
-        return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
+        const msg = err instanceof Error ? err.message : String(err);
+        logAdmin({
+          action: "admin.relay.save",
+          status: 400,
+          summary: `Save bridge failed: ${msg}`,
+          detail: { error: msg },
+        });
+        return jsonReply(400, { ok: false, msg });
       }
     }
 
@@ -1402,6 +1989,26 @@ export class HiroManagerCoordinator {
           this.relaySources.setRegions(bridge.id, probe.regions);
         }
       }
+      logAdmin({
+        action: "admin.relay.probe",
+        status: probe.ok ? 200 : probe.status || 502,
+        level: probe.ok ? "info" : "warn",
+        sourceId: bridge.id,
+        region: probe.regions[0] || bridge.regions[0] || "",
+        summary: `Probed bridge ${bridge.name}: ${probe.ok ? "OK" : `HTTP ${probe.status}`} · ${probe.elapsedMs}ms`,
+        detail: {
+          id: bridge.id,
+          name: bridge.name,
+          url: bridge.url,
+          ok: probe.ok,
+          status: probe.status,
+          elapsedMs: probe.elapsedMs,
+          ready: probe.ready,
+          regions: probe.regions,
+          keyFormats: probe.keyFormats,
+          clientCount: probe.clientCount,
+        },
+      });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, { ok: probe.ok, probe, overview });
     }
@@ -1412,6 +2019,7 @@ export class HiroManagerCoordinator {
       if (!id) {
         return jsonReply(400, { ok: false, msg: "Missing relay id" });
       }
+      const existing = this.relaySources.get(id);
       this.relaySources.delete(id);
       this.sourceMeta.delete(id);
       this.eafp.resetSource(id);
@@ -1422,6 +2030,13 @@ export class HiroManagerCoordinator {
       } else {
         this.configStore.bumpCacheEpoch();
       }
+      logAdmin({
+        action: "admin.relay.delete",
+        status: 200,
+        sourceId: id,
+        summary: `Removed bridge ${existing?.name || id}`,
+        detail: { id, name: existing?.name, url: existing?.url },
+      });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, { ok: true, overview });
     }
@@ -1447,6 +2062,7 @@ export class HiroManagerCoordinator {
       const bypassCache = Boolean(body.bypassCache);
       const scopedKey = `e${eff.cacheEpoch}:${route.cacheKey}`;
       const t0 = this.now();
+      const adamId = extractAdamIdFromPath(route.upstreamPath);
 
       if (!bypassCache && !route.instance) {
         const hit = this.l2.get(scopedKey, t0);
@@ -1460,6 +2076,33 @@ export class HiroManagerCoordinator {
           const rendered = isKeyRoute
             ? renderKeyResultForFormat(base, route.targetKeyFormat ?? "aes128cbc")
             : base;
+          const elapsedMs = Math.max(0, this.now() - t0);
+          this.eventLogs.append(
+            {
+              ts: this.now(),
+              category: "probe",
+              level: levelForStatus(rendered.status),
+              action: route.kind,
+              method: "POST",
+              path: route.upstreamPath,
+              status: rendered.status,
+              cacheState: "DO-HIT",
+              region: route.region,
+              clientIp: actor.clientIp,
+              durationMs: elapsedMs,
+              summary: `PROBE DO-HIT · ${route.kind}${adamId ? ` · adamId=${adamId}` : ""}`,
+              detail: {
+                actor: actor.actor,
+                bypassCache,
+                routeKind: route.kind,
+                adamId: adamId || undefined,
+                keyFormat: rendered.extraHeaders["x-relay-key-format"] || undefined,
+                l2RemainingSec: hit.remainingSec,
+                responseBytes: rendered.bodyText.length,
+              },
+            },
+            this.now(),
+          );
           return jsonReply(200, {
             ok: rendered.status >= 200 && rendered.status < 300,
             cache: "DO-HIT",
@@ -1469,7 +2112,7 @@ export class HiroManagerCoordinator {
             attempts: 0,
             status: rendered.status,
             bytes: rendered.bodyText.length,
-            elapsedMs: Math.max(0, this.now() - t0),
+            elapsedMs,
             body: safeParseJson(rendered.bodyText),
           });
         }
@@ -1479,6 +2122,7 @@ export class HiroManagerCoordinator {
       const release = await this.globalSem.acquire();
       if (!release) return jsonReply(429, { ok: false, msg: "Pool busy" });
 
+      const trace = createEmptyPoolTrace();
       const canonical = await this.executePoolRequest(
         sources,
         eff,
@@ -1486,22 +2130,70 @@ export class HiroManagerCoordinator {
         route.kind,
         scopedKey,
         release,
-        { region: route.region, instance: route.instance, skipL2Write: bypassCache },
+        { region: route.region, instance: route.instance, skipL2Write: bypassCache, trace },
       );
       const finalRes = isKeyRoute
         ? renderKeyResultForFormat(canonical, route.targetKeyFormat ?? "aes128cbc")
         : canonical;
+      const elapsedMs = Math.max(0, this.now() - t0);
+      const srcHdr = finalRes.extraHeaders["x-relay-source"] || "";
+      const errMsg = trace.errorMsg || extractEnvelopeErrorMsg(finalRes.status, finalRes.bodyText);
+      this.eventLogs.append(
+        {
+          ts: this.now(),
+          category: "probe",
+          level: levelForStatus(finalRes.status, trace.failover),
+          action: route.kind,
+          method: "POST",
+          path: route.upstreamPath,
+          status: finalRes.status,
+          cacheState: finalRes.extraHeaders["x-relay-cache"] || "MISS",
+          sourceId: trace.winningSourceId || stripSourcePrefix(srcHdr),
+          region: route.region,
+          clientIp: actor.clientIp,
+          durationMs: elapsedMs,
+          summary: [
+            "PROBE",
+            route.kind,
+            adamId ? `adamId=${adamId}` : "",
+            trace.winningSourceName || srcHdr || "",
+            bypassCache ? "bypass-cache" : "",
+            trace.failover ? `failover (${trace.attempts.length} tries)` : "",
+            errMsg ? `err: ${errMsg}` : "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+          detail: {
+            actor: actor.actor,
+            bypassCache,
+            routeKind: route.kind,
+            adamId: adamId || undefined,
+            region: route.region || undefined,
+            instance: route.instance || undefined,
+            keyFormat: finalRes.extraHeaders["x-relay-key-format"] || undefined,
+            winningSource: srcHdr || undefined,
+            winningSourceName: trace.winningSourceName || undefined,
+            failover: trace.failover,
+            attemptsCount: trace.attempts.length,
+            attempts: trace.attempts,
+            catalogProbe: trace.catalogProbe,
+            responseBytes: finalRes.bodyText.length,
+            errorMsg: errMsg || undefined,
+          },
+        },
+        this.now(),
+      );
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, {
         ok: finalRes.status >= 200 && finalRes.status < 300,
         cache: finalRes.extraHeaders["x-relay-cache"] || "MISS",
-        source: finalRes.extraHeaders["x-relay-source"] || "",
+        source: srcHdr,
         keyFormat: finalRes.extraHeaders["x-relay-key-format"] || "",
         failover: finalRes.extraHeaders["x-relay-failover"] === "1",
         attempts: Number(finalRes.extraHeaders["x-relay-attempts"] || 1),
         status: finalRes.status,
         bytes: finalRes.bodyText.length,
-        elapsedMs: Math.max(0, this.now() - t0),
+        elapsedMs,
         body: safeParseJson(finalRes.bodyText),
         overview,
       });
@@ -1513,6 +2205,7 @@ export class HiroManagerCoordinator {
 
     if (path === "/admin/accounts/login" && method === "POST") {
       const body = await readJson();
+      const email = String(body.email || "").trim();
       const result = await this.nativeEngine.loginAccount(body as NativeLoginInput);
       if (result.ok && result.account) {
         this.sourceMeta.setEnabled(result.account.id, true);
@@ -1525,8 +2218,37 @@ export class HiroManagerCoordinator {
         } else {
           this.configStore.bumpCacheEpoch();
         }
+        logAdmin({
+          action: "admin.account.login",
+          status: result.status || 200,
+          sourceId: result.account.id,
+          region: result.account.region,
+          summary: `Signed in native Apple ID ${result.account.username || email} (${result.account.region.toUpperCase()})`,
+          detail: {
+            ok: true,
+            email: result.account.username || email,
+            accountId: result.account.id,
+            region: result.account.region,
+            storefront: result.account.storefront,
+            setDefault: Boolean(body.setDefault),
+          },
+        });
         return jsonReply(result.status || 200, { ...result, overview: await this.buildOverviewPayload() });
       }
+      logAdmin({
+        action: "admin.account.login",
+        status: result.status || 400,
+        level: result.requiresTwoFactor ? "info" : "warn",
+        summary: result.requiresTwoFactor
+          ? `Apple ID ${email} requires 2FA verification`
+          : `Apple ID login failed (${email || "unknown"}): ${result.msg || "error"}`,
+        detail: {
+          ok: false,
+          email,
+          requiresTwoFactor: Boolean(result.requiresTwoFactor),
+          msg: result.msg,
+        },
+      });
       return jsonReply(result.status || 200, result);
     }
 
@@ -1544,8 +2266,29 @@ export class HiroManagerCoordinator {
         } else {
           this.configStore.bumpCacheEpoch();
         }
+        logAdmin({
+          action: "admin.account.import",
+          status: result.status || 200,
+          sourceId: result.account.id,
+          region: result.account.region,
+          summary: `Imported native account ${result.account.username} (${result.account.region.toUpperCase()})`,
+          detail: {
+            ok: true,
+            accountId: result.account.id,
+            username: result.account.username,
+            region: result.account.region,
+            storefront: result.account.storefront,
+          },
+        });
         return jsonReply(result.status || 200, { ...result, overview: await this.buildOverviewPayload() });
       }
+      logAdmin({
+        action: "admin.account.import",
+        status: result.status || 400,
+        level: "warn",
+        summary: `Native account import failed: ${result.msg || "invalid credentials"}`,
+        detail: { ok: false, msg: result.msg },
+      });
       return jsonReply(result.status || 200, result);
     }
 
@@ -1564,26 +2307,67 @@ export class HiroManagerCoordinator {
         } else {
           this.configStore.bumpCacheEpoch();
         }
+        logAdmin({
+          action: "admin.account.delete",
+          status: 200,
+          sourceId: id,
+          summary: `Removed native account ${id}`,
+          detail: { id },
+        });
         return jsonReply(200, { ok: true, overview: await this.buildOverviewPayload() });
       } catch (err) {
-        return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
+        const msg = err instanceof Error ? err.message : String(err);
+        logAdmin({
+          action: "admin.account.delete",
+          status: 400,
+          sourceId: id,
+          summary: `Remove native account failed: ${msg}`,
+          detail: { id, error: msg },
+        });
+        return jsonReply(400, { ok: false, msg });
       }
     }
 
     if (path === "/admin/accounts/check" && method === "POST") {
       const body = await readJson();
+      const id = String(body.id || "");
       try {
-        const result = await this.nativeEngine.checkAccount(String(body.id || ""));
+        const result = await this.nativeEngine.checkAccount(id);
+        logAdmin({
+          action: "admin.account.check",
+          status: 200,
+          level: result.valid ? "info" : "warn",
+          sourceId: id,
+          summary: `Checked native account ${id}: ${result.valid ? "valid" : "invalid"}`,
+          detail: { id, valid: result.valid, subscription: result.subscription ?? null },
+        });
         return jsonReply(200, { ok: true, ...result });
       } catch (err) {
-        return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
+        const msg = err instanceof Error ? err.message : String(err);
+        logAdmin({
+          action: "admin.account.check",
+          status: 400,
+          sourceId: id,
+          summary: `Account check failed (${id}): ${msg}`,
+          detail: { id, error: msg },
+        });
+        return jsonReply(400, { ok: false, msg });
       }
     }
 
     if (path === "/admin/accounts/export" && method === "POST") {
       const body = await readJson();
+      const id = String(body.id || "");
       try {
-        const exported = await this.nativeEngine.exportAccount(String(body.id || ""));
+        const exported = await this.nativeEngine.exportAccount(id);
+        logAdmin({
+          action: "admin.account.export",
+          status: 200,
+          level: "warn",
+          sourceId: id,
+          summary: `Exported credentials JSON for ${id}`,
+          detail: { id },
+        });
         return jsonReply(200, { ok: true, ...exported });
       } catch (err) {
         return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
@@ -1592,8 +2376,16 @@ export class HiroManagerCoordinator {
 
     if (path === "/admin/accounts/slots" && method === "POST") {
       const body = await readJson();
+      const id = String(body.id || "");
       try {
-        const slots = await this.nativeEngine.listDeviceSlots(String(body.id || ""));
+        const slots = await this.nativeEngine.listDeviceSlots(id);
+        logAdmin({
+          action: "admin.account.slots",
+          status: 200,
+          sourceId: id,
+          summary: `Listed device slots for ${id}`,
+          detail: { id, slotCount: Array.isArray((slots as { slots?: unknown[] })?.slots) ? (slots as { slots: unknown[] }).slots.length : undefined },
+        });
         return jsonReply(200, { ok: true, slots });
       } catch (err) {
         return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
@@ -1602,9 +2394,17 @@ export class HiroManagerCoordinator {
 
     if (path === "/admin/accounts/slots/remove" && method === "POST") {
       const body = await readJson();
+      const id = String(body.id || "");
       if (!body.guid) return jsonReply(400, { ok: false, msg: "Missing device guid" });
       try {
-        const slots = await this.nativeEngine.removeDeviceSlot(String(body.id || ""), String(body.guid));
+        const slots = await this.nativeEngine.removeDeviceSlot(id, String(body.guid));
+        logAdmin({
+          action: "admin.account.slots.remove",
+          status: 200,
+          sourceId: id,
+          summary: `Removed device slot ${String(body.guid)} from ${id}`,
+          detail: { id, guid: String(body.guid) },
+        });
         return jsonReply(200, { ok: true, slots });
       } catch (err) {
         return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
@@ -1663,6 +2463,7 @@ export class HiroManagerCoordinator {
     this.eafp.prune(now);
     this.catalogProbe.prune(now);
     this.telemetry.sweep(now);
+    this.eventLogs.sweep(now);
     this.l2.sweep(now);
   }
 }

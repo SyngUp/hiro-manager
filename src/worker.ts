@@ -6,6 +6,7 @@ import {
   verifyAdminPassword,
 } from "./admin-auth.ts";
 import { renderAdminHtml } from "./admin-ui.ts";
+import type { EventLogInput } from "./event-log.ts";
 import { HiroManager } from "./manager-do.ts";
 import {
   cacheTTLsForKind,
@@ -32,6 +33,9 @@ const DEFAULT_DO_NAME = "hiro-manager";
 const EDGE_META_TTL_MS = 10_000;
 const EDGE_HIT_FLUSH_INTERVAL_MS = 30_000;
 const EDGE_HIT_FLUSH_THRESHOLD = 20;
+const EDGE_LOG_FLUSH_INTERVAL_MS = 15_000;
+const EDGE_LOG_FLUSH_THRESHOLD = 15;
+const EDGE_LOG_MAX_BUFFER = 200;
 
 const edgeMetaByBinding = new WeakMap<DurableObjectNamespaceLike, { value: EdgeMeta; expiresAt: number }>();
 const edgeMetaFlightByBinding = new WeakMap<DurableObjectNamespaceLike, Promise<EdgeMeta | null>>();
@@ -40,6 +44,101 @@ const edgeHitsByBinding = new WeakMap<
   DurableObjectNamespaceLike,
   { counts: Map<WrapperRouteKind, number>; total: number; lastFlushAt: number }
 >();
+const edgeLogsByBinding = new WeakMap<
+  DurableObjectNamespaceLike,
+  { items: EventLogInput[]; lastFlushAt: number }
+>();
+
+interface EdgeRequestMeta {
+  clientIp: string;
+  clientKey: string;
+  country: string;
+  colo: string;
+  asn: number | null;
+  ray: string;
+  origin: string;
+  fetchSite: string;
+  userAgent: string;
+  method: string;
+  requestPath: string;
+}
+
+function extractRequestMeta(request: Request, url: URL): EdgeRequestMeta {
+  const rawIp = (
+    request.headers.get("cf-connecting-ip") ||
+    request.headers.get("x-forwarded-for")?.split(",")[0] ||
+    ""
+  ).trim();
+  const cf = (request as Request & { cf?: Record<string, unknown> }).cf;
+  const country = String(cf?.country || request.headers.get("cf-ipcountry") || "").trim().toUpperCase();
+  const colo = String(cf?.colo || "").trim().toUpperCase();
+  const asnNum = typeof cf?.asn === "number" && Number.isFinite(cf.asn) ? cf.asn : null;
+  const ray = (request.headers.get("cf-ray") || "").trim().slice(0, 64);
+  const origin = (request.headers.get("origin") || "").trim().slice(0, 160);
+  const fetchSite = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase().slice(0, 32);
+  const userAgent = (request.headers.get("user-agent") || "").trim().slice(0, 180);
+  const requestPath = `${url.pathname}${url.search}`.slice(0, 512);
+  return {
+    clientIp: rawIp || "unknown",
+    clientKey: normalizeClientKey(rawIp),
+    country,
+    colo,
+    asn: asnNum,
+    ray,
+    origin,
+    fetchSite,
+    userAgent,
+    method: request.method.toUpperCase(),
+    requestPath,
+  };
+}
+
+function recordEdgeLogInIsolate(
+  env: WorkerEnv,
+  entry: EventLogInput,
+  ctx?: ExecutionContextLike | null,
+  immediate = false,
+): void {
+  const ns = env.HIRO_MANAGER;
+  if (!ns) return;
+  let buf = edgeLogsByBinding.get(ns);
+  if (!buf) {
+    buf = { items: [], lastFlushAt: Date.now() };
+    edgeLogsByBinding.set(ns, buf);
+  }
+  buf.items.push({ ts: Date.now(), ...entry });
+  if (buf.items.length > EDGE_LOG_MAX_BUFFER) {
+    buf.items.splice(0, buf.items.length - EDGE_LOG_MAX_BUFFER);
+  }
+  const now = Date.now();
+  if (immediate || buf.items.length >= EDGE_LOG_FLUSH_THRESHOLD || now - buf.lastFlushAt >= EDGE_LOG_FLUSH_INTERVAL_MS) {
+    const flush = flushEdgeLogsToDo(env);
+    if (ctx?.waitUntil) ctx.waitUntil(flush);
+    else void flush;
+  }
+}
+
+async function flushEdgeLogsToDo(env: WorkerEnv): Promise<void> {
+  const ns = env.HIRO_MANAGER;
+  if (!ns) return;
+  const buf = edgeLogsByBinding.get(ns);
+  if (!buf || buf.items.length === 0) return;
+
+  const items = buf.items.splice(0, buf.items.length);
+  buf.lastFlushAt = Date.now();
+  if (items.length === 0) return;
+
+  try {
+    const stub = getDoStub(env);
+    await stub.fetch("https://hiro-manager.internal/logs/edge", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items }),
+    });
+  } catch {
+    // Log flush is best-effort.
+  }
+}
 
 function recordEdgeHitInIsolate(
   env: WorkerEnv,
@@ -196,9 +295,15 @@ function adminJson(status: number, body: unknown, extraHeaders: Record<string, s
   });
 }
 
-async function handleAdminRoutes(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
+async function handleAdminRoutes(
+  request: Request,
+  env: WorkerEnv,
+  url: URL,
+  ctx?: ExecutionContextLike | null,
+): Promise<Response> {
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const method = request.method.toUpperCase();
+  const meta = extractRequestMeta(request, url);
 
   if (path === "/admin") {
     if (method !== "GET" && method !== "HEAD") {
@@ -247,6 +352,22 @@ async function handleAdminRoutes(request: Request, env: WorkerEnv, url: URL): Pr
     }
     const origin = (request.headers.get("origin") || "").trim();
     if (origin && origin !== url.origin) {
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "admin",
+          level: "warn",
+          action: "admin.login",
+          method,
+          path,
+          status: 403,
+          clientIp: meta.clientIp,
+          summary: "Cross-origin admin login rejected",
+          detail: { ...meta, ok: false, reason: "cross-origin", expectedOrigin: url.origin },
+        },
+        ctx,
+        true,
+      );
       return adminJson(403, { ok: false, msg: "Cross-origin login rejected" });
     }
     let body: { password?: unknown };
@@ -256,29 +377,105 @@ async function handleAdminRoutes(request: Request, env: WorkerEnv, url: URL): Pr
       return adminJson(400, { ok: false, msg: "Invalid JSON body" });
     }
     if (!(await verifyAdminPassword(body?.password, env))) {
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "admin",
+          level: "warn",
+          action: "admin.login",
+          method,
+          path,
+          status: 401,
+          clientIp: meta.clientIp,
+          summary: "Admin login failed: wrong password",
+          detail: { ok: false, reason: "invalid-password", ...meta },
+        },
+        ctx,
+        true,
+      );
       return adminJson(401, { ok: false, msg: "管理密码错误" });
     }
     const cookie = await issueAdminCookie(request, env);
+    recordEdgeLogInIsolate(
+      env,
+      {
+        category: "admin",
+        level: "info",
+        action: "admin.login",
+        method,
+        path,
+        status: 200,
+        clientIp: meta.clientIp,
+        summary: "Admin signed in via password",
+        detail: { ok: true, authMethod: "password", ...meta },
+      },
+      ctx,
+      true,
+    );
     return adminJson(200, { ok: true, authenticated: true }, { "set-cookie": cookie });
   }
 
   if (path === "/_admin/auth/logout") {
     if (method !== "POST") return adminJson(405, { ok: false, msg: "Method not allowed" });
+    recordEdgeLogInIsolate(
+      env,
+      {
+        category: "admin",
+        level: "info",
+        action: "admin.logout",
+        method,
+        path,
+        status: 200,
+        clientIp: meta.clientIp,
+        summary: "Admin signed out",
+        detail: { ok: true, ...meta },
+      },
+      ctx,
+      true,
+    );
     return adminJson(200, { ok: true }, { "set-cookie": clearAdminCookie(request) });
   }
 
   const auth = await checkAdminAuth(request, env);
-  if (!auth.ok) return adminJson(auth.status, { ok: false, msg: auth.msg });
+  if (!auth.ok) {
+    if (auth.status === 401 || auth.status === 403) {
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "admin",
+          level: "warn",
+          action: "admin.auth-denied",
+          method,
+          path,
+          status: auth.status,
+          clientIp: meta.clientIp,
+          summary: `${auth.status} ${auth.msg}`,
+          detail: { ok: false, reason: auth.msg, ...meta },
+        },
+        ctx,
+        true,
+      );
+    }
+    return adminJson(auth.status, { ok: false, msg: auth.msg });
+  }
   if (!env.HIRO_MANAGER) return adminJson(503, { ok: false, msg: "HiroManager DO binding missing" });
 
   const doPath = path.replace(/^\/_admin/, "/admin");
-  if (method === "GET" && (doPath === "/admin/overview" || doPath === "/admin/metrics")) {
-    await flushEdgeHitsToDo(env);
+  if (method === "GET" && (doPath === "/admin/overview" || doPath === "/admin/metrics" || doPath === "/admin/logs")) {
+    await Promise.all([flushEdgeHitsToDo(env), flushEdgeLogsToDo(env)]);
   }
   const stub = getDoStub(env);
+  const initHeaders: Record<string, string> = {
+    "content-type": "application/json",
+    "x-admin-actor": `${auth.method}:${auth.user || "admin"}`,
+    "x-admin-client-ip": meta.clientIp,
+  };
+  if (meta.country) initHeaders["x-admin-country"] = meta.country;
+  if (meta.colo) initHeaders["x-admin-colo"] = meta.colo;
+  if (meta.ray) initHeaders["x-admin-ray"] = meta.ray;
   const init: RequestInit = {
     method,
-    headers: { "content-type": "application/json" },
+    headers: initHeaders,
   };
   if (method !== "GET" && method !== "HEAD") {
     init.body = await request.text();
@@ -318,11 +515,29 @@ export async function handleFetch(
   ctx?: ExecutionContextLike | null,
   deps: HandleFetchDeps = {},
 ): Promise<Response> {
+  const startedAt = Date.now();
   const url = new URL(request.url);
   const pathname = url.pathname.replace(/\/+$/, "") || "/";
   const method = request.method.toUpperCase();
 
   if (pathname === "/" && (method === "GET" || method === "HEAD")) {
+    const meta = extractRequestMeta(request, url);
+    recordEdgeLogInIsolate(
+      env,
+      {
+        category: "edge",
+        level: "info",
+        action: "root-redirect",
+        method,
+        path: meta.requestPath,
+        status: 302,
+        clientIp: meta.clientIp,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        summary: `Redirect / → /admin${url.search}`,
+        detail: { target: `/admin${url.search}`, ...meta },
+      },
+      ctx,
+    );
     return new Response(null, {
       status: 302,
       headers: {
@@ -336,13 +551,31 @@ export async function handleFetch(
   }
 
   if (pathname === "/admin" || pathname.startsWith("/_admin/")) {
-    return handleAdminRoutes(request, env, url);
+    return handleAdminRoutes(request, env, url, ctx);
   }
 
+  const meta = extractRequestMeta(request, url);
   const globalCaches = (globalThis as { caches?: { default?: CacheLike } }).caches;
   const cache: CacheLike | null = deps.cache !== undefined ? deps.cache : (globalCaches?.default ?? null);
 
   if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    recordEdgeLogInIsolate(
+      env,
+      {
+        category: "edge",
+        level: "warn",
+        action: "method-reject",
+        method,
+        path: meta.requestPath,
+        status: 405,
+        clientIp: meta.clientIp,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        summary: `Method ${method} not allowed`,
+        detail: { reason: "Method not allowed", ...meta },
+      },
+      ctx,
+      true,
+    );
     return jsonResponse(405, { code: 405, msg: "Method not allowed" });
   }
 
@@ -357,6 +590,28 @@ export async function handleFetch(
 
   const access = checkRequestAccess(request, effectiveEnv);
   if (!access.ok) {
+    recordEdgeLogInIsolate(
+      env,
+      {
+        category: "edge",
+        level: "warn",
+        action: "origin-reject",
+        method,
+        path: meta.requestPath,
+        status: access.status,
+        clientIp: meta.clientIp,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        summary: `${access.status} ${access.msg}${meta.origin ? ` (${meta.origin})` : ""}`,
+        detail: {
+          reason: access.msg,
+          allowedOrigins: effectiveEnv.ALLOWED_ORIGINS,
+          enforceOrigin: effectiveEnv.ENFORCE_ORIGIN !== "false",
+          ...meta,
+        },
+      },
+      ctx,
+      true,
+    );
     return jsonResponse(access.status, { code: access.status, msg: access.msg }, access.origin);
   }
 
@@ -372,6 +627,23 @@ export async function handleFetch(
 
   const route = parseWrapperRoute(url, edgeMeta?.output);
   if (!route.ok) {
+    recordEdgeLogInIsolate(
+      env,
+      {
+        category: "edge",
+        level: "warn",
+        action: "route-reject",
+        method,
+        path: meta.requestPath,
+        status: route.status,
+        clientIp: meta.clientIp,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        summary: `${route.status} ${route.msg}`,
+        detail: { reason: route.msg, ...meta },
+      },
+      ctx,
+      true,
+    );
     return jsonResponse(route.status, { code: route.status, msg: route.msg }, access.origin);
   }
 
@@ -387,6 +659,46 @@ export async function handleFetch(
       if (keyFmt) extraHeaders["x-relay-key-format"] = keyFmt;
       const sourceHdr = cached.headers.get("x-relay-source");
       if (sourceHdr) extraHeaders["x-relay-source"] = sourceHdr;
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const adamId = (url.searchParams.get("adamId") || "").trim();
+      const sourceIdOnly = sourceHdr ? sourceHdr.replace(/^(?:native|relay):/, "") : "";
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "edge",
+          level: cached.status >= 500 ? "error" : cached.status >= 400 ? "warn" : "info",
+          action: route.kind,
+          method,
+          path: route.upstreamPath,
+          status: cached.status,
+          cacheState: "EDGE-HIT",
+          sourceId: sourceIdOnly,
+          region: route.region,
+          clientIp: meta.clientIp,
+          durationMs: elapsedMs,
+          summary: [
+            "EDGE-HIT",
+            route.kind,
+            adamId ? `adamId=${adamId}` : "",
+            keyFmt || route.targetKeyFormat || "",
+            sourceHdr || "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+          detail: {
+            routeKind: route.kind,
+            adamId: adamId || undefined,
+            region: route.region || undefined,
+            instance: route.instance || undefined,
+            keyFormat: keyFmt || route.targetKeyFormat || undefined,
+            cachedSource: sourceHdr || undefined,
+            cacheEpoch: edgeMeta?.cacheEpoch,
+            responseBytes: bodyText ? bodyText.length : 0,
+            ...meta,
+          },
+        },
+        ctx,
+      );
       return buildClientResponse({
         status: cached.status,
         contentType: cached.headers.get("content-type"),
@@ -404,10 +716,6 @@ export async function handleFetch(
   }
 
   const stub = getDoStub(env);
-  const clientIP =
-    request.headers.get("cf-connecting-ip") ||
-    request.headers.get("x-forwarded-for")?.split(",")[0] ||
-    "";
   const doResponse = await stub.fetch("https://hiro-manager.internal/relay", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -418,8 +726,21 @@ export async function handleFetch(
       targetKeyFormat: route.targetKeyFormat || "",
       region: route.region || "",
       instance: route.instance || "",
-      clientKey: normalizeClientKey(clientIP),
+      clientKey: meta.clientKey,
       quotaExempt: route.quotaExempt,
+      requestMeta: {
+        clientIp: meta.clientIp,
+        clientKey: meta.clientKey,
+        country: meta.country,
+        colo: meta.colo,
+        asn: meta.asn,
+        ray: meta.ray,
+        origin: meta.origin,
+        fetchSite: meta.fetchSite,
+        userAgent: meta.userAgent,
+        method: meta.method,
+        requestPath: meta.requestPath,
+      },
     }),
   });
 

@@ -141,6 +141,7 @@ export interface SelectCandidateOptions {
 export interface CandidatePick {
   source: UnifiedSource;
   isPeer: boolean;
+  reason?: string;
 }
 
 export function extractResourceKey(routeKind: WrapperRouteKind, upstreamPath: string): string {
@@ -639,7 +640,7 @@ export class EafpPoolTracker {
 
     if (opts.instance) {
       const exact = enabled.find((s) => s.id === opts.instance);
-      return exact ? { source: exact, isPeer: false } : null;
+      return exact ? { source: exact, isPeer: false, reason: "pinned" } : null;
     }
 
     // Preserve default-first canonical order as baseline.
@@ -671,24 +672,31 @@ export class EafpPoolTracker {
       return false;
     };
 
-    const rankPool = (pool: UnifiedSource[], strategy: RoutingStrategy, allowAffinity = true): UnifiedSource | null => {
+    const rankPool = (
+      pool: UnifiedSource[],
+      strategy: RoutingStrategy,
+      allowAffinity = true,
+    ): { source: UnifiedSource; reason: string } | null => {
       if (allowAffinity && opts.affinityKey) {
         const preferredId = this.getAffinity(opts.affinityKey, opts.now);
         if (preferredId) {
           const pref = pool.find(
             (s) => s.id === preferredId && !this.isCoolingDown(s.id, opts.now) && !isResourceDenied(s),
           );
-          if (pref) return pref;
+          if (pref) return { source: pref, reason: "affinity" };
         }
       }
-      return this.rankBest(pool, strategy, opts.now);
+      const best = this.rankBest(pool, strategy, opts.now);
+      return best ? { source: best, reason: strategy === "failover" ? "failover" : "swrr" } : null;
     };
 
     if (!opts.region) {
       const eligible = ordered.filter((s) => !isResourceDenied(s));
       const pool = eligible.length > 0 ? eligible : ordered;
       const chosen = rankPool(pool, opts.strategy, eligible.length > 0);
-      return chosen ? { source: chosen, isPeer: false } : null;
+      return chosen
+        ? { source: chosen.source, isPeer: false, reason: eligible.length > 0 ? chosen.reason : "fallback" }
+        : null;
     }
 
     const primaryExact = ordered.filter((s) => s.regions.includes(opts.region));
@@ -715,7 +723,13 @@ export class EafpPoolTracker {
         const fresh = bucket.filter((s) => !isResourceDenied(s));
         const pool = fresh.length > 0 ? fresh : bucket;
         const chosen = rankPool(pool, opts.strategy, fresh.length > 0);
-        if (chosen) return { source: chosen, isPeer: isPeerId(chosen.id) };
+        if (chosen) {
+          return {
+            source: chosen.source,
+            isPeer: isPeerId(chosen.source.id),
+            reason: fresh.length > 0 ? chosen.reason : "fallback",
+          };
+        }
       }
       return null;
     }
@@ -726,7 +740,7 @@ export class EafpPoolTracker {
       const freshPrimary = primaryAll.filter((s) => !isResourceDenied(s));
       const pool = freshPrimary.length > 0 ? freshPrimary : primaryAll;
       const chosen = rankPool(pool, "round-robin", freshPrimary.length > 0);
-      if (chosen) return { source: chosen, isPeer: false };
+      if (chosen) return { source: chosen.source, isPeer: false, reason: "primary-jump" };
     }
 
     // 2. Normal EAFP: balance equally across non-denied primary sources AND non-denied, non-suspended peers
@@ -739,16 +753,22 @@ export class EafpPoolTracker {
 
     if (eafpEligible.length > 0) {
       const chosen = rankPool(eafpEligible, "round-robin", true);
-      if (chosen) return { source: chosen, isPeer: isPeerId(chosen.id) };
+      if (chosen) {
+        return {
+          source: chosen.source,
+          isPeer: isPeerId(chosen.source.id),
+          reason: chosen.reason,
+        };
+      }
     }
 
     // 3. Fallback if all peers were blind-suspended or resource-denied: try remaining primary first, then any remaining.
     if (primaryAll.length > 0) {
       const chosen = this.rankBest(primaryAll, "round-robin", opts.now);
-      if (chosen) return { source: chosen, isPeer: false };
+      if (chosen) return { source: chosen, isPeer: false, reason: "primary-fallback" };
     }
     const fallback = this.rankBest(ordered, "round-robin", opts.now);
-    return fallback ? { source: fallback, isPeer: isPeerId(fallback.id) } : null;
+    return fallback ? { source: fallback, isPeer: isPeerId(fallback.id), reason: "fallback" } : null;
   }
 
   private rankBest(candidates: UnifiedSource[], strategy: RoutingStrategy, now: number): UnifiedSource | null {
