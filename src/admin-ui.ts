@@ -340,8 +340,9 @@ export function renderAdminHtml({
     color: var(--on-primary-container);
   }
   @media (max-width: 560px) {
-    .bottom-dock { bottom: 14px; padding: 5px; gap: 2px; max-width: calc(100vw - 24px); }
-    .dock-btn { height: 40px; padding: 0 13px; gap: 6px; font-size: 12.5px; }
+    .bottom-dock { bottom: 14px; padding: 5px; gap: 2px; max-width: calc(100vw - 20px); overflow-x: auto; scrollbar-width: none; }
+    .bottom-dock::-webkit-scrollbar { display: none; }
+    .dock-btn { height: 40px; padding: 0 11px; gap: 5px; font-size: 12px; }
   }
 
   /* ── Main Shell (Extra Bottom Clearance for Floating Dock) ── */
@@ -1240,6 +1241,330 @@ export function renderAdminHtml({
   .jn { color: var(--warn); }
   .jb { color: var(--primary); }
 
+  /* ── Detailed Event Logs Tab ── */
+  .logs-toolbar {
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .logs-filter-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .logs-pills-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .logs-search-row {
+    display: grid;
+    grid-template-columns: minmax(200px, 1.8fr) repeat(3, minmax(128px, 0.8fr));
+    gap: 10px;
+  }
+  .logs-search-row input,
+  .logs-search-row select {
+    height: 38px;
+    font-size: 13px;
+    border-radius: var(--r-pill);
+    padding-left: 15px;
+  }
+  @media (max-width: 820px) {
+    .logs-search-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .logs-search-row .logs-search-input { grid-column: 1 / -1; }
+    .logs-search-row select { padding-left: 11px; padding-right: 26px; font-size: 12px; background-position: right 9px center; }
+  }
+
+  .logs-live-btn.active {
+    background: var(--ok-container);
+    color: var(--on-ok-container);
+  }
+  .live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.45;
+  }
+  .logs-live-btn.active .live-dot {
+    opacity: 1;
+    animation: livePulse 1.8s ease-in-out infinite;
+  }
+  @keyframes livePulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.8); }
+  }
+
+  .log-list-card {
+    background: var(--surface);
+    border-radius: var(--r-card);
+    corner-shape: superellipse(1.55);
+    box-shadow: var(--shadow-soft);
+    overflow: hidden;
+  }
+  .log-entry {
+    border-top: 1px solid var(--outline-soft);
+  }
+  .log-entry:first-child { border-top: 0; }
+  .log-row-btn {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    padding: 12px 20px;
+    display: grid;
+    grid-template-columns: 10px 116px 44px 146px minmax(0, 1fr) auto 60px 16px;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    transition: background 0.14s var(--ease);
+  }
+  .log-row-btn:hover { background: var(--surface-low); }
+  .log-entry.expanded .log-row-btn { background: var(--surface-low); }
+
+  .log-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok);
+    justify-self: center;
+  }
+  .log-dot.warn { background: var(--warn); }
+  .log-dot.error { background: var(--err); }
+
+  .log-ts {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-muted);
+    white-space: nowrap;
+  }
+  .log-status {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .log-status.ok { color: var(--ok); }
+  .log-status.warn { color: var(--warn); }
+  .log-status.err { color: var(--err); }
+  .log-status.muted { color: var(--fg-muted); }
+
+  .log-kind {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--fg-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .log-kind-cat {
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .log-kind-cat.cat-edge { color: var(--emerald); }
+  .log-kind-cat.cat-relay { color: var(--primary); }
+  .log-kind-cat.cat-probe { color: var(--info); }
+  .log-kind-cat.cat-admin { color: var(--warn); }
+
+  .log-summary-cell {
+    min-width: 0;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    overflow: hidden;
+  }
+  .log-summary-main {
+    font-size: 13px;
+    color: var(--fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .log-summary-sub {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 2;
+  }
+
+  .log-tags {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    justify-self: end;
+    white-space: nowrap;
+  }
+  .log-cache-txt {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--fg-secondary);
+  }
+  .log-cache-txt.edge { color: var(--emerald); }
+  .log-cache-txt.do { color: var(--primary); }
+  .log-cache-txt.failover { color: var(--warn); }
+
+  .log-dur {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-secondary);
+    text-align: right;
+    white-space: nowrap;
+  }
+  .log-chev {
+    color: var(--fg-muted);
+    display: inline-flex;
+    transition: transform 0.2s var(--ease);
+  }
+  .log-entry.expanded .log-chev { transform: rotate(90deg); color: var(--fg); }
+
+  @media (max-width: 900px) {
+    .log-row-btn {
+      grid-template-columns: 10px auto auto minmax(0, 1fr) auto 14px;
+      grid-template-rows: auto auto;
+      padding: 12px 16px;
+      gap: 4px 8px;
+    }
+    .log-dot { grid-column: 1; grid-row: 1; }
+    .log-ts { grid-column: 2; grid-row: 1; font-size: 11.5px; }
+    .log-status { grid-column: 3; grid-row: 1; font-size: 12px; }
+    .log-kind { grid-column: 4; grid-row: 1; display: block; font-size: 11.5px; }
+    .log-dur { grid-column: 5; grid-row: 1; font-size: 11.5px; }
+    .log-chev { grid-column: 6; grid-row: 1 / span 2; }
+    .log-summary-cell { grid-column: 2 / 6; grid-row: 2; }
+    .log-summary-sub, .log-tags { display: none; }
+  }
+
+  .log-tray {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transition: grid-template-rows 0.22s var(--ease), opacity 0.18s var(--ease);
+  }
+  .log-entry.expanded .log-tray {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+  .log-tray-inner { overflow: hidden; }
+  .log-detail-body {
+    padding: 4px 20px 18px 38px;
+    background: var(--surface-low);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  @media (max-width: 720px) {
+    .log-detail-body { padding: 4px 16px 16px; }
+  }
+
+  .log-meta-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px 20px;
+    padding-top: 10px;
+    border-top: 1px solid var(--outline-soft);
+  }
+  .log-meta-wide { grid-column: span 2; }
+  @media (max-width: 720px) {
+    .log-meta-grid { grid-template-columns: 1fr; gap: 10px; }
+    .log-meta-wide { grid-column: span 1; }
+  }
+  .log-kv-k {
+    font-size: 11px;
+    color: var(--fg-muted);
+    margin-bottom: 2px;
+  }
+  .log-kv-v {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg);
+    overflow-wrap: anywhere;
+    word-break: normal;
+  }
+
+  .trace-block {
+    border-top: 1px solid var(--outline-soft);
+    padding-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .trace-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .trace-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fg-secondary);
+  }
+  .trace-step {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1.2fr) 92px 58px minmax(0, 1fr) 64px;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    padding: 6px 0;
+    border-top: 1px solid var(--outline-soft);
+  }
+  .trace-step:first-of-type { border-top: 0; padding-top: 2px; }
+  .trace-step-idx { color: var(--fg-muted); font-weight: 600; }
+  .trace-step-src { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .trace-step-pick { color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .trace-step-msg { color: var(--fg-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .trace-step-lat { text-align: right; color: var(--fg-secondary); }
+  @media (max-width: 760px) {
+    .trace-step { grid-template-columns: 24px 1fr 48px 56px; }
+    .trace-step-pick, .trace-step-msg { display: none; }
+  }
+
+  .log-json-box {
+    background: var(--surface);
+    border-radius: var(--r-field);
+    corner-shape: superellipse(1.5);
+    overflow: hidden;
+  }
+  .log-json-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--outline-soft);
+  }
+  .log-json-pre {
+    margin: 0;
+    padding: 12px 14px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.52;
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 340px;
+    overflow: auto;
+  }
+  .logs-foot {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 0;
+  }
+
   .hidden { display: none !important; }
 </style>
 </head>
@@ -1668,7 +1993,82 @@ export function renderAdminHtml({
       </section>
     </div>
 
-    <!-- Tab 4: Access Control, Global Rate Limits & Cache -->
+    <!-- Tab 4: Detailed Event Logs (144h DO SQLite) -->
+    <div id="tab-logs" class="stack hidden">
+      <section class="section-block">
+        <div class="section-header">
+          <div class="section-header-left">
+            <h2 class="section-title" data-i18n="logsTitle">Event Logs</h2>
+            <span id="logsStatsStatus" class="inline-status">144h</span>
+          </div>
+          <div class="btn-row">
+            <button id="logsLiveBtn" class="btn btn-tonal btn-sm logs-live-btn" style="min-width:86px" type="button">
+              <span class="live-dot" aria-hidden="true"></span>
+              <span id="logsLiveLabel" data-i18n="logsLiveOff">Live 5s</span>
+            </button>
+            <button id="logsRefreshBtn" class="btn btn-tonal btn-sm" type="button" data-i18n="logsRefresh">Refresh</button>
+            <button id="logsExportBtn" class="btn btn-tonal btn-sm" type="button" data-i18n="logsExport">Export</button>
+            <button id="logsClearBtn" class="btn btn-danger-ghost btn-sm" style="min-width:74px" type="button" data-i18n="logsClear">Clear</button>
+          </div>
+        </div>
+
+        <div class="surface-card logs-toolbar">
+          <div class="logs-filter-row">
+            <div class="logs-pills-group">
+              <div id="logCatPills" class="range-pills" role="tablist" data-i18n-aria="logsCatAria" aria-label="Log category">
+                <button class="range-btn active" data-lcat="" type="button" data-i18n="logsCatAll">All</button>
+                <button class="range-btn" data-lcat="relay" type="button" data-i18n="logsCatRelay">Relay</button>
+                <button class="range-btn" data-lcat="edge" type="button" data-i18n="logsCatEdge">Edge</button>
+                <button class="range-btn" data-lcat="probe" type="button" data-i18n="logsCatProbe">Probe</button>
+                <button class="range-btn" data-lcat="admin" type="button" data-i18n="logsCatAdmin">Admin</button>
+              </div>
+              <div id="logLevelPills" class="range-pills" role="tablist" data-i18n-aria="logsLevelAria" aria-label="Log severity">
+                <button class="range-btn active" data-llevel="" type="button" data-i18n="logsLevelAll">All</button>
+                <button class="range-btn" data-llevel="warn+" type="button" data-i18n="logsLevelWarn">Warn+</button>
+                <button class="range-btn" data-llevel="error" type="button" data-i18n="logsLevelErr">Error</button>
+              </div>
+            </div>
+            <div id="logHoursPills" class="range-pills" role="tablist" data-i18n-aria="logsWindowAria" aria-label="Log window">
+              <button class="range-btn" data-lhours="1" type="button">1h</button>
+              <button class="range-btn" data-lhours="24" type="button">24h</button>
+              <button class="range-btn" data-lhours="72" type="button">72h</button>
+              <button class="range-btn active" data-lhours="144" type="button">144h</button>
+            </div>
+          </div>
+
+          <div class="logs-search-row">
+            <input id="logSearchInput" class="mono-input logs-search-input" type="text" data-i18n-placeholder="logsSearchPh" placeholder="Search adamId, IP, path, source, error, CF-Ray..." />
+            <select id="logCacheFilter" data-i18n-aria="logsCacheAria" aria-label="Cache state">
+              <option value="" data-i18n="logsCacheAll">All cache states</option>
+              <option value="EDGE-HIT">EDGE-HIT</option>
+              <option value="DO-HIT">DO-HIT</option>
+              <option value="COALESCED">COALESCED</option>
+              <option value="MISS">MISS</option>
+            </select>
+            <select id="logStatusFilter" data-i18n-aria="logsStatusAria" aria-label="Status filter">
+              <option value="" data-i18n="logsStatusAll">All statuses</option>
+              <option value="2xx">2xx OK</option>
+              <option value="4xx">4xx Client</option>
+              <option value="403">403 Origin</option>
+              <option value="404">404 Not Found</option>
+              <option value="429">429 Rate Limit</option>
+              <option value="5xx">5xx Server</option>
+              <option value="failover" data-i18n="logsStatusFailover">EAFP Failover</option>
+            </select>
+            <select id="logSourceFilter" data-i18n-aria="logsSourceAria" aria-label="Source filter">
+              <option value="" data-i18n="logsSourceAll">All sources</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="logsContainer"></div>
+        <div id="logsFoot" class="logs-foot hidden">
+          <button id="logsMoreBtn" class="btn btn-tonal btn-sm" type="button" data-i18n="logsLoadMore">Load older logs</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- Tab 5: Access Control, Global Rate Limits & Cache -->
     <div id="tab-policy" class="stack hidden">
       <form id="policyForm" class="section-block">
         <div class="section-header">
@@ -1774,6 +2174,10 @@ export function renderAdminHtml({
   <button class="dock-btn" data-tab="output" role="tab" aria-selected="false" type="button">
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
     <span data-i18n="navOutput">Inspector</span>
+  </button>
+  <button class="dock-btn" data-tab="logs" role="tab" aria-selected="false" type="button">
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+    <span data-i18n="navLogs">Logs</span>
   </button>
   <button class="dock-btn" data-tab="policy" role="tab" aria-selected="false" type="button">
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
@@ -2028,7 +2432,52 @@ const I18N = {
     navOverview: "Overview",
     navSources: "Sources",
     navOutput: "Inspector",
+    navLogs: "Logs",
     navPolicy: "Policy",
+    logsTitle: "Event Logs",
+    logsLiveOff: "Live 5s",
+    logsLiveOn: "Live On",
+    logsRefresh: "Refresh",
+    logsExport: "Export",
+    logsClear: "Clear",
+    logsClearConfirm: "Confirm",
+    logsCatAria: "Log category",
+    logsCatAll: "All",
+    logsCatRelay: "Relay",
+    logsCatEdge: "Edge",
+    logsCatProbe: "Probe",
+    logsCatAdmin: "Admin",
+    logsLevelAria: "Log severity",
+    logsLevelAll: "All",
+    logsLevelWarn: "Warn+",
+    logsLevelErr: "Error",
+    logsWindowAria: "Log window",
+    logsSearchPh: "Search adamId, IP, path, source, error, CF-Ray...",
+    logsCacheAria: "Cache state",
+    logsCacheAll: "All cache states",
+    logsStatusAria: "Status filter",
+    logsStatusAll: "All statuses",
+    logsStatusFailover: "EAFP Failover",
+    logsSourceAria: "Source filter",
+    logsSourceAll: "All sources",
+    logsLoadMore: "Load older logs",
+    logsLoading: "Loading logs",
+    logsStatsLine: "{hours}h · {window} events · {bytes} · {warn} warn · {err} err",
+    logsEmptyTitle: "No matching log entries",
+    logsEmptyDesc: "Adjust filters or send traffic to populate detailed traces.",
+    logsClearedMsg: "Cleared {n} log entries",
+    logsExportedMsg: "Exported {n} log entries",
+    logsMetaTime: "Timestamp",
+    logsMetaClient: "Client & Geo",
+    logsMetaOrigin: "Origin & Fetch",
+    logsMetaTrace: "Trace & Cache",
+    logsMetaPath: "Request",
+    logsMetaActor: "Admin Actor",
+    logsTraceTitle: "EAFP Attempt Chain ({n})",
+    logsCatalogStep: "Catalog Probe",
+    logsRawDetail: "Full Event Payload",
+    logsCopyDetail: "Copy JSON",
+    logsCopiedDetail: "Copied",
     networkErr: "Network request failed",
     rollbackErr: "Action failed and was rolled back",
   },
@@ -2277,7 +2726,52 @@ const I18N = {
     navOverview: "总览",
     navSources: "源池",
     navOutput: "自测",
+    navLogs: "日志",
     navPolicy: "策略",
+    logsTitle: "详细事件日志",
+    logsLiveOff: "实时 5s",
+    logsLiveOn: "实时监控中",
+    logsRefresh: "刷新",
+    logsExport: "导出",
+    logsClear: "清空",
+    logsClearConfirm: "确认清空",
+    logsCatAria: "日志分类",
+    logsCatAll: "全部",
+    logsCatRelay: "回源/DO",
+    logsCatEdge: "边缘",
+    logsCatProbe: "自测",
+    logsCatAdmin: "审计",
+    logsLevelAria: "日志级别",
+    logsLevelAll: "全部",
+    logsLevelWarn: "警告+",
+    logsLevelErr: "错误",
+    logsWindowAria: "时间窗口",
+    logsSearchPh: "搜索 adamId、IP、路径、源名、报错、CF-Ray...",
+    logsCacheAria: "缓存状态",
+    logsCacheAll: "全部缓存态",
+    logsStatusAria: "状态筛选",
+    logsStatusAll: "全部状态",
+    logsStatusFailover: "EAFP 故障转移",
+    logsSourceAria: "源筛选",
+    logsSourceAll: "全部账号源",
+    logsLoadMore: "加载更早日志",
+    logsLoading: "正在读取日志",
+    logsStatsLine: "{hours}h · {window} 条 · {bytes} · {warn} 警告 · {err} 错误",
+    logsEmptyTitle: "暂无匹配日志",
+    logsEmptyDesc: "放宽筛选条件或产生请求后即可在此查看全链路明细。",
+    logsClearedMsg: "已清空 {n} 条日志",
+    logsExportedMsg: "已导出 {n} 条日志 JSON",
+    logsMetaTime: "时间",
+    logsMetaClient: "客户端与地域",
+    logsMetaOrigin: "来源与请求头",
+    logsMetaTrace: "链路与缓存",
+    logsMetaPath: "请求路径",
+    logsMetaActor: "操作者",
+    logsTraceTitle: "EAFP 调度尝试链 ({n} 次)",
+    logsCatalogStep: "曲库探测",
+    logsRawDetail: "完整明细载荷",
+    logsCopyDetail: "复制 JSON",
+    logsCopiedDetail: "已复制",
     networkErr: "网络请求失败",
     rollbackErr: "操作失败，已回滚",
   },
@@ -2311,6 +2805,27 @@ const state = {
   confirmDelete: { id: "", timer: 0 },
   statusTimers: new Map(),
   chartPoints: [],
+  logs: {
+    items: [],
+    stats: null,
+    hasMore: false,
+    nextBeforeId: null,
+    loading: false,
+    loaded: false,
+    category: "",
+    level: "",
+    hours: 144,
+    cache: "",
+    status: "",
+    source: "",
+    q: "",
+    expandedIds: new Set(),
+    live: false,
+    liveTimer: 0,
+    searchTimer: 0,
+    confirmClearArmed: false,
+    confirmClearTimer: 0,
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -2387,6 +2902,11 @@ function setLang(next, { persist = true } = {}) {
       }
     }
   }
+  if (state.logs.loaded) {
+    renderLogsStats();
+    renderLogsList();
+  }
+  updateLogsLiveButton();
 }
 
 function initLang() {
@@ -2599,9 +3119,15 @@ function switchTab(tab) {
     b.classList.toggle("active", active);
     b.setAttribute("aria-selected", active ? "true" : "false");
   });
-  ["overview", "sources", "output", "policy"].forEach((t) => {
+  ["overview", "sources", "output", "logs", "policy"].forEach((t) => {
     $("tab-" + t).classList.toggle("hidden", t !== tab);
   });
+  if (tab === "logs") {
+    loadLogs({ append: false, silent: state.logs.loaded });
+    if (state.logs.live) scheduleLogsLive();
+  } else {
+    clearLogsLiveTimer();
+  }
 }
 
 function closeAllDrawers() {
@@ -2924,6 +3450,20 @@ function renderOverview(ov, opts = {}) {
   if ($("probeInstance").innerHTML !== optHtml) {
     $("probeInstance").innerHTML = optHtml;
     if (sources.some((s) => s.id === prevInst)) $("probeInstance").value = prevInst;
+  }
+
+  const logSrcEl = $("logSourceFilter");
+  if (logSrcEl) {
+    const prevLogSrc = logSrcEl.value;
+    const logOptHtml = '<option value="">' + escapeHtml(t("logsSourceAll")) + "</option>" +
+      sources.map((s) => {
+        const label = (s.kind === "native" ? t("probeNativePrefix") : t("probeRelayPrefix")) + s.name;
+        return '<option value="' + escapeHtml(s.id) + '">' + escapeHtml(label) + "</option>";
+      }).join("");
+    if (logSrcEl.innerHTML !== logOptHtml) {
+      logSrcEl.innerHTML = logOptHtml;
+      if (sources.some((s) => s.id === prevLogSrc)) logSrcEl.value = prevLogSrc;
+    }
   }
 
   if (!opts.skipPolicyInputs) {
@@ -3549,6 +4089,343 @@ async function runProbe() {
   }
 }
 
+/* ── Detailed Event Logs ── */
+function pad2(n) {
+  return n < 10 ? "0" + n : String(n);
+}
+
+function fmtLogTimeShort(ts) {
+  const d = new Date(ts || 0);
+  if (Number.isNaN(d.getTime())) return "-";
+  return pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+    pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+}
+
+function fmtLogTimeFull(ts) {
+  const d = new Date(ts || 0);
+  if (Number.isNaN(d.getTime())) return "-";
+  const ms = String(d.getMilliseconds()).padStart(3, "0");
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+    pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds()) + "." + ms;
+}
+
+function clearLogsLiveTimer() {
+  if (state.logs.liveTimer) {
+    clearInterval(state.logs.liveTimer);
+    state.logs.liveTimer = 0;
+  }
+}
+
+function scheduleLogsLive() {
+  clearLogsLiveTimer();
+  if (!state.logs.live || state.activeTab !== "logs") return;
+  state.logs.liveTimer = setInterval(() => {
+    if (state.activeTab === "logs" && !document.hidden) {
+      loadLogs({ append: false, silent: true });
+    }
+  }, 5000);
+}
+
+function updateLogsLiveButton() {
+  const btn = $("logsLiveBtn");
+  const lbl = $("logsLiveLabel");
+  if (!btn || !lbl) return;
+  btn.classList.toggle("active", state.logs.live);
+  lbl.textContent = state.logs.live ? t("logsLiveOn") : t("logsLiveOff");
+}
+
+function resetLogsClearConfirm() {
+  if (state.logs.confirmClearTimer) {
+    clearTimeout(state.logs.confirmClearTimer);
+    state.logs.confirmClearTimer = 0;
+  }
+  state.logs.confirmClearArmed = false;
+  const btn = $("logsClearBtn");
+  if (btn) {
+    btn.textContent = t("logsClear");
+    btn.classList.remove("btn-danger-confirm");
+    btn.classList.add("btn-danger-ghost");
+  }
+}
+
+function buildLogsQueryString(beforeId) {
+  const sp = new URLSearchParams();
+  sp.set("hours", String(state.logs.hours || 144));
+  sp.set("limit", "60");
+  if (state.logs.category) sp.set("category", state.logs.category);
+  if (state.logs.level) sp.set("level", state.logs.level);
+  if (state.logs.cache) sp.set("cache", state.logs.cache);
+  if (state.logs.status) sp.set("status", state.logs.status);
+  if (state.logs.source) sp.set("source", state.logs.source);
+  if (state.logs.q) sp.set("q", state.logs.q);
+  if (beforeId) sp.set("beforeId", String(beforeId));
+  return sp.toString();
+}
+
+function renderLogsStats() {
+  const st = state.logs.stats;
+  if (!st) {
+    $("logsStatsStatus").textContent = (state.logs.hours || 144) + "h";
+    return;
+  }
+  $("logsStatsStatus").textContent = t("logsStatsLine", {
+    hours: state.logs.hours || st.retentionHours || 144,
+    window: fmtNum(st.windowRows),
+    bytes: fmtBytes(st.approxBytes),
+    warn: fmtNum(st.byLevel?.warn || 0),
+    err: fmtNum(st.byLevel?.error || 0),
+  });
+  $("logsStatsStatus").className = "inline-status";
+}
+
+function statusClassForLog(rec) {
+  if (rec.status >= 500 || rec.level === "error") return "err";
+  if (rec.status >= 400 || rec.level === "warn") return "warn";
+  if (rec.status >= 200 && rec.status < 400) return "ok";
+  return "muted";
+}
+
+function renderLogDetailHtml(rec) {
+  const d = rec.detail || {};
+  const metaItems = [];
+  metaItems.push({ k: t("logsMetaTime"), v: fmtLogTimeFull(rec.ts) + " (" + new Date(rec.ts).toISOString() + ")" });
+
+  const reqLine = [rec.method, rec.path].filter(Boolean).join(" ");
+  if (reqLine) metaItems.push({ k: t("logsMetaPath"), v: reqLine });
+
+  const geo = [d.country, d.colo, d.asn ? "AS" + d.asn : ""].filter(Boolean).join(" / ");
+  const ipLine = [rec.clientIp || d.clientIp, d.clientKey && d.clientKey !== rec.clientIp ? "(" + d.clientKey + ")" : "", geo]
+    .filter(Boolean)
+    .join(" · ");
+  if (ipLine) metaItems.push({ k: t("logsMetaClient"), v: ipLine });
+
+  if (d.actor) {
+    metaItems.push({ k: t("logsMetaActor"), v: String(d.actor) });
+  }
+
+  const originLine = [d.origin, d.fetchSite, d.userAgent].filter(Boolean).join(" · ");
+  if (originLine) metaItems.push({ k: t("logsMetaOrigin"), v: originLine, wide: originLine.length > 64 });
+
+  const traceParts = [
+    rec.cacheState || "",
+    d.keyFormat ? "fmt=" + d.keyFormat : "",
+    d.routingStrategy ? "strat=" + d.routingStrategy : "",
+    d.cacheEpoch ? "epoch=#" + d.cacheEpoch : "",
+    typeof d.l2RemainingSec === "number" ? "L2 rem=" + d.l2RemainingSec + "s" : "",
+    typeof d.l2TtlSec === "number" && d.l2TtlSec > 0 ? "L2 ttl=" + d.l2TtlSec + "s" : "",
+    typeof d.responseBytes === "number" ? fmtBytes(d.responseBytes) : "",
+    d.ray ? "ray=" + d.ray : "",
+  ].filter(Boolean);
+  if (traceParts.length) metaItems.push({ k: t("logsMetaTrace"), v: traceParts.join(" · ") });
+
+  let traceHtml = "";
+  const attempts = Array.isArray(d.attempts) ? d.attempts : [];
+  const cp = d.catalogProbe && d.catalogProbe.probed ? d.catalogProbe : null;
+  if (attempts.length > 0 || cp) {
+    const steps = attempts.map((a) => {
+      const aCls = a.status >= 500 ? "err" : a.status >= 400 ? "warn" : "ok";
+      const regText = Array.isArray(a.sourceRegions) && a.sourceRegions.length ? a.sourceRegions.join(",").toUpperCase() : "";
+      const srcLabel = (a.sourceName || a.sourceId) + (regText ? " [" + regText + "]" : "") + (a.isPeer ? " · peer" : "");
+      const msgParts = [
+        a.outcome || "",
+        a.reason || "",
+        a.waitedPlaybackSlotMs ? "wait " + a.waitedPlaybackSlotMs + "ms" : "",
+      ].filter(Boolean);
+      return '<div class="trace-step">' +
+        '<span class="trace-step-idx">#' + escapeHtml(a.attempt) + "</span>" +
+        '<span class="trace-step-src" title="' + escapeHtml(srcLabel) + '">' + escapeHtml(srcLabel) + "</span>" +
+        '<span class="trace-step-pick">' + escapeHtml(a.pickReason || "-") + "</span>" +
+        '<span class="log-status ' + aCls + '">HTTP ' + escapeHtml(a.status) + "</span>" +
+        '<span class="trace-step-msg" title="' + escapeHtml(msgParts.join(" · ")) + '">' + escapeHtml(msgParts.join(" · ") || "ok") + "</span>" +
+        '<span class="trace-step-lat">' + escapeHtml(a.latencyMs ?? 0) + " ms</span>" +
+      "</div>";
+    });
+    if (cp) {
+      const probed = Array.isArray(cp.probedRegions) ? cp.probedRegions.join(",").toUpperCase() : "";
+      const matched = Array.isArray(cp.matchedRegions) && cp.matchedRegions.length
+        ? cp.matchedRegions.join(",").toUpperCase()
+        : "none";
+      steps.push(
+        '<div class="trace-step">' +
+          '<span class="trace-step-idx">CP</span>' +
+          '<span class="trace-step-src">' + escapeHtml(t("logsCatalogStep")) + "</span>" +
+          '<span class="trace-step-pick">' + escapeHtml(cp.needLyrics ? "lyrics" : "catalog") + "</span>" +
+          '<span class="log-status ' + (cp.ok ? "ok" : "warn") + '">' + (cp.ok ? "OK" : "ERR") + "</span>" +
+          '<span class="trace-step-msg">' + escapeHtml("[" + probed + "] → [" + matched + "]") + "</span>" +
+          '<span class="trace-step-lat">' + escapeHtml(cp.latencyMs ?? 0) + " ms</span>" +
+        "</div>",
+      );
+    }
+    traceHtml =
+      '<div class="trace-block">' +
+        '<div class="trace-head"><span class="trace-title">' + escapeHtml(t("logsTraceTitle", { n: attempts.length })) + "</span></div>" +
+        steps.join("") +
+      "</div>";
+  }
+
+  return (
+    '<div class="log-detail-body">' +
+      '<div class="log-meta-grid">' +
+        metaItems.map((m) =>
+          '<div' + (m.wide ? ' class="log-meta-wide"' : "") + '><div class="log-kv-k">' + escapeHtml(m.k) + '</div><div class="log-kv-v">' + escapeHtml(m.v) + "</div></div>",
+        ).join("") +
+      "</div>" +
+      traceHtml +
+      '<div class="log-json-box">' +
+        '<div class="log-json-head">' +
+          '<span class="trace-title">' + escapeHtml(t("logsRawDetail")) + "</span>" +
+          '<button class="btn btn-ghost btn-xs" type="button" data-copy-log="' + escapeHtml(rec.id) + '">' + escapeHtml(t("logsCopyDetail")) + "</button>" +
+        "</div>" +
+        '<pre class="log-json-pre">' + highlightJson(d) + "</pre>" +
+      "</div>" +
+    "</div>"
+  );
+}
+
+function renderLogsList() {
+  const container = $("logsContainer");
+  const foot = $("logsFoot");
+  const items = state.logs.items || [];
+
+  if (!items.length) {
+    container.innerHTML =
+      '<div class="empty-state">' +
+        '<p class="empty-title">' + escapeHtml(t("logsEmptyTitle")) + "</p>" +
+        '<p class="empty-desc">' + escapeHtml(t("logsEmptyDesc")) + "</p>" +
+      "</div>";
+    foot.classList.add("hidden");
+    return;
+  }
+
+  const rowsHtml = items.map((rec) => {
+    const expanded = state.logs.expandedIds.has(rec.id);
+    const stCls = statusClassForLog(rec);
+    const stText = rec.status > 0 ? String(rec.status) : "-";
+    const dotCls = rec.level === "error" ? "log-dot error" : rec.level === "warn" ? "log-dot warn" : "log-dot";
+    const catCls = "log-kind-cat cat-" + rec.category;
+    const isFailover = Boolean(rec.detail?.failover);
+    const cacheCls = rec.cacheState === "EDGE-HIT"
+      ? "log-cache-txt edge"
+      : rec.cacheState === "DO-HIT" || rec.cacheState === "COALESCED"
+        ? "log-cache-txt do"
+        : isFailover
+          ? "log-cache-txt failover"
+          : "log-cache-txt";
+    const tagText = isFailover
+      ? "FAILOVER×" + (rec.detail?.attemptsCount || 2)
+      : (rec.cacheState || (rec.region ? rec.region.toUpperCase() : ""));
+    const durText = rec.durationMs !== null && rec.durationMs !== undefined ? rec.durationMs + " ms" : "—";
+    const subText = rec.path && rec.path !== rec.summary ? rec.path : (rec.clientIp && rec.clientIp !== "unknown" ? rec.clientIp : "");
+    const displayAction = rec.category === "admin" && rec.action.startsWith("admin.")
+      ? rec.action.slice(6)
+      : rec.action;
+
+    return (
+      '<div class="log-entry' + (expanded ? " expanded" : "") + '" data-log-id="' + rec.id + '">' +
+        '<button class="log-row-btn" type="button" data-toggle-log="' + rec.id + '" aria-expanded="' + (expanded ? "true" : "false") + '">' +
+          '<span class="' + dotCls + '" aria-hidden="true"></span>' +
+          '<span class="log-ts">' + escapeHtml(fmtLogTimeShort(rec.ts)) + "</span>" +
+          '<span class="log-status ' + stCls + '">' + escapeHtml(stText) + "</span>" +
+          '<span class="log-kind"><span class="' + catCls + '">' + escapeHtml(rec.category) + "</span> · " + escapeHtml(displayAction) + "</span>" +
+          '<span class="log-summary-cell">' +
+            '<span class="log-summary-main">' + escapeHtml(rec.summary || rec.path || rec.action) + "</span>" +
+            (subText ? '<span class="log-summary-sub">' + escapeHtml(subText) + "</span>" : "") +
+          "</span>" +
+          '<span class="log-tags">' + (tagText ? '<span class="' + cacheCls + '">' + escapeHtml(tagText) + "</span>" : "") + "</span>" +
+          '<span class="log-dur">' + escapeHtml(durText) + "</span>" +
+          '<span class="log-chev" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>' +
+        "</button>" +
+        '<div class="log-tray"><div class="log-tray-inner">' +
+          (expanded ? renderLogDetailHtml(rec) : "") +
+        "</div></div>" +
+      "</div>"
+    );
+  }).join("");
+
+  container.innerHTML = '<div class="log-list-card">' + rowsHtml + "</div>";
+  foot.classList.toggle("hidden", !state.logs.hasMore);
+
+  container.querySelectorAll("[data-toggle-log]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.dataset.toggleLog);
+      const entry = btn.closest(".log-entry");
+      const trayInner = entry?.querySelector(".log-tray-inner");
+      if (!entry || !trayInner) return;
+      if (state.logs.expandedIds.has(id)) {
+        state.logs.expandedIds.delete(id);
+        entry.classList.remove("expanded");
+        btn.setAttribute("aria-expanded", "false");
+      } else {
+        state.logs.expandedIds.add(id);
+        const rec = state.logs.items.find((x) => x.id === id);
+        if (rec && !trayInner.innerHTML) {
+          trayInner.innerHTML = renderLogDetailHtml(rec);
+          wireCopyLogButtons(trayInner);
+        }
+        entry.classList.add("expanded");
+        btn.setAttribute("aria-expanded", "true");
+      }
+    });
+  });
+  wireCopyLogButtons(container);
+}
+
+function wireCopyLogButtons(root) {
+  root.querySelectorAll("[data-copy-log]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const id = Number(btn.dataset.copyLog);
+      const rec = state.logs.items.find((x) => x.id === id);
+      if (!rec) return;
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(rec, null, 2));
+        btn.textContent = t("logsCopiedDetail");
+        setTimeout(() => { btn.textContent = t("logsCopyDetail"); }, 1400);
+      } catch {}
+    });
+  });
+}
+
+async function loadLogs({ append = false, silent = false } = {}) {
+  if (state.logs.loading) return;
+  state.logs.loading = true;
+  if (!silent) {
+    setStatus("logsStatsStatus", t("logsLoading"), "");
+  }
+  try {
+    const qs = buildLogsQueryString(append ? state.logs.nextBeforeId : 0);
+    const res = await api("/_admin/logs?" + qs, { method: "GET" });
+    if (res.ok && res.data?.ok) {
+      const incoming = Array.isArray(res.data.items) ? res.data.items : [];
+      state.logs.items = append ? [...state.logs.items, ...incoming] : incoming;
+      state.logs.hasMore = Boolean(res.data.hasMore);
+      state.logs.nextBeforeId = res.data.nextBeforeId ?? null;
+      state.logs.stats = res.data.stats || null;
+      state.logs.loaded = true;
+      renderLogsStats();
+      renderLogsList();
+    } else if (!silent) {
+      setStatus("logsStatsStatus", res.data?.msg || t("loadFail"), "err", 3500);
+    }
+  } finally {
+    state.logs.loading = false;
+  }
+}
+
+function exportLogsJson() {
+  const items = state.logs.items || [];
+  const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), count: items.length, items }, null, 2)], {
+    type: "application/json",
+  });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "hiro-manager-logs-" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + ".json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+  setStatus("logsStatsStatus", t("logsExportedMsg", { n: items.length }), "ok", 2200);
+  setTimeout(() => renderLogsStats(), 2300);
+}
+
 async function loadOverviewDirect() {
   const res = await api("/_admin/overview?range=" + encodeURIComponent(state.telemetryRange), { method: "GET" });
   if (res.status === 503) { showView("disabled"); return; }
@@ -3694,6 +4571,10 @@ function wireEvents() {
   });
 
   $("logoutBtn").addEventListener("click", async () => {
+    clearLogsLiveTimer();
+    state.logs.live = false;
+    state.logs.loaded = false;
+    state.logs.items = [];
     await api("/_admin/auth/logout", { method: "POST", body: "{}" });
     state.overview = null;
     state.confirmedOverview = null;
@@ -3944,6 +4825,90 @@ function wireEvents() {
       successMsg: t("policySaved"),
       failMsg: t("saveFail"),
     });
+  });
+
+  // Logs tab events
+  document.querySelectorAll("#logCatPills .range-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.logs.category = btn.dataset.lcat || "";
+      document.querySelectorAll("#logCatPills .range-btn").forEach((b) => b.classList.toggle("active", (b.dataset.lcat || "") === state.logs.category));
+      loadLogs();
+    });
+  });
+  document.querySelectorAll("#logLevelPills .range-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.logs.level = btn.dataset.llevel || "";
+      document.querySelectorAll("#logLevelPills .range-btn").forEach((b) => b.classList.toggle("active", (b.dataset.llevel || "") === state.logs.level));
+      loadLogs();
+    });
+  });
+  document.querySelectorAll("#logHoursPills .range-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.logs.hours = Number(btn.dataset.lhours) || 144;
+      document.querySelectorAll("#logHoursPills .range-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.lhours) === state.logs.hours));
+      loadLogs();
+    });
+  });
+  $("logSearchInput").addEventListener("input", () => {
+    clearTimeout(state.logs.searchTimer);
+    state.logs.searchTimer = setTimeout(() => {
+      state.logs.q = $("logSearchInput").value.trim();
+      loadLogs();
+    }, 260);
+  });
+  $("logSearchInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      clearTimeout(state.logs.searchTimer);
+      state.logs.q = $("logSearchInput").value.trim();
+      loadLogs();
+    }
+  });
+  $("logCacheFilter").addEventListener("change", () => {
+    state.logs.cache = $("logCacheFilter").value;
+    loadLogs();
+  });
+  $("logStatusFilter").addEventListener("change", () => {
+    state.logs.status = $("logStatusFilter").value;
+    loadLogs();
+  });
+  $("logSourceFilter").addEventListener("change", () => {
+    state.logs.source = $("logSourceFilter").value;
+    loadLogs();
+  });
+  $("logsRefreshBtn").addEventListener("click", () => loadLogs());
+  $("logsMoreBtn").addEventListener("click", () => loadLogs({ append: true }));
+  $("logsExportBtn").addEventListener("click", exportLogsJson);
+  $("logsLiveBtn").addEventListener("click", () => {
+    state.logs.live = !state.logs.live;
+    updateLogsLiveButton();
+    if (state.logs.live) {
+      loadLogs({ silent: true });
+      scheduleLogsLive();
+    } else {
+      clearLogsLiveTimer();
+    }
+  });
+  $("logsClearBtn").addEventListener("click", async () => {
+    const btn = $("logsClearBtn");
+    if (!state.logs.confirmClearArmed) {
+      state.logs.confirmClearArmed = true;
+      btn.textContent = t("logsClearConfirm");
+      btn.classList.remove("btn-danger-ghost");
+      btn.classList.add("btn-danger-confirm");
+      state.logs.confirmClearTimer = setTimeout(resetLogsClearConfirm, 3200);
+      return;
+    }
+    resetLogsClearConfirm();
+    const res = await api("/_admin/logs/clear", { method: "POST", body: "{}" });
+    if (res.ok && res.data?.ok) {
+      state.logs.expandedIds.clear();
+      await loadLogs({ silent: true });
+      setStatus("logsStatsStatus", t("logsClearedMsg", { n: res.data.deleted ?? 0 }), "ok", 2500);
+      setTimeout(() => renderLogsStats(), 2600);
+    } else {
+      setStatus("logsStatsStatus", res.data?.msg || t("purgeFail"), "err", 3500);
+    }
   });
 }
 

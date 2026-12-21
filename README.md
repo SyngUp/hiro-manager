@@ -120,8 +120,10 @@ Input sources and output key formats are completely independent:
   - **Overview**: hero cache hit rate, L1 / L2 / Origin proportion bar, interactive `1h / 24h / 7d` SVG trend chart with hover breakdown, endpoint distribution, and top source performance cards.
   - **Unified Source Pool**: toggle/star/reset sources with **0ms optimistic updates** (single-RTT mutations returning fresh `overview` inline with sequence-guarded rollback), inline per-source rate limit editor, interactive Apple ID 2FA login, JSON import/export, and in-place device slot management.
   - **Live Endpoint Inspector**: test `/status`, `/m3u8`, `/key`, and `/lyrics` directly with optional cache bypass, region/format overrides, and timing/cache-status badges.
+  - **Detailed Event Logs (144 h DO SQLite)**: captures full edge (`EDGE-HIT`, `403` origin rejects, route/method rejects, `/` redirects), DO cache (`DO-HIT`, `COALESCED`), origin/EAFP attempt chains (including per-attempt pick reason, latency, status, and Apple Catalog probe results), `429` rate limits, live probes, and admin audit actions for 144 hours (`event_logs`, recursive secret redaction, cursor pagination, live 5 s polling, and JSON export via `GET /_admin/logs` / `POST /_admin/logs/clear`).
   - **Policy & Quotas**: live editing of output formats, default key format, routing strategy, CORS allowlist, origin enforcement, global/per-IP quotas, and one-click `cacheEpoch` purge.
 - **Fail-Closed Auth & Guardrails**:
+  - Visiting the root path (`GET` / `HEAD /`) redirects (`302`, `no-store`) directly to `/admin` while preserving query parameters (such as `?lang=zh`).
   - `/admin` and `/_admin/*` are disabled (`503`) unless `ADMIN_PASSWORD` (or `ALLOW_CF_ACCESS=true`) is configured.
   - SSR auth check on `GET /admin` eliminates unauthenticated boot-time `401` noise and enables 0-RTT login transitions.
   - Browser sessions use constant-time HMAC-SHA256 verification → signed `HttpOnly; SameSite=Strict` cookie (`Secure` on HTTPS, 24 h TTL) + same-origin `Origin` / `Sec-Fetch-Site` CSRF checks on all mutations.

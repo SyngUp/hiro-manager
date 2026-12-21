@@ -120,8 +120,10 @@
   - **总览**：缓存综合命中率、L1 / L2 / 回源比例标尺、`1h / 24h / 7d` 交互式 SVG 趋势图、端点分布与主力源性能卡片。
   - **统一账号源池**：启停/设默认/重置冷却均采用 **0ms 乐观更新**（单 RTT 写接口直接带回最新 `overview` 并以序列号保护回滚基准），支持原位单源限流编辑、Apple ID 2FA 登录、凭证 JSON 导入导出与设备槽位管理。
   - **在线接口自测**：支持对 `/status`、`/m3u8`、`/key`、`/lyrics` 进行实时探测，可选跳过缓存、指定目标源/地区/格式并查看缓存状态与耗时。
+  - **详细事件日志（144 小时 DO SQLite）**：完整记录边缘事件（`EDGE-HIT`、`403` Origin 拦截、路由/方法拒绝、根路径跳转）、DO 缓存（`DO-HIT`、`COALESCED`）、回源与 EAFP 每次尝试链（含选中原因、延迟、状态与 Apple 曲库探测结果）、`429` 限流、在线自测与管理操作审计（`event_logs` 表，默认保留 144 小时，内置密钥字段递归脱敏、多维筛选、游标分页、5 秒实时刷新与 JSON 导出，接口 `GET /_admin/logs` / `POST /_admin/logs/clear`）。
   - **中英文双语（i18n）**：自动跟随浏览器语言，支持顶栏一键切换 `EN / 中文`（持久化至 `localStorage`）以及 `?lang=en|zh` 直达参数。
 - **安全护栏（Fail-Closed）**：
+  - 访问根路径（`GET` / `HEAD /`）自动返回 `302`（`no-store`）重定向至 `/admin` 并保留查询参数（如 `?lang=zh`）。
   - 未配置 `ADMIN_PASSWORD`（且未启用 `ALLOW_CF_ACCESS=true`）时，`/admin` 与 `/_admin/*` 默认返回 `503` 关闭写入口。
   - `GET /admin` 服务端直判登录态，未登录时不触发无意义的 `401` 控制台报错，登录切换零额外往返。
   - 浏览器会话采用 WebCrypto HMAC-SHA256 常量时间校验 → 签名 `HttpOnly; SameSite=Strict` Cookie（HTTPS 下自动带 `Secure`，24 小时有效），所有写接口强制校验同源 `Origin` / `Sec-Fetch-Site` 防 CSRF。

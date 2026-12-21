@@ -46,7 +46,7 @@ const edgeHitsByBinding = new WeakMap<
 >();
 const edgeLogsByBinding = new WeakMap<
   DurableObjectNamespaceLike,
-  { items: EventLogInput[]; lastFlushAt: number }
+  { items: EventLogInput[]; lastFlushAt: number; inflight: Promise<void> | null }
 >();
 
 interface EdgeRequestMeta {
@@ -103,7 +103,7 @@ function recordEdgeLogInIsolate(
   if (!ns) return;
   let buf = edgeLogsByBinding.get(ns);
   if (!buf) {
-    buf = { items: [], lastFlushAt: Date.now() };
+    buf = { items: [], lastFlushAt: Date.now(), inflight: null };
     edgeLogsByBinding.set(ns, buf);
   }
   buf.items.push({ ts: Date.now(), ...entry });
@@ -122,22 +122,32 @@ async function flushEdgeLogsToDo(env: WorkerEnv): Promise<void> {
   const ns = env.HIRO_MANAGER;
   if (!ns) return;
   const buf = edgeLogsByBinding.get(ns);
-  if (!buf || buf.items.length === 0) return;
+  if (!buf) return;
+  if (buf.inflight) {
+    await buf.inflight;
+  }
+  if (buf.items.length === 0) return;
 
   const items = buf.items.splice(0, buf.items.length);
   buf.lastFlushAt = Date.now();
   if (items.length === 0) return;
 
-  try {
-    const stub = getDoStub(env);
-    await stub.fetch("https://hiro-manager.internal/logs/edge", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ items }),
-    });
-  } catch {
-    // Log flush is best-effort.
-  }
+  const p = (async () => {
+    try {
+      const stub = getDoStub(env);
+      await stub.fetch("https://hiro-manager.internal/logs/edge", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ items }),
+      });
+    } catch {
+      // Log flush is best-effort.
+    }
+  })().finally(() => {
+    if (buf.inflight === p) buf.inflight = null;
+  });
+  buf.inflight = p;
+  await p;
 }
 
 function recordEdgeHitInIsolate(
