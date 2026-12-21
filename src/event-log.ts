@@ -91,6 +91,31 @@ export interface EventLogStoreOptions {
   maxRows?: number;
 }
 
+export interface LogBackupState {
+  lastBackedUpId: number;
+  lastBackupAt: number | null;
+  lastBackupKey: string;
+  lastBackupCount: number;
+  lastBackupBytes: number;
+  lastBackupReason: string;
+  lastBackupError: string;
+  lastAttemptAt: number | null;
+}
+
+export interface SweepNeedsSummary {
+  lastBackedUpId: number;
+  totalRows: number;
+  maxRows: number;
+  unbackedCount: number;
+  expiredUnbackedCount: number;
+  needsPreTruncate: boolean;
+  needsPreExpire: boolean;
+}
+
+export interface SweepOptions {
+  protectUnbackedUp?: boolean;
+}
+
 const SECRET_KEY_RE = /^(?:pass(?:word)?|passwd|secret|token|cookie|authorization|passwordToken|mediaUserToken|privateKey|cipher|key|iv|ctx|state)$/i;
 const SECRET_SUBSTR_RE = /(?:password|secret|cookie|authorization|privatekey|accesstoken|refreshtoken|passwordtoken|mediausertoken)/i;
 
@@ -185,14 +210,32 @@ export class EventLogStore {
   private readonly maxRows: number;
   private readonly mem: EventLogRecord[] = [];
   private nextMemId = 1;
+  private memBackupState: LogBackupState = {
+    lastBackedUpId: 0,
+    lastBackupAt: null,
+    lastBackupKey: "",
+    lastBackupCount: 0,
+    lastBackupBytes: 0,
+    lastBackupReason: "",
+    lastBackupError: "",
+    lastAttemptAt: null,
+  };
 
   constructor(sql: SqlStorageLike | null = null, options: EventLogStoreOptions = {}) {
     this.sql = sql;
     this.retentionMs = Math.max(60_000, options.retentionMs ?? LOG_RETENTION_MS);
-    this.maxRows = Math.max(100, options.maxRows ?? DEFAULT_MAX_LOG_ROWS);
+    this.maxRows = Math.max(10, options.maxRows ?? DEFAULT_MAX_LOG_ROWS);
     if (this.sql) {
       this.initSchema();
     }
+  }
+
+  getMaxRows(): number {
+    return this.maxRows;
+  }
+
+  getRetentionMs(): number {
+    return this.retentionMs;
   }
 
   private initSchema(): void {
@@ -216,6 +259,19 @@ export class EventLogStore {
       )
     `);
     this.sql!.exec("CREATE INDEX IF NOT EXISTS idx_event_logs_ts ON event_logs(ts)");
+    this.sql!.exec(`
+      CREATE TABLE IF NOT EXISTS log_backup_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_backed_up_id INTEGER NOT NULL DEFAULT 0,
+        last_backup_at INTEGER,
+        last_backup_key TEXT NOT NULL DEFAULT '',
+        last_backup_count INTEGER NOT NULL DEFAULT 0,
+        last_backup_bytes INTEGER NOT NULL DEFAULT 0,
+        last_backup_reason TEXT NOT NULL DEFAULT '',
+        last_backup_error TEXT NOT NULL DEFAULT '',
+        last_attempt_at INTEGER
+      )
+    `);
   }
 
   append(input: EventLogInput, nowMs = Date.now()): void {
@@ -298,32 +354,310 @@ export class EventLogStore {
     return written;
   }
 
-  sweep(nowMs: number): void {
-    const cutoff = nowMs - this.retentionMs;
+  getBackupState(): LogBackupState {
+    if (!this.sql) return { ...this.memBackupState };
+    try {
+      for (const r of this.sql.exec(
+        `SELECT last_backed_up_id, last_backup_at, last_backup_key, last_backup_count,
+                last_backup_bytes, last_backup_reason, last_backup_error, last_attempt_at
+         FROM log_backup_state WHERE id = 1`,
+      )) {
+        return {
+          lastBackedUpId: Number(r.last_backed_up_id) || 0,
+          lastBackupAt: r.last_backup_at === null || r.last_backup_at === undefined ? null : Number(r.last_backup_at),
+          lastBackupKey: String(r.last_backup_key || ""),
+          lastBackupCount: Number(r.last_backup_count) || 0,
+          lastBackupBytes: Number(r.last_backup_bytes) || 0,
+          lastBackupReason: String(r.last_backup_reason || ""),
+          lastBackupError: String(r.last_backup_error || ""),
+          lastAttemptAt: r.last_attempt_at === null || r.last_attempt_at === undefined ? null : Number(r.last_attempt_at),
+        };
+      }
+    } catch {
+      // Best effort.
+    }
+    return {
+      lastBackedUpId: 0,
+      lastBackupAt: null,
+      lastBackupKey: "",
+      lastBackupCount: 0,
+      lastBackupBytes: 0,
+      lastBackupReason: "",
+      lastBackupError: "",
+      lastAttemptAt: null,
+    };
+  }
+
+  saveBackupSuccess(opts: {
+    lastBackedUpId: number;
+    key: string;
+    count: number;
+    bytes: number;
+    reason: string;
+    nowMs: number;
+  }): LogBackupState {
+    const next: LogBackupState = {
+      lastBackedUpId: Math.max(0, Math.floor(opts.lastBackedUpId)),
+      lastBackupAt: opts.nowMs,
+      lastBackupKey: clip(opts.key, 256),
+      lastBackupCount: Math.max(0, Math.floor(opts.count)),
+      lastBackupBytes: Math.max(0, Math.floor(opts.bytes)),
+      lastBackupReason: clip(opts.reason, 32),
+      lastBackupError: "",
+      lastAttemptAt: opts.nowMs,
+    };
     if (!this.sql) {
-      let i = 0;
-      while (i < this.mem.length && this.mem[i]!.ts < cutoff) i++;
-      if (i > 0) this.mem.splice(0, i);
+      this.memBackupState = next;
+      return { ...next };
+    }
+    try {
+      this.sql.exec(
+        `INSERT OR REPLACE INTO log_backup_state
+          (id, last_backed_up_id, last_backup_at, last_backup_key, last_backup_count,
+           last_backup_bytes, last_backup_reason, last_backup_error, last_attempt_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?, '', ?)`,
+        next.lastBackedUpId,
+        next.lastBackupAt,
+        next.lastBackupKey,
+        next.lastBackupCount,
+        next.lastBackupBytes,
+        next.lastBackupReason,
+        next.lastAttemptAt,
+      );
+    } catch {
+      // Best effort.
+    }
+    return next;
+  }
+
+  saveBackupError(errorMsg: string, nowMs: number): LogBackupState {
+    const cur = this.getBackupState();
+    const next: LogBackupState = {
+      ...cur,
+      lastBackupError: clip(errorMsg || "Backup failed", 320),
+      lastAttemptAt: nowMs,
+    };
+    if (!this.sql) {
+      this.memBackupState = next;
+      return { ...next };
+    }
+    try {
+      this.sql.exec(
+        `INSERT OR REPLACE INTO log_backup_state
+          (id, last_backed_up_id, last_backup_at, last_backup_key, last_backup_count,
+           last_backup_bytes, last_backup_reason, last_backup_error, last_attempt_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        next.lastBackedUpId,
+        next.lastBackupAt,
+        next.lastBackupKey,
+        next.lastBackupCount,
+        next.lastBackupBytes,
+        next.lastBackupReason,
+        next.lastBackupError,
+        next.lastAttemptAt,
+      );
+    } catch {
+      // Best effort.
+    }
+    return next;
+  }
+
+  countPendingBackup(afterId?: number): number {
+    const cursor = afterId !== undefined ? afterId : this.getBackupState().lastBackedUpId;
+    if (!this.sql) {
+      let n = 0;
+      for (const rec of this.mem) {
+        if (rec.id > cursor) n++;
+      }
+      return n;
+    }
+    try {
+      for (const r of this.sql.exec("SELECT COUNT(*) AS n FROM event_logs WHERE id > ?", cursor)) {
+        return Number(r.n) || 0;
+      }
+    } catch {
+      // Best effort.
+    }
+    return 0;
+  }
+
+  readBatchAfter(afterId: number, limit = 5_000): EventLogRecord[] {
+    const cap = Math.max(1, Math.min(20_000, Math.floor(limit)));
+    if (!this.sql) {
+      const out: EventLogRecord[] = [];
+      for (const rec of this.mem) {
+        if (rec.id > afterId) {
+          out.push(rec);
+          if (out.length >= cap) break;
+        }
+      }
+      return out;
+    }
+    const out: EventLogRecord[] = [];
+    try {
+      for (const r of this.sql.exec(
+        `SELECT id, ts, category, level, action, method, path, status, cache_state, source_id, region, client_ip, duration_ms, summary, detail_json
+         FROM event_logs
+         WHERE id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+        afterId,
+        cap,
+      )) {
+        out.push({
+          id: Number(r.id) || 0,
+          ts: Number(r.ts) || 0,
+          category: (String(r.category || "relay") as LogCategory),
+          level: (String(r.level || "info") as LogLevel),
+          action: String(r.action || ""),
+          method: String(r.method || ""),
+          path: String(r.path || ""),
+          status: Number(r.status) || 0,
+          cacheState: String(r.cache_state || ""),
+          sourceId: String(r.source_id || ""),
+          region: String(r.region || ""),
+          clientIp: String(r.client_ip || ""),
+          durationMs: r.duration_ms === null || r.duration_ms === undefined ? null : Number(r.duration_ms),
+          summary: String(r.summary || ""),
+          detail: parseDetailJson(r.detail_json),
+        });
+      }
+    } catch {
+      // Best effort.
+    }
+    return out;
+  }
+
+  inspectSweepNeeds(nowMs: number): SweepNeedsSummary {
+    const cutoff = nowMs - this.retentionMs;
+    const lastBackedUpId = this.getBackupState().lastBackedUpId;
+    const highWater = Math.max(1, Math.floor(this.maxRows * 0.9));
+
+    if (!this.sql) {
+      let unbackedCount = 0;
+      let expiredUnbackedCount = 0;
+      for (const rec of this.mem) {
+        if (rec.id > lastBackedUpId) {
+          unbackedCount++;
+          if (rec.ts < cutoff) expiredUnbackedCount++;
+        }
+      }
+      const totalRows = this.mem.length;
+      return {
+        lastBackedUpId,
+        totalRows,
+        maxRows: this.maxRows,
+        unbackedCount,
+        expiredUnbackedCount,
+        needsPreTruncate: totalRows >= highWater && unbackedCount > 0,
+        needsPreExpire: expiredUnbackedCount > 0,
+      };
+    }
+
+    let totalRows = 0;
+    let unbackedCount = 0;
+    let expiredUnbackedCount = 0;
+    try {
+      for (const r of this.sql.exec(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN id > ? THEN 1 ELSE 0 END) AS unbacked,
+           SUM(CASE WHEN id > ? AND ts < ? THEN 1 ELSE 0 END) AS expired_unbacked
+         FROM event_logs`,
+        lastBackedUpId,
+        lastBackedUpId,
+        cutoff,
+      )) {
+        totalRows = Number(r.total) || 0;
+        unbackedCount = Number(r.unbacked) || 0;
+        expiredUnbackedCount = Number(r.expired_unbacked) || 0;
+        break;
+      }
+    } catch {
+      // Best effort.
+    }
+    return {
+      lastBackedUpId,
+      totalRows,
+      maxRows: this.maxRows,
+      unbackedCount,
+      expiredUnbackedCount,
+      needsPreTruncate: totalRows >= highWater && unbackedCount > 0,
+      needsPreExpire: expiredUnbackedCount > 0,
+    };
+  }
+
+  sweep(nowMs: number, opts: SweepOptions = {}): void {
+    const cutoff = nowMs - this.retentionMs;
+    const protect = Boolean(opts.protectUnbackedUp);
+    const lastBackedUpId = protect ? this.getBackupState().lastBackedUpId : Number.MAX_SAFE_INTEGER;
+    const emergencyCap = Math.max(this.maxRows * 2, this.maxRows + 1_000);
+
+    if (!this.sql) {
+      for (let i = this.mem.length - 1; i >= 0; i--) {
+        const rec = this.mem[i]!;
+        if (rec.ts < cutoff && rec.id <= lastBackedUpId) {
+          this.mem.splice(i, 1);
+        }
+      }
       if (this.mem.length > this.maxRows) {
-        this.mem.splice(0, this.mem.length - this.maxRows);
+        let excess = this.mem.length - this.maxRows;
+        for (let i = 0; i < this.mem.length && excess > 0; ) {
+          if (this.mem[i]!.id <= lastBackedUpId) {
+            this.mem.splice(i, 1);
+            excess--;
+          } else {
+            i++;
+          }
+        }
+      }
+      if (this.mem.length > emergencyCap) {
+        this.mem.splice(0, this.mem.length - emergencyCap);
       }
       return;
     }
     try {
-      this.sql.exec("DELETE FROM event_logs WHERE ts < ?", cutoff);
+      if (protect) {
+        this.sql.exec("DELETE FROM event_logs WHERE ts < ? AND id <= ?", cutoff, lastBackedUpId);
+      } else {
+        this.sql.exec("DELETE FROM event_logs WHERE ts < ?", cutoff);
+      }
       let total = 0;
       for (const r of this.sql.exec("SELECT COUNT(*) AS n FROM event_logs")) {
         total = Number(r.n) || 0;
         break;
       }
       if (total > this.maxRows) {
-        const excess = Math.max(LOG_TRIM_BATCH, total - this.maxRows);
-        this.sql.exec(
-          `DELETE FROM event_logs WHERE id IN (
-            SELECT id FROM event_logs ORDER BY id ASC LIMIT ?
-          )`,
-          excess,
-        );
+        const excess = Math.max(Math.min(LOG_TRIM_BATCH, total - this.maxRows), total - this.maxRows);
+        if (protect) {
+          this.sql.exec(
+            `DELETE FROM event_logs WHERE id IN (
+              SELECT id FROM event_logs WHERE id <= ? ORDER BY id ASC LIMIT ?
+            )`,
+            lastBackedUpId,
+            excess,
+          );
+          let remaining = 0;
+          for (const r of this.sql.exec("SELECT COUNT(*) AS n FROM event_logs")) {
+            remaining = Number(r.n) || 0;
+            break;
+          }
+          if (remaining > emergencyCap) {
+            this.sql.exec(
+              `DELETE FROM event_logs WHERE id IN (
+                SELECT id FROM event_logs ORDER BY id ASC LIMIT ?
+              )`,
+              remaining - emergencyCap,
+            );
+          }
+        } else {
+          this.sql.exec(
+            `DELETE FROM event_logs WHERE id IN (
+              SELECT id FROM event_logs ORDER BY id ASC LIMIT ?
+            )`,
+            excess,
+          );
+        }
       }
     } catch {
       // Best effort.

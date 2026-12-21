@@ -120,7 +120,7 @@ Input sources and output key formats are completely independent:
   - **Overview**: hero cache hit rate, L1 / L2 / Origin proportion bar, interactive `1h / 24h / 7d` SVG trend chart with hover breakdown, endpoint distribution, and top source performance cards.
   - **Unified Source Pool**: toggle/star/reset sources with **0ms optimistic updates** (single-RTT mutations returning fresh `overview` inline with sequence-guarded rollback), inline per-source rate limit editor, interactive Apple ID 2FA login, JSON import/export, and in-place device slot management.
   - **Live Endpoint Inspector**: test `/status`, `/m3u8`, `/key`, and `/lyrics` directly with optional cache bypass, region/format overrides, and timing/cache-status badges.
-  - **Detailed Event Logs (144 h DO SQLite)**: captures full edge (`EDGE-HIT`, `403` origin rejects, route/method rejects, `/` redirects), DO cache (`DO-HIT`, `COALESCED`), origin/EAFP attempt chains (including per-attempt pick reason, latency, status, and Apple Catalog probe results), `429` rate limits, live probes, and admin audit actions for 144 hours (`event_logs`, recursive secret redaction, cursor pagination, live 5 s polling, and JSON export via `GET /_admin/logs` / `POST /_admin/logs/clear`).
+  - **Detailed Event Logs (144 h DO SQLite + Optional R2 Backup)**: captures full edge (`EDGE-HIT`, `403` origin rejects, route/method rejects, `/` redirects), DO cache (`DO-HIT`, `COALESCED`), origin/EAFP attempt chains (including per-attempt pick reason, latency, status, and Apple Catalog probe results), `429` rate limits, live probes, and admin audit actions for 144 hours (`event_logs`, recursive secret redaction, cursor pagination, live 5 s polling, and JSON export via `GET /_admin/logs` / `POST /_admin/logs/clear`). When `HIRO_MANAGER_LOGS_R2_BUCKET` is configured, a DO Alarm automatically archives incremental gzipped NDJSON logs to R2 once daily (`00:05 UTC`) and before any 144 h expiry or 50,000-row forced truncation, with manual backup and archive download in `/admin`.
   - **Policy & Quotas**: live editing of output formats, default key format, routing strategy, CORS allowlist, origin enforcement, global/per-IP quotas, and one-click `cacheEpoch` purge.
 - **Fail-Closed Auth & Guardrails**:
   - Visiting the root path (`GET` / `HEAD /`) redirects (`302`, `no-store`) directly to `/admin` while preserving query parameters (such as `?lang=zh`).
@@ -150,6 +150,9 @@ Only **one** Worker Secret (`ADMIN_PASSWORD`) is required to deploy; all native 
 | `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` | Text | `12` / `600` | Default global origin-miss limits (editable in `/admin`) |
 | `HIRO_MANAGER_WORKER` | Build env | `hiro-manager` | Optional Worker name override in `cloudflare.config.ts` |
 | `HIRO_MANAGER_DOMAIN` | Build env | *(empty)* | Optional custom domain binding in `cloudflare.config.ts` |
+| `HIRO_MANAGER_LOGS_R2_BUCKET` | Build env | *(empty / disabled)* | Optional R2 bucket name to enable daily (`00:05 UTC`) & pre-truncation `.ndjson.gz` log backups |
+| `HIRO_MANAGER_LOGS_R2_JURISDICTION` | Build env | *(empty)* | Optional R2 bucket jurisdiction (`eu` / `fedramp`) |
+| `LOG_BACKUP_PREFIX` | Text | `hiro-manager/logs` | Object key prefix inside the optional R2 log backup bucket |
 
 > **Upgrading from an older deployment?** Earlier revisions hardcoded the Durable Object name to `global-us-hiro-manager` with a `wnam` hint. If you already have live accounts or bridges stored in that instance, set `DO_INSTANCE_NAME=global-us-hiro-manager` (and optionally `DO_LOCATION_HINT=wnam`) before redeploying so the Worker keeps attaching to the same SQLite Durable Object without migrating state.
 

@@ -23,11 +23,13 @@ import {
   type LogLevel,
 } from "./event-log.ts";
 import { L2Cache, type L2CacheOptions } from "./l2-cache.ts";
+import { LogBackupManager, type LogBackupManagerOptions } from "./log-backup.ts";
 import { NativeWrapperEngine, type NativeEngineLike, type NativeImportInput, type NativeLoginInput } from "./native-engine.ts";
 import { cacheTTLsForKind, parseBridgeUrl, parseWrapperRoute, type WrapperRouteKind } from "./policy.ts";
 import { TelemetryStore, type EdgeHitBatchItem, type TelemetryRange } from "./telemetry.ts";
 import { compactKeyResponse } from "./transform.ts";
 import type {
+  DurableObjectAlarmStorageLike,
   EffectiveConfig,
   KeyFormat,
   RateLimitsConfig,
@@ -385,6 +387,9 @@ export interface ManagerCoordinatorOptions {
   abandonedHoldMs?: number;
   l2Options?: L2CacheOptions;
   eventLogOptions?: EventLogStoreOptions;
+  backupOptions?: Omit<LogBackupManagerOptions, "onBackupFinished">;
+  alarmStorage?: DurableObjectAlarmStorageLike | null;
+  waitUntil?: (promise: Promise<unknown>) => void;
   stateStore?: StateStore;
   workersHttp?: WorkersHttpClient;
   tcpConnect?: TcpConnectFn;
@@ -424,6 +429,7 @@ export class HiroManagerCoordinator {
   readonly catalogProbe: CatalogProbe;
   readonly telemetry: TelemetryStore;
   readonly eventLogs: EventLogStore;
+  readonly logBackup: LogBackupManager;
   readonly workersHttp: WorkersHttpClient;
   readonly nativeEngine: NativeEngineLike;
 
@@ -433,7 +439,9 @@ export class HiroManagerCoordinator {
   private readonly ipDay = new Map<string, number[]>();
   private readonly globalMinute: number[] = [];
   private readonly inflight = new Map<string, Promise<RelayResult>>();
+  private readonly waitUntilFn?: (promise: Promise<unknown>) => void;
   private lastSweepAt = 0;
+  private logAppendsSinceCheck = 0;
 
   constructor(env: Partial<WorkerEnv> = {}, options: ManagerCoordinatorOptions = {}) {
     this.env = env || {};
@@ -455,6 +463,38 @@ export class HiroManagerCoordinator {
     this.eafp = new EafpPoolTracker();
     this.telemetry = new TelemetryStore(sql);
     this.eventLogs = new EventLogStore(sql, options.eventLogOptions);
+    this.waitUntilFn = options.waitUntil;
+    this.logBackup = new LogBackupManager(this.eventLogs, {
+      bucket: options.backupOptions?.bucket ?? this.env.LOGS_BACKUP_BUCKET ?? null,
+      prefix: options.backupOptions?.prefix ?? this.env.LOG_BACKUP_PREFIX,
+      alarmStorage: options.backupOptions?.alarmStorage ?? options.alarmStorage ?? null,
+      now: this.now,
+      chunkRows: options.backupOptions?.chunkRows,
+      onBackupFinished: (result) => {
+        const ts = this.now();
+        this.eventLogs.append(
+          {
+            ts,
+            category: "admin",
+            level: result.ok ? "info" : "error",
+            action: result.ok ? "admin.logs.backup" : "admin.logs.backup-failed",
+            status: result.ok ? 200 : 500,
+            summary: result.ok
+              ? `R2 backup (${result.reason}): ${result.totalRows} rows · ${result.totalBytes} B`
+              : `R2 backup failed (${result.reason}): ${result.error || "error"}`,
+            detail: {
+              reason: result.reason,
+              uploadedChunks: result.uploadedChunks,
+              totalRows: result.totalRows,
+              totalBytes: result.totalBytes,
+              keys: result.keys,
+              error: result.error,
+            },
+          },
+          ts,
+        );
+      },
+    });
 
     this.workersHttp =
       options.workersHttp ??
@@ -586,6 +626,7 @@ export class HiroManagerCoordinator {
   }
 
   async handle(request: Request): Promise<Response> {
+    this.scheduleBackupChecksIfNeeded();
     const url = new URL(request.url);
     const path = url.pathname;
     if (path === "/relay") return this.handleRelay(request);
@@ -596,6 +637,32 @@ export class HiroManagerCoordinator {
     return jsonReply(404, { code: 404, msg: "Not found" });
   }
 
+  async handleAlarm(): Promise<void> {
+    await this.logBackup.handleAlarm();
+  }
+
+  private runInBackground(promise: Promise<unknown> | null): void {
+    if (!promise) return;
+    const safe = promise.catch(() => {});
+    if (this.waitUntilFn) this.waitUntilFn(safe);
+    else void safe;
+  }
+
+  private scheduleBackupChecksIfNeeded(): void {
+    if (!this.logBackup.enabled) return;
+    this.runInBackground(this.logBackup.ensureDailyAlarm());
+  }
+
+  private noteLogsWritten(count = 1): void {
+    if (!this.logBackup.enabled) return;
+    this.logAppendsSinceCheck += Math.max(1, count);
+    const checkEvery = Math.max(1, Math.min(100, Math.floor(this.eventLogs.getMaxRows() / 10)));
+    if (this.logAppendsSinceCheck >= checkEvery) {
+      this.logAppendsSinceCheck = 0;
+      this.runInBackground(this.logBackup.maybeTriggerPreTruncation());
+    }
+  }
+
   private async handleEdgeLogsBatch(request: Request): Promise<Response> {
     if (request.method.toUpperCase() !== "POST") {
       return jsonReply(405, { ok: false, msg: "Method not allowed" });
@@ -603,7 +670,8 @@ export class HiroManagerCoordinator {
     try {
       const body = (await request.json()) as { items?: EventLogInput[] };
       if (Array.isArray(body?.items)) {
-        this.eventLogs.appendBatch(body.items, this.now());
+        const written = this.eventLogs.appendBatch(body.items, this.now());
+        if (written > 0) this.noteLogsWritten(written);
       }
       return jsonReply(200, { ok: true });
     } catch {
@@ -704,6 +772,7 @@ export class HiroManagerCoordinator {
         },
         nowMs,
       );
+      this.noteLogsWritten(1);
     };
 
     const isKeyRoute = routeKind === "key" || routeKind === "prefetch-key";
@@ -1662,6 +1731,7 @@ export class HiroManagerCoordinator {
         },
         nowMs,
       );
+      this.noteLogsWritten(1);
     };
 
     if (path === "/admin/overview" && method === "GET") {
@@ -1679,6 +1749,9 @@ export class HiroManagerCoordinator {
 
     if (path === "/admin/logs" && method === "GET") {
       this.sweepIfNeeded();
+      if (this.logBackup.enabled) {
+        await this.logBackup.ensureDailyAlarm();
+      }
       const sp = new URL(request.url).searchParams;
       const hoursRaw = Number(sp.get("hours") || "");
       const limitRaw = Number(sp.get("limit") || "");
@@ -1697,7 +1770,48 @@ export class HiroManagerCoordinator {
         afterId: Number.isFinite(afterIdRaw) && afterIdRaw > 0 ? afterIdRaw : undefined,
         limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 50,
       });
-      return jsonReply(200, { ok: true, ...result });
+      return jsonReply(200, { ok: true, ...result, backup: this.logBackup.getStatus() });
+    }
+
+    if (path === "/admin/logs/backups" && method === "GET") {
+      if (this.logBackup.enabled) {
+        await this.logBackup.ensureDailyAlarm();
+      }
+      const sp = new URL(request.url).searchParams;
+      const limitRaw = Number(sp.get("limit") || "");
+      const objects = this.logBackup.enabled
+        ? await this.logBackup.listBackups(Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 30)
+        : [];
+      return jsonReply(200, { ok: true, status: this.logBackup.getStatus(), objects });
+    }
+
+    if (path === "/admin/logs/backup" && method === "POST") {
+      if (!this.logBackup.enabled) {
+        return jsonReply(400, { ok: false, msg: "R2 log backup bucket is not configured" });
+      }
+      const res = await this.logBackup.runBackup("manual");
+      return jsonReply(res.ok ? 200 : 500, res);
+    }
+
+    if (path === "/admin/logs/backups/download" && method === "GET") {
+      if (!this.logBackup.enabled) {
+        return jsonReply(404, { ok: false, msg: "R2 log backup bucket is not configured" });
+      }
+      const key = new URL(request.url).searchParams.get("key") || "";
+      const found = await this.logBackup.getBackupObject(key);
+      if (!found) {
+        return jsonReply(404, { ok: false, msg: "Backup archive not found" });
+      }
+      const bytes = await found.object.arrayBuffer();
+      const safeName = found.filename.replace(/[^a-zA-Z0-9._-]/g, "_");
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          "content-type": "application/gzip",
+          "content-disposition": `attachment; filename="${safeName}"`,
+          "cache-control": "no-store",
+        },
+      });
     }
 
     if (path === "/admin/logs/clear" && method === "POST") {
@@ -2463,7 +2577,12 @@ export class HiroManagerCoordinator {
     this.eafp.prune(now);
     this.catalogProbe.prune(now);
     this.telemetry.sweep(now);
-    this.eventLogs.sweep(now);
+    if (this.logBackup.enabled) {
+      this.runInBackground(this.logBackup.maybeTriggerPreTruncation());
+      this.eventLogs.sweep(now, { protectUnbackedUp: true });
+    } else {
+      this.eventLogs.sweep(now);
+    }
     this.l2.sweep(now);
   }
 }
@@ -2471,11 +2590,25 @@ export class HiroManagerCoordinator {
 export class HiroManager {
   private readonly coordinator: HiroManagerCoordinator;
 
-  constructor(ctx: { storage?: { sql?: SqlStorageLike } }, env: WorkerEnv) {
-    this.coordinator = new HiroManagerCoordinator(env, { sql: ctx?.storage?.sql ?? null });
+  constructor(
+    ctx: {
+      storage?: { sql?: SqlStorageLike } & DurableObjectAlarmStorageLike;
+      waitUntil?(promise: Promise<unknown>): void;
+    },
+    env: WorkerEnv,
+  ) {
+    this.coordinator = new HiroManagerCoordinator(env, {
+      sql: ctx?.storage?.sql ?? null,
+      alarmStorage: ctx?.storage ?? null,
+      waitUntil: ctx?.waitUntil ? (p) => ctx.waitUntil!(p) : undefined,
+    });
   }
 
   async fetch(request: Request): Promise<Response> {
     return this.coordinator.handle(request);
+  }
+
+  async alarm(): Promise<void> {
+    await this.coordinator.handleAlarm();
   }
 }

@@ -2,11 +2,19 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import vm from "node:vm";
+import zlib from "node:zlib";
 
 import { renderAdminHtml } from "../src/admin-ui.ts";
 import { EventLogStore, LOG_RETENTION_HOURS, LOG_RETENTION_MS } from "../src/event-log.ts";
+import { computeNextDailyAlarmMs, LogBackupManager } from "../src/log-backup.ts";
 import { HiroManagerCoordinator } from "../src/manager-do.ts";
-import type { CacheLike, SqlStorageLike, WorkerEnv } from "../src/types.ts";
+import type {
+  CacheLike,
+  DurableObjectAlarmStorageLike,
+  R2BucketLike,
+  SqlStorageLike,
+  WorkerEnv,
+} from "../src/types.ts";
 import { handleFetch } from "../src/worker.ts";
 
 function makeDoSqlAdapter(): SqlStorageLike {
@@ -410,4 +418,243 @@ test("renderAdminHtml embeds valid inline JavaScript and renders the Logs tab & 
   assert.ok(m && m[1], "Expected inline <script> block");
   // Compiles JS syntax strictly without executing browser DOM code
   assert.doesNotThrow(() => new vm.Script(m[1]!));
+});
+
+interface StoredR2Entry {
+  key: string;
+  bytes: Uint8Array;
+  uploaded: Date;
+  customMetadata?: Record<string, string>;
+}
+
+function makeMemoryR2Bucket(opts: { shouldFail?: () => boolean } = {}): R2BucketLike & {
+  objects: Map<string, StoredR2Entry>;
+} {
+  const objects = new Map<string, StoredR2Entry>();
+  return {
+    objects,
+    async put(key, value, putOpts) {
+      if (opts.shouldFail?.()) {
+        throw new Error("Simulated R2 outage");
+      }
+      let bytes: Uint8Array;
+      if (value instanceof Uint8Array) bytes = new Uint8Array(value);
+      else if (value instanceof ArrayBuffer) bytes = new Uint8Array(value);
+      else if (typeof value === "string") bytes = new TextEncoder().encode(value);
+      else if (value instanceof Blob) bytes = new Uint8Array(await value.arrayBuffer());
+      else if (ArrayBuffer.isView(value)) bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      else bytes = new Uint8Array(await new Response(value).arrayBuffer());
+
+      const entry: StoredR2Entry = {
+        key,
+        bytes,
+        uploaded: new Date(),
+        customMetadata: putOpts?.customMetadata ? { ...putOpts.customMetadata } : undefined,
+      };
+      objects.set(key, entry);
+      return { key, size: bytes.byteLength, uploaded: entry.uploaded, customMetadata: entry.customMetadata };
+    },
+    async get(key) {
+      const entry = objects.get(key);
+      if (!entry) return null;
+      return {
+        key: entry.key,
+        size: entry.bytes.byteLength,
+        uploaded: entry.uploaded,
+        customMetadata: entry.customMetadata,
+        body: null,
+        async arrayBuffer() {
+          return entry.bytes.buffer.slice(entry.bytes.byteOffset, entry.bytes.byteOffset + entry.bytes.byteLength) as ArrayBuffer;
+        },
+      };
+    },
+    async list(listOpts) {
+      const prefix = listOpts?.prefix || "";
+      const limit = listOpts?.limit ?? 1000;
+      const matched = [...objects.values()]
+        .filter((e) => !prefix || e.key.startsWith(prefix))
+        .sort((a, b) => a.key.localeCompare(b.key))
+        .slice(0, limit)
+        .map((e) => ({
+          key: e.key,
+          size: e.bytes.byteLength,
+          uploaded: e.uploaded,
+          customMetadata: e.customMetadata,
+        }));
+      return { objects: matched, truncated: false };
+    },
+  };
+}
+
+test("optional R2 backup runs daily via DO alarm, backs up before truncation/expiry, and preserves unbacked rows on R2 errors", async () => {
+  const sql = makeDoSqlAdapter();
+  let nowMs = Date.UTC(2026, 11, 22, 10, 0, 0);
+  const store = new EventLogStore(sql, { maxRows: 12, retentionMs: LOG_RETENTION_MS });
+
+  let failR2 = false;
+  const bucket = makeMemoryR2Bucket({ shouldFail: () => failR2 });
+  const alarmsSet: number[] = [];
+  let currentAlarm: number | null = null;
+  const alarmStorage: DurableObjectAlarmStorageLike = {
+    async getAlarm() {
+      return currentAlarm;
+    },
+    async setAlarm(t) {
+      const ms = typeof t === "number" ? t : t.getTime();
+      currentAlarm = ms;
+      alarmsSet.push(ms);
+    },
+  };
+
+  const mgr = new LogBackupManager(store, {
+    bucket,
+    prefix: "hiro-manager/logs",
+    alarmStorage,
+    now: () => nowMs,
+  });
+
+  // 1. Daily alarm schedules next 00:05 UTC cleanly
+  const scheduled = await mgr.ensureDailyAlarm();
+  assert.equal(scheduled, computeNextDailyAlarmMs(nowMs));
+  assert.equal(alarmsSet.length, 1);
+  // Idempotent when already scheduled in the future
+  await mgr.ensureDailyAlarm();
+  assert.equal(alarmsSet.length, 1);
+
+  // 2. Write 5 logs and fire daily alarm -> compresses to valid .ndjson.gz
+  for (let i = 1; i <= 5; i++) {
+    store.append({ ts: nowMs + i * 1000, category: "relay", level: "info", action: "m3u8", status: 200, summary: `req-${i}` });
+  }
+  const dailyRes = await mgr.handleAlarm();
+  assert.ok(dailyRes && dailyRes.ok && !dailyRes.skipped);
+  assert.equal(dailyRes.totalRows, 5);
+  assert.equal(dailyRes.keys.length, 1);
+  assert.match(dailyRes.keys[0]!, /^hiro-manager\/logs\/2026\/12\/22\/.*-daily-id1-5\.ndjson\.gz$/);
+  assert.equal(alarmsSet.length, 2); // Rescheduled for next day
+
+  // Verify lossless gzip NDJSON contents
+  const uploadedObj = bucket.objects.get(dailyRes.keys[0]!)!;
+  const decodedLines = zlib.gunzipSync(uploadedObj.bytes).toString("utf8").trim().split("\n");
+  assert.equal(decodedLines.length, 5);
+  assert.equal((JSON.parse(decodedLines[0]!) as { summary: string }).summary, "req-1");
+  assert.equal((JSON.parse(decodedLines[4]!) as { summary: string }).summary, "req-5");
+
+  // 3. Burst 14 more logs (total 19 > maxRows=12). While R2 fails, protected sweep must NOT drop unbacked rows!
+  for (let i = 6; i <= 19; i++) {
+    store.append({ ts: nowMs + i * 1000, category: "relay", level: "warn", action: "key", status: 429, summary: `burst-${i}` });
+  }
+  failR2 = true;
+  const failedRun = await mgr.runBackup("pre-truncate");
+  assert.equal(failedRun.ok, false);
+  assert.match(failedRun.error || "", /Simulated R2 outage/);
+  assert.equal(store.getBackupState().lastBackedUpId, 5);
+
+  // Protected sweep can trim the 5 ALREADY backed-up rows, keeping all 14 unbacked-up rows intact!
+  store.sweep(nowMs + 20_000, { protectUnbackedUp: true });
+  const afterProtectedSweep = store.query({ nowMs: nowMs + 20_000, limit: 50 });
+  assert.equal(afterProtectedSweep.stats.totalRows, 14);
+  assert.equal(afterProtectedSweep.items[afterProtectedSweep.items.length - 1]!.id, 6);
+
+  // 4. R2 recovers -> pre-truncate backup archives all 14 rows and immediately trims SQLite down to <= maxRows (12)
+  failR2 = false;
+  nowMs += 6 * 60_000; // past retry cooldown
+  const preTrunc = await mgr.maybeTriggerPreTruncation();
+  assert.ok(preTrunc && preTrunc.ok && preTrunc.reason === "pre-truncate");
+  assert.equal(preTrunc.totalRows, 14);
+  assert.match(preTrunc.keys[0]!, /-pre-truncate-id6-19\.ndjson\.gz$/);
+  assert.equal(store.getBackupState().lastBackedUpId, 19);
+  assert.ok(store.query({ nowMs, limit: 50 }).stats.totalRows <= 12);
+
+  // 5. Expiry protection (>144h): unbacked row past 144h triggers pre-expire backup before deletion
+  store.append({ ts: nowMs, category: "edge", level: "warn", action: "origin-reject", status: 403, summary: "old-403" });
+  nowMs += LOG_RETENTION_MS + 60_000;
+  store.sweep(nowMs, { protectUnbackedUp: true });
+  assert.equal(store.countPendingBackup(), 1); // Protected before upload!
+  const preExp = await mgr.maybeTriggerPreTruncation();
+  assert.ok(preExp && preExp.ok && preExp.reason === "pre-expire");
+  assert.equal(preExp.totalRows, 1);
+  assert.equal(store.query({ nowMs, limit: 50 }).stats.totalRows, 0); // Now safely deleted!
+});
+
+test("admin R2 backup APIs support manual trigger, archive listing, intact binary gzip download, and path-traversal rejection", async () => {
+  const sql = makeDoSqlAdapter();
+  const bucket = makeMemoryR2Bucket();
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", LOGS_BACKUP_BUCKET: bucket, LOG_BACKUP_PREFIX: "custom/logs" },
+    { sql },
+  );
+  const env = makeEnv(coordinator, { LOGS_BACKUP_BUCKET: bucket, LOG_BACKUP_PREFIX: "custom/logs" });
+  const adminHeaders = { authorization: "Bearer super-secret-admin-pass", "content-type": "application/json" };
+
+  // Generate some traffic + admin events
+  await handleFetch(new Request("https://hiro.example/?lang=zh"), env);
+  await handleFetch(
+    new Request("https://hiro.example/_admin/config", {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({ routingStrategy: "failover" }),
+    }),
+    env,
+  );
+
+  // Manual backup via /_admin/logs/backup
+  const runRes = await handleFetch(
+    new Request("https://hiro.example/_admin/logs/backup", { method: "POST", headers: adminHeaders, body: "{}" }),
+    env,
+  );
+  assert.equal(runRes.status, 200);
+  const runJson = (await runRes.json()) as { ok: boolean; keys: string[]; totalRows: number; status: { enabled: boolean } };
+  assert.equal(runJson.ok, true);
+  assert.equal(runJson.status.enabled, true);
+  assert.ok(runJson.totalRows >= 2);
+  assert.equal(runJson.keys.length, 1);
+  const archiveKey = runJson.keys[0]!;
+  assert.ok(archiveKey.startsWith("custom/logs/"));
+
+  // List archives via /_admin/logs/backups
+  const listRes = await handleFetch(
+    new Request("https://hiro.example/_admin/logs/backups", { headers: adminHeaders }),
+    env,
+  );
+  assert.equal(listRes.status, 200);
+  const listJson = (await listRes.json()) as { ok: boolean; objects: Array<{ key: string; reason: string; count: number }> };
+  assert.equal(listJson.objects.length, 1);
+  assert.equal(listJson.objects[0]!.key, archiveKey);
+  assert.equal(listJson.objects[0]!.reason, "manual");
+
+  // Binary download via /_admin/logs/backups/download must preserve exact gzip bytes (not corrupted by UTF-8 .text())
+  const dlRes = await handleFetch(
+    new Request(`https://hiro.example/_admin/logs/backups/download?key=${encodeURIComponent(archiveKey)}`, {
+      headers: adminHeaders,
+    }),
+    env,
+  );
+  assert.equal(dlRes.status, 200);
+  assert.equal(dlRes.headers.get("content-type"), "application/gzip");
+  assert.match(dlRes.headers.get("content-disposition") || "", /attachment; filename=".*\.ndjson\.gz"/);
+  const gzBuf = Buffer.from(await dlRes.arrayBuffer());
+  const lines = zlib.gunzipSync(gzBuf).toString("utf8").trim().split("\n");
+  assert.equal(lines.length, runJson.totalRows);
+  assert.ok(lines.some((l) => l.includes("admin.config.update")));
+
+  // Path traversal & wrong prefix rejected with 404
+  const badDl = await handleFetch(
+    new Request("https://hiro.example/_admin/logs/backups/download?key=custom/logs/../../secret.ndjson.gz", {
+      headers: adminHeaders,
+    }),
+    env,
+  );
+  assert.equal(badDl.status, 404);
+
+  // Disabled deployment (no R2 bucket) returns enabled=false and rejects manual backup cleanly
+  const noR2Coord = new HiroManagerCoordinator({}, { sql: makeDoSqlAdapter() });
+  const noR2Env = makeEnv(noR2Coord);
+  const offLogs = await handleFetch(new Request("https://hiro.example/_admin/logs", { headers: adminHeaders }), noR2Env);
+  const offJson = (await offLogs.json()) as { backup: { enabled: boolean } };
+  assert.equal(offJson.backup.enabled, false);
+  const offBackup = await handleFetch(
+    new Request("https://hiro.example/_admin/logs/backup", { method: "POST", headers: adminHeaders, body: "{}" }),
+    noR2Env,
+  );
+  assert.equal(offBackup.status, 400);
 });

@@ -47,8 +47,52 @@ export interface ExecutionContextLike {
   waitUntil?(promise: Promise<unknown>): void;
 }
 
+export interface R2ObjectLike {
+  key: string;
+  size: number;
+  uploaded?: Date;
+  etag?: string;
+  customMetadata?: Record<string, string>;
+}
+
+export interface R2ObjectBodyLike extends R2ObjectLike {
+  body: ReadableStream<Uint8Array> | null;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+export interface R2ListResultLike {
+  objects: R2ObjectLike[];
+  truncated: boolean;
+  cursor?: string;
+}
+
+export interface R2BucketLike {
+  put(
+    key: string,
+    value: ArrayBuffer | ArrayBufferView | ReadableStream | string | Blob,
+    options?: {
+      httpMetadata?: { contentType?: string; contentEncoding?: string };
+      customMetadata?: Record<string, string>;
+    },
+  ): Promise<R2ObjectLike | null | void>;
+  get(key: string): Promise<R2ObjectBodyLike | null>;
+  list(options?: {
+    prefix?: string;
+    limit?: number;
+    cursor?: string;
+    include?: Array<"httpMetadata" | "customMetadata">;
+  }): Promise<R2ListResultLike>;
+}
+
+export interface DurableObjectAlarmStorageLike {
+  getAlarm?(): Promise<number | null>;
+  setAlarm?(scheduledTime: number | Date): Promise<void>;
+}
+
 export interface WorkerEnv {
   HIRO_MANAGER?: DurableObjectNamespaceLike;
+  LOGS_BACKUP_BUCKET?: R2BucketLike;
+  LOG_BACKUP_PREFIX?: string;
   ADMIN_PASSWORD?: string;
   ADMIN_TOKEN?: string;
   ALLOW_CF_ACCESS?: string;

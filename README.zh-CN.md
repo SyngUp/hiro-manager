@@ -120,7 +120,7 @@
   - **总览**：缓存综合命中率、L1 / L2 / 回源比例标尺、`1h / 24h / 7d` 交互式 SVG 趋势图、端点分布与主力源性能卡片。
   - **统一账号源池**：启停/设默认/重置冷却均采用 **0ms 乐观更新**（单 RTT 写接口直接带回最新 `overview` 并以序列号保护回滚基准），支持原位单源限流编辑、Apple ID 2FA 登录、凭证 JSON 导入导出与设备槽位管理。
   - **在线接口自测**：支持对 `/status`、`/m3u8`、`/key`、`/lyrics` 进行实时探测，可选跳过缓存、指定目标源/地区/格式并查看缓存状态与耗时。
-  - **详细事件日志（144 小时 DO SQLite）**：完整记录边缘事件（`EDGE-HIT`、`403` Origin 拦截、路由/方法拒绝、根路径跳转）、DO 缓存（`DO-HIT`、`COALESCED`）、回源与 EAFP 每次尝试链（含选中原因、延迟、状态与 Apple 曲库探测结果）、`429` 限流、在线自测与管理操作审计（`event_logs` 表，默认保留 144 小时，内置密钥字段递归脱敏、多维筛选、游标分页、5 秒实时刷新与 JSON 导出，接口 `GET /_admin/logs` / `POST /_admin/logs/clear`）。
+  - **详细事件日志（144 小时 DO SQLite + 可选 R2 归档备份）**：完整记录边缘事件（`EDGE-HIT`、`403` Origin 拦截、路由/方法拒绝、根路径跳转）、DO 缓存（`DO-HIT`、`COALESCED`）、回源与 EAFP 每次尝试链（含选中原因、延迟、状态与 Apple 曲库探测结果）、`429` 限流、在线自测与管理操作审计（`event_logs` 表，默认保留 144 小时，内置密钥字段递归脱敏、多维筛选、游标分页、5 秒实时刷新与 JSON 导出，接口 `GET /_admin/logs` / `POST /_admin/logs/clear`）。配置 `HIRO_MANAGER_LOGS_R2_BUCKET` 后自动开启可选 R2 备份，通过 DO Alarm 每天 `00:05 UTC` 及 144 小时过期/50,000 条硬上限截断前无损增量上传 `.ndjson.gz` 归档，并支持在控制台手动备份与下载历史归档。
   - **中英文双语（i18n）**：自动跟随浏览器语言，支持顶栏一键切换 `EN / 中文`（持久化至 `localStorage`）以及 `?lang=en|zh` 直达参数。
 - **安全护栏（Fail-Closed）**：
   - 访问根路径（`GET` / `HEAD /`）自动返回 `302`（`no-store`）重定向至 `/admin` 并保留查询参数（如 `?lang=zh`）。
@@ -150,6 +150,9 @@
 | `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` | Text | `12` / `600` | 全局默认回源限流配额（可在 `/admin` 修改） |
 | `HIRO_MANAGER_WORKER` | 构建变量 | `hiro-manager` | `cloudflare.config.ts` 中的可选 Worker 名称覆盖 |
 | `HIRO_MANAGER_DOMAIN` | 构建变量 | *（留空）* | `cloudflare.config.ts` 中的可选自定义域名绑定 |
+| `HIRO_MANAGER_LOGS_R2_BUCKET` | 构建变量 | *（留空 / 关闭）* | 可选 R2 存储桶名称，配置后启用每日（`00:05 UTC`）及截断前 `.ndjson.gz` 自动归档 |
+| `HIRO_MANAGER_LOGS_R2_JURISDICTION` | 构建变量 | *（留空）* | 可选 R2 区域管辖参数（如 `eu`） |
+| `LOG_BACKUP_PREFIX` | Text | `hiro-manager/logs` | 可选 R2 备份桶内的对象键前缀 |
 
 > **从旧版本升级？** 早期版本曾将 Durable Object 名称写死为 `global-us-hiro-manager` 并默认固定 `wnam`。若线上已有旧实例中的账号或桥接数据，重新部署前配置 `DO_INSTANCE_NAME=global-us-hiro-manager`（可按需搭配 `DO_LOCATION_HINT=wnam`）即可直接复用原 SQLite 实例，无需迁移数据。
 

@@ -1596,6 +1596,69 @@ export function renderAdminHtml({
     padding: 4px 0;
   }
 
+  /* ── Optional R2 Backup Drawer (Hidden unless R2 bucket bound) ── */
+  .r2-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .r2-meta {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--fg-secondary);
+    font-variant-numeric: tabular-nums;
+    margin-top: 4px;
+  }
+  .r2-err {
+    font-size: 12px;
+    color: var(--err);
+    margin-top: 4px;
+  }
+  .r2-list {
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px solid var(--outline-soft);
+    display: flex;
+    flex-direction: column;
+  }
+  .r2-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 0;
+    border-top: 1px solid var(--outline-soft);
+    font-size: 12.5px;
+  }
+  .r2-row:first-child { border-top: 0; padding-top: 2px; }
+  .r2-row-main {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .r2-file {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--fg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .r2-sub {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .r2-dl {
+    text-decoration: none;
+    flex-shrink: 0;
+  }
+
   .hidden { display: none !important; }
 </style>
 </head>
@@ -2038,8 +2101,31 @@ export function renderAdminHtml({
               <span id="logsLiveLabel" data-i18n="logsLiveOff">Live 5s</span>
             </button>
             <button id="logsRefreshBtn" class="btn btn-tonal btn-sm" type="button" data-i18n="logsRefresh">Refresh</button>
+            <button id="logsR2Btn" class="btn btn-tonal btn-sm hidden" type="button" data-i18n="logsR2Btn">R2 Backup</button>
             <button id="logsExportBtn" class="btn btn-tonal btn-sm" type="button" data-i18n="logsExport">Export</button>
             <button id="logsClearBtn" class="btn btn-danger-tonal btn-sm" style="min-width:74px" type="button" data-i18n="logsClear">Clear</button>
+          </div>
+        </div>
+
+        <div id="logsR2Drawer" class="drawer">
+          <div class="drawer-inner">
+            <div class="drawer-card">
+              <div class="r2-head">
+                <div style="min-width:0;flex:1;">
+                  <div class="section-header-left">
+                    <span class="section-title" style="font-size:14px" data-i18n="r2Title">R2 Log Archives</span>
+                    <span id="r2ActionStatus" class="inline-status"></span>
+                  </div>
+                  <div id="r2SummaryLine" class="r2-meta"></div>
+                  <div id="r2ErrorLine" class="r2-err hidden"></div>
+                </div>
+                <div class="btn-row">
+                  <button id="r2RunNowBtn" class="btn btn-primary btn-sm" style="min-width:116px" type="button" data-i18n="r2RunNow">Back up now</button>
+                  <button id="r2CloseBtn" class="btn btn-ghost btn-sm" type="button" data-i18n="btnCollapse">Close</button>
+                </div>
+              </div>
+              <div id="r2ArchiveList" class="r2-list"></div>
+            </div>
           </div>
         </div>
 
@@ -2510,6 +2596,17 @@ const I18N = {
     logsRawDetail: "Full Event Payload",
     logsCopyDetail: "Copy JSON",
     logsCopiedDetail: "Copied",
+    logsR2Btn: "R2 Backup",
+    r2Title: "R2 Log Archives",
+    r2RunNow: "Back up now",
+    r2BackingUp: "Uploading gzip archive",
+    r2DoneOk: "Backed up {rows} rows ({bytes})",
+    r2DoneSkipped: "Already up to date",
+    r2DoneFail: "Backup failed",
+    r2SummaryPrefix: "Prefix {prefix} · {pending} pending · daily 00:05 UTC & pre-truncation",
+    r2SummaryLast: " · last {time} ({reason}, {rows} rows)",
+    r2ArchivesEmpty: "No R2 backup archives yet. Daily or pre-truncation runs will appear here.",
+    r2ArchiveDownload: "Download",
     networkErr: "Network request failed",
     rollbackErr: "Action failed and was rolled back",
   },
@@ -2804,6 +2901,17 @@ const I18N = {
     logsRawDetail: "完整明细载荷",
     logsCopyDetail: "复制 JSON",
     logsCopiedDetail: "已复制",
+    logsR2Btn: "R2 备份",
+    r2Title: "R2 日志归档备份",
+    r2RunNow: "立即备份",
+    r2BackingUp: "正在压缩并上传 R2",
+    r2DoneOk: "已备份 {rows} 条（{bytes}）",
+    r2DoneSkipped: "当前日志已全部备份",
+    r2DoneFail: "备份失败",
+    r2SummaryPrefix: "前缀 {prefix} · 待备份 {pending} 条 · 每日 00:05 UTC 及截断前自动备份",
+    r2SummaryLast: " · 上次 {time}（{reason}，{rows} 条）",
+    r2ArchivesEmpty: "暂无 R2 归档文件，每日定时或触发截断前备份后将显示在此处。",
+    r2ArchiveDownload: "下载",
     networkErr: "网络请求失败",
     rollbackErr: "操作失败，已回滚",
   },
@@ -2857,6 +2965,9 @@ const state = {
     searchTimer: 0,
     confirmClearArmed: false,
     confirmClearTimer: 0,
+    backup: null,
+    r2Open: false,
+    r2Objects: [],
   },
 };
 
@@ -2937,6 +3048,7 @@ function setLang(next, { persist = true } = {}) {
   if (state.logs.loaded) {
     renderLogsStats();
     renderLogsList();
+    renderR2BackupPanel();
   }
   updateLogsLiveButton();
 }
@@ -4434,14 +4546,86 @@ async function loadLogs({ append = false, silent = false } = {}) {
       state.logs.hasMore = Boolean(res.data.hasMore);
       state.logs.nextBeforeId = res.data.nextBeforeId ?? null;
       state.logs.stats = res.data.stats || null;
+      state.logs.backup = res.data.backup || null;
       state.logs.loaded = true;
       renderLogsStats();
       renderLogsList();
+      renderR2BackupPanel();
     } else if (!silent) {
       setStatus("logsStatsStatus", res.data?.msg || t("loadFail"), "err", 3500);
     }
   } finally {
     state.logs.loading = false;
+  }
+}
+
+function renderR2BackupPanel() {
+  const b = state.logs.backup;
+  const enabled = Boolean(b && b.enabled);
+  const btn = $("logsR2Btn");
+  const drawer = $("logsR2Drawer");
+  if (!btn || !drawer) return;
+  btn.classList.toggle("hidden", !enabled);
+  if (!enabled) {
+    state.logs.r2Open = false;
+    drawer.classList.remove("open");
+    return;
+  }
+  btn.classList.toggle("active", state.logs.r2Open);
+  btn.textContent = t("logsR2Btn");
+  drawer.classList.toggle("open", state.logs.r2Open);
+
+  let summary = t("r2SummaryPrefix", { prefix: b.prefix || "hiro-manager/logs", pending: fmtNum(b.pendingRows || 0) });
+  if (b.lastBackupAt) {
+    summary += t("r2SummaryLast", {
+      time: fmtLogTimeShort(b.lastBackupAt),
+      reason: b.lastBackupReason || "archive",
+      rows: fmtNum(b.lastBackupCount || 0),
+    });
+  }
+  $("r2SummaryLine").textContent = summary;
+
+  const errEl = $("r2ErrorLine");
+  if (b.lastBackupError) {
+    errEl.textContent = b.lastBackupError;
+    errEl.classList.remove("hidden");
+  } else {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+
+  const listEl = $("r2ArchiveList");
+  const objs = state.logs.r2Objects || [];
+  if (!objs.length) {
+    listEl.innerHTML = '<div class="field-help" style="margin:4px 0 0">' + escapeHtml(t("r2ArchivesEmpty")) + "</div>";
+    return;
+  }
+  listEl.innerHTML = objs.map((o) => {
+    const parts = [
+      o.reason || "archive",
+      o.count != null ? fmtNum(o.count) + " rows" : "",
+      fmtBytes(o.size || 0),
+      o.uploadedAt ? fmtLogTimeShort(o.uploadedAt) : "",
+    ].filter(Boolean);
+    const dlUrl = "/_admin/logs/backups/download?key=" + encodeURIComponent(o.key);
+    return (
+      '<div class="r2-row">' +
+        '<div class="r2-row-main">' +
+          '<span class="r2-file" title="' + escapeHtml(o.key) + '">' + escapeHtml(o.filename || o.key) + "</span>" +
+          '<span class="r2-sub">' + escapeHtml(parts.join(" · ")) + "</span>" +
+        "</div>" +
+        '<a class="btn btn-xs r2-dl" href="' + dlUrl + '" download>' + escapeHtml(t("r2ArchiveDownload")) + "</a>" +
+      "</div>"
+    );
+  }).join("");
+}
+
+async function loadR2Backups() {
+  const res = await api("/_admin/logs/backups?limit=20", { method: "GET" });
+  if (res.ok && res.data?.ok) {
+    state.logs.backup = res.data.status || state.logs.backup;
+    state.logs.r2Objects = Array.isArray(res.data.objects) ? res.data.objects : [];
+    renderR2BackupPanel();
   }
 }
 
@@ -4912,6 +5096,41 @@ function wireEvents() {
   $("logsRefreshBtn").addEventListener("click", () => loadLogs());
   $("logsMoreBtn").addEventListener("click", () => loadLogs({ append: true }));
   $("logsExportBtn").addEventListener("click", exportLogsJson);
+  $("logsR2Btn").addEventListener("click", () => {
+    state.logs.r2Open = !state.logs.r2Open;
+    renderR2BackupPanel();
+    if (state.logs.r2Open) loadR2Backups();
+  });
+  $("r2CloseBtn").addEventListener("click", () => {
+    state.logs.r2Open = false;
+    renderR2BackupPanel();
+  });
+  $("r2RunNowBtn").addEventListener("click", async () => {
+    const btn = $("r2RunNowBtn");
+    btn.disabled = true;
+    setStatus("r2ActionStatus", t("r2BackingUp"), "");
+    try {
+      const res = await api("/_admin/logs/backup", { method: "POST", body: "{}" });
+      if (res.ok && res.data?.ok) {
+        if (res.data.status) state.logs.backup = res.data.status;
+        setStatus(
+          "r2ActionStatus",
+          res.data.skipped
+            ? t("r2DoneSkipped")
+            : t("r2DoneOk", { rows: fmtNum(res.data.totalRows || 0), bytes: fmtBytes(res.data.totalBytes || 0) }),
+          "ok",
+          3200,
+        );
+        await Promise.all([loadR2Backups(), loadLogs({ silent: true })]);
+      } else {
+        if (res.data?.status) state.logs.backup = res.data.status;
+        renderR2BackupPanel();
+        setStatus("r2ActionStatus", res.data?.error || res.data?.msg || t("r2DoneFail"), "err", 4000);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
   $("logsLiveBtn").addEventListener("click", () => {
     state.logs.live = !state.logs.live;
     updateLogsLiveButton();

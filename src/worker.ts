@@ -471,8 +471,17 @@ async function handleAdminRoutes(
   if (!env.HIRO_MANAGER) return adminJson(503, { ok: false, msg: "HiroManager DO binding missing" });
 
   const doPath = path.replace(/^\/_admin/, "/admin");
-  if (method === "GET" && (doPath === "/admin/overview" || doPath === "/admin/metrics" || doPath === "/admin/logs")) {
+  if (
+    method === "GET" &&
+    (doPath === "/admin/overview" ||
+      doPath === "/admin/metrics" ||
+      doPath === "/admin/logs" ||
+      doPath === "/admin/logs/backups")
+  ) {
     await Promise.all([flushEdgeHitsToDo(env), flushEdgeLogsToDo(env)]);
+  }
+  if (method === "POST" && doPath === "/admin/logs/backup") {
+    await flushEdgeLogsToDo(env);
   }
   const stub = getDoStub(env);
   const initHeaders: Record<string, string> = {
@@ -503,15 +512,26 @@ async function handleAdminRoutes(
     invalidateEdgeMeta(env);
   }
 
+  const resHeaders: Record<string, string> = {
+    "content-type": doRes.headers.get("content-type") || "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+  };
+  const disp = doRes.headers.get("content-disposition");
+  if (disp) {
+    resHeaders["content-disposition"] = disp;
+    const bodyBuf = await doRes.arrayBuffer();
+    return new Response(bodyBuf, {
+      status: doRes.status,
+      headers: resHeaders,
+    });
+  }
+
   const bodyText = await doRes.text();
   return new Response(bodyText, {
     status: doRes.status,
-    headers: {
-      "content-type": doRes.headers.get("content-type") || "application/json; charset=utf-8",
-      "cache-control": "no-store",
-      "x-content-type-options": "nosniff",
-      "x-frame-options": "DENY",
-    },
+    headers: resHeaders,
   });
 }
 

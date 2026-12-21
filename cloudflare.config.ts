@@ -3,6 +3,8 @@ import * as entrypoint from "./src/worker.ts" with { type: "cf-worker" };
 
 const name = process.env.HIRO_MANAGER_WORKER || "hiro-manager";
 const domain = process.env.HIRO_MANAGER_DOMAIN || "";
+const logsR2Bucket = (process.env.HIRO_MANAGER_LOGS_R2_BUCKET || "").trim();
+const logsR2Jurisdiction = (process.env.HIRO_MANAGER_LOGS_R2_JURISDICTION || "").trim();
 
 export default defineConfig({
   worker: {
@@ -15,6 +17,15 @@ export default defineConfig({
         worker: name,
         exportName: "HiroManager",
       }),
+      ...(logsR2Bucket
+        ? {
+            LOGS_BACKUP_BUCKET: bindings.r2({
+              name: logsR2Bucket,
+              ...(logsR2Jurisdiction ? { jurisdiction: logsR2Jurisdiction } : {}),
+            }),
+          }
+        : {}),
+      LOG_BACKUP_PREFIX: bindings.text(process.env.LOG_BACKUP_PREFIX || "hiro-manager/logs"),
       ADMIN_PASSWORD: bindings.secret(),
       ALLOW_CF_ACCESS: bindings.text(process.env.ALLOW_CF_ACCESS || "false"),
       ALLOWED_ORIGINS: bindings.text(
