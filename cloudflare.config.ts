@@ -1,8 +1,10 @@
-import { bindings, defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/worker.ts" with { type: "cf-worker" };
 
 const name = process.env.HIRO_MANAGER_WORKER || "hiro-manager";
 const domain = process.env.HIRO_MANAGER_DOMAIN || "";
+const routePattern = (process.env.HIRO_MANAGER_ROUTE || "").trim();
+const routeZone = (process.env.HIRO_MANAGER_ROUTE_ZONE || "").trim();
 const logsR2Bucket = (process.env.HIRO_MANAGER_LOGS_R2_BUCKET || "").trim();
 const logsR2Jurisdiction = (process.env.HIRO_MANAGER_LOGS_R2_JURISDICTION || "").trim();
 const analyticsDataset = (process.env.HIRO_MANAGER_ANALYTICS_DATASET || "").trim();
@@ -13,6 +15,16 @@ export default defineConfig({
     entrypoint,
     compatibilityDate: "2026-11-04",
     ...(domain ? { domains: [domain], workersDev: false, previewUrls: false } : {}),
+    ...(routePattern
+      ? {
+          triggers: [
+            triggers.fetch({
+              pattern: routePattern,
+              ...(routeZone ? { zone: routeZone } : {}),
+            }),
+          ],
+        }
+      : {}),
     observability: {
       enabled: true,
       headSamplingRate: 1,
