@@ -79,6 +79,7 @@ export async function issueAdminCookie(
   request: Request,
   env?: Partial<WorkerEnv>,
   nowMs = Date.now(),
+  cookiePath = "/",
 ): Promise<string> {
   const secret = getAdminSecret(env);
   if (!secret) throw new Error("ADMIN_PASSWORD not configured");
@@ -91,9 +92,10 @@ export async function issueAdminCookie(
   const isLocalHttp =
     url.protocol === "http:" &&
     (url.hostname === "127.0.0.1" || url.hostname === "localhost");
+  const safePath = cookiePath && cookiePath.startsWith("/") ? cookiePath : "/";
   const attrs = [
     `${COOKIE_NAME}=${token}`,
-    "Path=/",
+    `Path=${safePath}`,
     "HttpOnly",
     "SameSite=Strict",
     `Max-Age=${SESSION_TTL_SEC}`,
@@ -102,14 +104,15 @@ export async function issueAdminCookie(
   return attrs.join("; ");
 }
 
-export function clearAdminCookie(request: Request): string {
+export function clearAdminCookie(request: Request, cookiePath = "/"): string {
   const url = new URL(request.url);
   const isLocalHttp =
     url.protocol === "http:" &&
     (url.hostname === "127.0.0.1" || url.hostname === "localhost");
+  const safePath = cookiePath && cookiePath.startsWith("/") ? cookiePath : "/";
   const attrs = [
     `${COOKIE_NAME}=`,
-    "Path=/",
+    `Path=${safePath}`,
     "HttpOnly",
     "SameSite=Strict",
     "Max-Age=0",

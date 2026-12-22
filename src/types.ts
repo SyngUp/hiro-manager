@@ -89,8 +89,20 @@ export interface DurableObjectAlarmStorageLike {
   setAlarm?(scheduledTime: number | Date): Promise<void>;
 }
 
+export interface AnalyticsEngineDataPoint {
+  blobs?: Array<string | ArrayBuffer | null>;
+  doubles?: number[];
+  indexes?: Array<string | ArrayBuffer | null>;
+}
+
+export interface AnalyticsEngineDatasetLike {
+  writeDataPoint(event?: AnalyticsEngineDataPoint): void;
+}
+
 export interface WorkerEnv {
   HIRO_MANAGER?: DurableObjectNamespaceLike;
+  HIRO_AE?: AnalyticsEngineDatasetLike;
+  MOUNT_PREFIX?: string;
   LOGS_BACKUP_BUCKET?: R2BucketLike;
   LOG_BACKUP_PREFIX?: string;
   ADMIN_PASSWORD?: string;

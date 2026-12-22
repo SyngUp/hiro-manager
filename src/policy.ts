@@ -91,6 +91,20 @@ export function checkRequestAccess(
     return { ok: true, origin };
   }
 
+  // Same-origin browser GET/HEAD requests omit the Origin header and send
+  // Sec-Fetch-Site: same-origin. Allow them when the request's own origin is
+  // explicitly on the allowlist (e.g. when mounted under demo.amdl.dev/wrapper).
+  if (fetchSite === "same-origin") {
+    try {
+      const reqOrigin = new URL(request.url).origin;
+      if (allowedOrigins.has(reqOrigin)) {
+        return { ok: true, origin: reqOrigin };
+      }
+    } catch {
+      // Fall through to enforce check.
+    }
+  }
+
   if (enforce) {
     return {
       ok: false,

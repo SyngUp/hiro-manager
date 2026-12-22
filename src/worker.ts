@@ -42,7 +42,11 @@ const edgeMetaFlightByBinding = new WeakMap<DurableObjectNamespaceLike, Promise<
 const edgeMetaGenByBinding = new WeakMap<DurableObjectNamespaceLike, number>();
 const edgeHitsByBinding = new WeakMap<
   DurableObjectNamespaceLike,
-  { counts: Map<WrapperRouteKind, number>; total: number; lastFlushAt: number }
+  {
+    counts: Map<string, { routeKind: WrapperRouteKind; region: string; keyFormat: string; count: number }>;
+    total: number;
+    lastFlushAt: number;
+  }
 >();
 const edgeLogsByBinding = new WeakMap<
   DurableObjectNamespaceLike,
@@ -150,10 +154,82 @@ async function flushEdgeLogsToDo(env: WorkerEnv): Promise<void> {
   await p;
 }
 
+function normalizeMountPrefix(raw?: string): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed || trimmed === "/") return "";
+  const withLead = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const clean = withLead.replace(/\/+$/, "");
+  return /^\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/.test(clean) ? clean : "";
+}
+
+export function resolveMountedPath(
+  pathname: string,
+  env?: Partial<WorkerEnv>,
+): { basePath: string; innerPath: string } {
+  const norm = pathname.replace(/\/+$/, "") || "/";
+  const prefix = normalizeMountPrefix(env?.MOUNT_PREFIX);
+  if (prefix) {
+    if (norm === prefix) return { basePath: prefix, innerPath: "/" };
+    if (norm.startsWith(`${prefix}/`)) {
+      return { basePath: prefix, innerPath: norm.slice(prefix.length) || "/" };
+    }
+  }
+  return { basePath: "", innerPath: norm };
+}
+
+function writeHiroAnalytics(
+  env: WorkerEnv,
+  meta: EdgeRequestMeta,
+  info: {
+    routeKind: string;
+    cacheState: string;
+    outcome: string;
+    sourceId?: string;
+    region?: string;
+    keyFormat?: string;
+    limitKind?: string;
+    status: number;
+    latencyMs: number;
+    attempts?: number;
+    failover?: boolean;
+    responseBytes?: number;
+  },
+): void {
+  const ae = env.HIRO_AE;
+  if (!ae || typeof ae.writeDataPoint !== "function") return;
+  try {
+    const clean = (v?: string) => String(v || "").trim().slice(0, 96);
+    ae.writeDataPoint({
+      indexes: [clean(info.routeKind) || "other"],
+      blobs: [
+        clean(info.routeKind),
+        clean(info.cacheState),
+        clean(info.outcome),
+        clean(info.sourceId),
+        clean(info.region),
+        clean(info.keyFormat),
+        clean(meta.colo),
+        clean(meta.country),
+        clean(info.limitKind),
+      ],
+      doubles: [
+        Math.max(0, Math.round(info.status)),
+        Math.max(0, Math.round(info.latencyMs)),
+        Math.max(0, Math.round(info.attempts ?? 0)),
+        info.failover ? 1 : 0,
+        Math.max(0, Math.round(info.responseBytes ?? 0)),
+      ],
+    });
+  } catch {
+    // Analytics Engine writes must never disrupt live traffic.
+  }
+}
+
 function recordEdgeHitInIsolate(
   env: WorkerEnv,
   routeKind: WrapperRouteKind,
   ctx?: ExecutionContextLike | null,
+  dims?: { region?: string; keyFormat?: string },
 ): void {
   const ns = env.HIRO_MANAGER;
   if (!ns) return;
@@ -162,7 +238,12 @@ function recordEdgeHitInIsolate(
     buf = { counts: new Map(), total: 0, lastFlushAt: Date.now() };
     edgeHitsByBinding.set(ns, buf);
   }
-  buf.counts.set(routeKind, (buf.counts.get(routeKind) ?? 0) + 1);
+  const region = String(dims?.region || "").trim().toLowerCase();
+  const keyFormat = String(dims?.keyFormat || "").trim().toLowerCase();
+  const key = `${routeKind}|${region}|${keyFormat}`;
+  const prev = buf.counts.get(key);
+  if (prev) prev.count += 1;
+  else buf.counts.set(key, { routeKind, region, keyFormat, count: 1 });
   buf.total += 1;
 
   const now = Date.now();
@@ -179,9 +260,16 @@ async function flushEdgeHitsToDo(env: WorkerEnv): Promise<void> {
   const buf = edgeHitsByBinding.get(ns);
   if (!buf || buf.total === 0) return;
 
-  const items: Array<{ routeKind: WrapperRouteKind; count: number }> = [];
-  for (const [routeKind, count] of buf.counts) {
-    if (count > 0) items.push({ routeKind, count });
+  const items: Array<{ routeKind: WrapperRouteKind; count: number; region?: string; keyFormat?: string }> = [];
+  for (const entry of buf.counts.values()) {
+    if (entry.count > 0) {
+      items.push({
+        routeKind: entry.routeKind,
+        count: entry.count,
+        ...(entry.region ? { region: entry.region } : {}),
+        ...(entry.keyFormat ? { keyFormat: entry.keyFormat } : {}),
+      });
+    }
   }
   buf.counts.clear();
   buf.total = 0;
@@ -310,10 +398,12 @@ async function handleAdminRoutes(
   env: WorkerEnv,
   url: URL,
   ctx?: ExecutionContextLike | null,
+  basePath = "",
 ): Promise<Response> {
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const method = request.method.toUpperCase();
   const meta = extractRequestMeta(request, url);
+  const cookiePath = basePath || "/";
 
   if (path === "/admin") {
     if (method !== "GET" && method !== "HEAD") {
@@ -324,7 +414,8 @@ async function handleAdminRoutes(
     const html = renderAdminHtml({
       adminEnabled: enabled,
       authenticated,
-      origin: url.origin,
+      origin: `${url.origin}${basePath}`,
+      basePath,
     });
     return new Response(method === "HEAD" ? null : html, {
       status: 200,
@@ -405,7 +496,7 @@ async function handleAdminRoutes(
       );
       return adminJson(401, { ok: false, msg: "管理密码错误" });
     }
-    const cookie = await issueAdminCookie(request, env);
+    const cookie = await issueAdminCookie(request, env, Date.now(), cookiePath);
     recordEdgeLogInIsolate(
       env,
       {
@@ -443,7 +534,7 @@ async function handleAdminRoutes(
       ctx,
       true,
     );
-    return adminJson(200, { ok: true }, { "set-cookie": clearAdminCookie(request) });
+    return adminJson(200, { ok: true }, { "set-cookie": clearAdminCookie(request, cookiePath) });
   }
 
   const auth = await checkAdminAuth(request, env);
@@ -547,11 +638,13 @@ export async function handleFetch(
 ): Promise<Response> {
   const startedAt = Date.now();
   const url = new URL(request.url);
-  const pathname = url.pathname.replace(/\/+$/, "") || "/";
+  const { basePath, innerPath: pathname } = resolveMountedPath(url.pathname, env);
+  const innerUrl = basePath ? new URL(`${url.origin}${pathname}${url.search}`) : url;
   const method = request.method.toUpperCase();
 
   if (pathname === "/" && (method === "GET" || method === "HEAD")) {
     const meta = extractRequestMeta(request, url);
+    const redirectTarget = `${basePath}/admin${url.search}`;
     recordEdgeLogInIsolate(
       env,
       {
@@ -563,15 +656,15 @@ export async function handleFetch(
         status: 302,
         clientIp: meta.clientIp,
         durationMs: Math.max(0, Date.now() - startedAt),
-        summary: `Redirect / → /admin${url.search}`,
-        detail: { target: `/admin${url.search}`, ...meta },
+        summary: `Redirect ${basePath || "/"} → ${redirectTarget}`,
+        detail: { target: redirectTarget, ...meta },
       },
       ctx,
     );
     return new Response(null, {
       status: 302,
       headers: {
-        location: `/admin${url.search}`,
+        location: redirectTarget,
         "cache-control": "no-store",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
@@ -581,7 +674,7 @@ export async function handleFetch(
   }
 
   if (pathname === "/admin" || pathname.startsWith("/_admin/")) {
-    return handleAdminRoutes(request, env, url, ctx);
+    return handleAdminRoutes(request, env, innerUrl, ctx, basePath);
   }
 
   const meta = extractRequestMeta(request, url);
@@ -620,6 +713,14 @@ export async function handleFetch(
 
   const access = checkRequestAccess(request, effectiveEnv);
   if (!access.ok) {
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    writeHiroAnalytics(env, meta, {
+      routeKind: "reject",
+      cacheState: "NONE",
+      outcome: "origin-reject",
+      status: access.status,
+      latencyMs: elapsedMs,
+    });
     recordEdgeLogInIsolate(
       env,
       {
@@ -630,7 +731,7 @@ export async function handleFetch(
         path: meta.requestPath,
         status: access.status,
         clientIp: meta.clientIp,
-        durationMs: Math.max(0, Date.now() - startedAt),
+        durationMs: elapsedMs,
         summary: `${access.status} ${access.msg}${meta.origin ? ` (${meta.origin})` : ""}`,
         detail: {
           reason: access.msg,
@@ -655,8 +756,16 @@ export async function handleFetch(
     });
   }
 
-  const route = parseWrapperRoute(url, edgeMeta?.output);
+  const route = parseWrapperRoute(innerUrl, edgeMeta?.output);
   if (!route.ok) {
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    writeHiroAnalytics(env, meta, {
+      routeKind: "reject",
+      cacheState: "NONE",
+      outcome: "route-reject",
+      status: route.status,
+      latencyMs: elapsedMs,
+    });
     recordEdgeLogInIsolate(
       env,
       {
@@ -667,7 +776,7 @@ export async function handleFetch(
         path: meta.requestPath,
         status: route.status,
         clientIp: meta.clientIp,
-        durationMs: Math.max(0, Date.now() - startedAt),
+        durationMs: elapsedMs,
         summary: `${route.status} ${route.msg}`,
         detail: { reason: route.msg, ...meta },
       },
@@ -682,16 +791,30 @@ export async function handleFetch(
   if (cache) {
     const cached = await cache.match(cacheRequest);
     if (cached) {
-      recordEdgeHitInIsolate(env, route.kind, ctx);
+      const keyFmt = cached.headers.get("x-relay-key-format");
+      recordEdgeHitInIsolate(env, route.kind, ctx, {
+        region: route.region,
+        keyFormat: keyFmt || route.targetKeyFormat || "",
+      });
       const bodyText = method === "HEAD" ? null : await cached.text();
       const extraHeaders: Record<string, string> = {};
-      const keyFmt = cached.headers.get("x-relay-key-format");
       if (keyFmt) extraHeaders["x-relay-key-format"] = keyFmt;
       const sourceHdr = cached.headers.get("x-relay-source");
       if (sourceHdr) extraHeaders["x-relay-source"] = sourceHdr;
       const elapsedMs = Math.max(0, Date.now() - startedAt);
       const adamId = (url.searchParams.get("adamId") || "").trim();
       const sourceIdOnly = sourceHdr ? sourceHdr.replace(/^(?:native|relay):/, "") : "";
+      writeHiroAnalytics(env, meta, {
+        routeKind: route.kind,
+        cacheState: "EDGE-HIT",
+        outcome: cached.status === 200 ? "ok" : cached.status >= 500 ? "server-error" : "client-error",
+        sourceId: sourceIdOnly,
+        region: route.region,
+        keyFormat: keyFmt || route.targetKeyFormat || "",
+        status: cached.status,
+        latencyMs: elapsedMs,
+        responseBytes: bodyText ? bodyText.length : 0,
+      });
       recordEdgeLogInIsolate(
         env,
         {
@@ -788,6 +911,29 @@ export async function handleFetch(
   if (failoverHdr) extraHeaders["x-relay-failover"] = failoverHdr;
   const attemptsHdr = doResponse.headers.get("x-relay-attempts");
   if (attemptsHdr) extraHeaders["x-relay-attempts"] = attemptsHdr;
+  const limitKindHdr = doResponse.headers.get("x-relay-limit-kind") || "";
+
+  writeHiroAnalytics(env, meta, {
+    routeKind: route.kind,
+    cacheState,
+    outcome:
+      doResponse.status === 429
+        ? "rate-limited"
+        : doResponse.status >= 500
+          ? "server-error"
+          : doResponse.status >= 400
+            ? "client-error"
+            : "ok",
+    sourceId: sourceHdr ? sourceHdr.replace(/^(?:native|relay):/, "") : "",
+    region: route.region,
+    keyFormat: keyFmt || route.targetKeyFormat || "",
+    limitKind: limitKindHdr,
+    status: doResponse.status,
+    latencyMs: Math.max(0, Date.now() - startedAt),
+    attempts: Number(attemptsHdr) || 0,
+    failover: failoverHdr === "1",
+    responseBytes: bodyText.length,
+  });
 
   const { edgeTTL: maxEdgeTTL } = cacheTTLsForKind(route.kind, doResponse.status, bodyText);
   const l2Remaining = Number(doResponse.headers.get("x-relay-l2-remaining"));

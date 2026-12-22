@@ -2,18 +2,21 @@ export interface RenderAdminHtmlOptions {
   adminEnabled?: boolean;
   authenticated?: boolean;
   origin?: string;
+  basePath?: string;
 }
 
 export function renderAdminHtml({
   adminEnabled = true,
   authenticated = false,
   origin = "",
+  basePath = "",
 }: RenderAdminHtmlOptions = {}): string {
   const safeOrigin = String(origin || "").replace(/[<>&"']/g, "");
+  const safeBasePath = String(basePath || "").replace(/\/+$/, "").replace(/[^a-zA-Z0-9/_-]/g, "");
   const enabledAttr = adminEnabled ? "1" : "0";
   const authAttr = authenticated ? "1" : "0";
   return `<!DOCTYPE html>
-<html lang="en" data-admin-enabled="${enabledAttr}" data-admin-auth="${authAttr}">
+<html lang="en" data-admin-enabled="${enabledAttr}" data-admin-auth="${authAttr}" data-base-path="${safeBasePath}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -2325,6 +2328,7 @@ const I18N = {
     rangeAria: "Time range",
     heroTotalUnit: "{n} reqs",
     heroAvgLat: "Avg {ms} ms",
+    heroAvgP95Lat: "Avg {ms} ms · P95 {p95} ms",
     heroAllCached: "100% cached",
     heroWaiting: "Awaiting traffic",
     rulerAria: "Cache hit ratio bar",
@@ -2332,6 +2336,7 @@ const I18N = {
     legDo: "L2 DO {n}",
     legOrigin: "Origin {n}",
     heroFailovers: "EAFP failovers: {n}",
+    heroFailovers429: "Failovers: {n} · 429: {rl}",
     epMixEyebrow: "Endpoint Traffic Mix",
     pulseClients: "24h clients {clients} · {inflight} active",
     ovSourcesK: "Active Pool",
@@ -2630,6 +2635,7 @@ const I18N = {
     rangeAria: "统计时间范围",
     heroTotalUnit: "{n} 请求",
     heroAvgLat: "均延迟 {ms} ms",
+    heroAvgP95Lat: "均 {ms} ms · P95 {p95} ms",
     heroAllCached: "全缓存命中",
     heroWaiting: "等待流量",
     rulerAria: "缓存命中比例标尺",
@@ -2637,6 +2643,7 @@ const I18N = {
     legDo: "L2 DO {n}",
     legOrigin: "回源 {n}",
     heroFailovers: "EAFP 故障转移 {n} 次",
+    heroFailovers429: "故障转移 {n} · 429 限流 {rl}",
     epMixEyebrow: "端点流量分布",
     pulseClients: "24h 客户端 {clients} · {inflight} 并发",
     ovSourcesK: "在线源池",
@@ -3176,9 +3183,11 @@ function initEyeButtons() {
   });
 }
 
+const BASE_PATH = document.documentElement.dataset.basePath || "";
 async function api(path, opts = {}) {
   try {
-    const res = await fetch(path, {
+    const targetPath = path.startsWith("/") ? BASE_PATH + path : path;
+    const res = await fetch(targetPath, {
       credentials: "same-origin",
       headers: { "content-type": "application/json", ...(opts.headers || {}) },
       ...opts,
@@ -3342,7 +3351,9 @@ function renderAnalytics(ov) {
   $("heroTotalUnit").textContent = t("heroTotalUnit", { n: fmtNum(tel.totalRequests) });
   $("heroDelta").textContent =
     tel.avgLatencyMs !== null
-      ? t("heroAvgLat", { ms: tel.avgLatencyMs })
+      ? (typeof tel.p95LatencyMs === "number"
+          ? t("heroAvgP95Lat", { ms: tel.avgLatencyMs, p95: tel.p95LatencyMs })
+          : t("heroAvgLat", { ms: tel.avgLatencyMs }))
       : (tel.totalRequests > 0 ? t("heroAllCached") : t("heroWaiting"));
 
   // 48-tick proportional segmented ruler
@@ -3373,7 +3384,10 @@ function renderAnalytics(ov) {
   $("legEdge").textContent = t("legEdge", { n: fmtNum(tel.edgeHits) });
   $("legDo").textContent = t("legDo", { n: fmtNum(tel.doHits + tel.coalesced) });
   $("legOrigin").textContent = t("legOrigin", { n: fmtNum(tel.originOk + tel.originErr) });
-  $("heroExtraStat").textContent = t("heroFailovers", { n: fmtNum(tel.failovers) });
+  $("heroExtraStat").textContent =
+    (tel.rateLimited || 0) > 0
+      ? t("heroFailovers429", { n: fmtNum(tel.failovers), rl: fmtNum(tel.rateLimited) })
+      : t("heroFailovers", { n: fmtNum(tel.failovers) });
 
   // Endpoint Distribution Bars
   const eps = [
@@ -3396,8 +3410,9 @@ function renderAnalytics(ov) {
   const enabledSources = sources.filter((s) => s.enabled);
   const c = ov.metrics?.cache || { memoryEntries: 0, sqliteEntries: 0, sqliteBytes: 0 };
   const cacheCount = c.sqliteEntries || c.memoryEntries || 0;
+  const uniqueClients = Math.max(tel.uniqueClients || 0, ov.metrics?.activeClients24h || 0);
   $("pulseClients").textContent = t("pulseClients", {
-    clients: fmtNum(ov.metrics?.activeClients24h || 0),
+    clients: fmtNum(uniqueClients),
     inflight: ov.metrics?.activeGlobalInFlight || 0,
   });
   $("ovSources").textContent = enabledSources.length + " / " + sources.length;
@@ -4607,7 +4622,7 @@ function renderR2BackupPanel() {
       fmtBytes(o.size || 0),
       o.uploadedAt ? fmtLogTimeShort(o.uploadedAt) : "",
     ].filter(Boolean);
-    const dlUrl = "/_admin/logs/backups/download?key=" + encodeURIComponent(o.key);
+    const dlUrl = BASE_PATH + "/_admin/logs/backups/download?key=" + encodeURIComponent(o.key);
     return (
       '<div class="r2-row">' +
         '<div class="r2-row-main">' +

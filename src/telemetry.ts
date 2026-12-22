@@ -12,6 +12,7 @@ export interface TelemetryBucketPoint {
   coalesced: number;
   originOk: number;
   originErr: number;
+  rateLimited: number;
   failovers: number;
   hitRate: number;
   avgLatencyMs: number | null;
@@ -22,6 +23,17 @@ export interface EndpointBreakdown {
   m3u8: number;
   lyrics: number;
   status: number;
+}
+
+export interface KeyFormatBreakdown {
+  aes128cbc: number;
+  x86: number;
+}
+
+export interface RegionTrafficStat {
+  region: string;
+  requests: number;
+  sharePct: number;
 }
 
 export interface SourceTrafficStat {
@@ -42,11 +54,18 @@ export interface TelemetrySummary {
   coalesced: number;
   originOk: number;
   originErr: number;
+  rateLimited: number;
   failovers: number;
   cacheHits: number;
   hitRate: number;
   avgLatencyMs: number | null;
+  p50LatencyMs: number | null;
+  p95LatencyMs: number | null;
+  p99LatencyMs: number | null;
+  uniqueClients: number;
   endpoints: EndpointBreakdown;
+  keyFormats: KeyFormatBreakdown;
+  regions: RegionTrafficStat[];
   series: TelemetryBucketPoint[];
   sources: SourceTrafficStat[];
 }
@@ -54,6 +73,8 @@ export interface TelemetrySummary {
 export interface EdgeHitBatchItem {
   routeKind: WrapperRouteKind;
   count: number;
+  region?: string;
+  keyFormat?: string;
 }
 
 const MINUTE_MS = 60_000;
@@ -61,6 +82,11 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const MIN_RETENTION_MS = 2 * HOUR_MS;
 const HOUR_RETENTION_MS = 10 * DAY_MS;
+
+// Upper bounds in ms for the 8 latency histogram buckets; bucket 7 is > 5000ms.
+const LATENCY_BOUNDS_MS = [50, 100, 250, 500, 1000, 2500, 5000] as const;
+
+type LatencyHistogram = [number, number, number, number, number, number, number, number];
 
 type BucketRow = {
   bucketTs: number;
@@ -70,13 +96,17 @@ type BucketRow = {
   coalesced: number;
   originOk: number;
   originErr: number;
+  rateLimited: number;
   failovers: number;
   latencySumMs: number;
   latencyCount: number;
+  lat: LatencyHistogram;
   epKey: number;
   epM3u8: number;
   epLyrics: number;
   epStatus: number;
+  fmtAes: number;
+  fmtX86: number;
 };
 
 type SourceRow = {
@@ -89,6 +119,10 @@ type SourceRow = {
   latencyCount: number;
 };
 
+function emptyHistogram(): LatencyHistogram {
+  return [0, 0, 0, 0, 0, 0, 0, 0];
+}
+
 function emptyBucket(bucketTs: number): BucketRow {
   return {
     bucketTs,
@@ -98,13 +132,17 @@ function emptyBucket(bucketTs: number): BucketRow {
     coalesced: 0,
     originOk: 0,
     originErr: 0,
+    rateLimited: 0,
     failovers: 0,
     latencySumMs: 0,
     latencyCount: 0,
+    lat: emptyHistogram(),
     epKey: 0,
     epM3u8: 0,
     epLyrics: 0,
     epStatus: 0,
+    fmtAes: 0,
+    fmtX86: 0,
   };
 }
 
@@ -134,11 +172,86 @@ function routeEndpointKey(kind: WrapperRouteKind): "epKey" | "epM3u8" | "epLyric
   }
 }
 
+function latencyBucketIndex(ms: number): number {
+  for (let i = 0; i < LATENCY_BOUNDS_MS.length; i++) {
+    if (ms <= LATENCY_BOUNDS_MS[i]) return i;
+  }
+  return LATENCY_BOUNDS_MS.length;
+}
+
+export function estimateHistogramQuantile(hist: LatencyHistogram, q: number): number | null {
+  let total = 0;
+  for (let i = 0; i < hist.length; i++) total += hist[i];
+  if (total <= 0) return null;
+  const target = Math.max(1, total * q);
+  let cumulative = 0;
+  for (let i = 0; i < hist.length; i++) {
+    const count = hist[i];
+    if (count <= 0) continue;
+    const prev = cumulative;
+    cumulative += count;
+    if (cumulative >= target) {
+      if (i >= LATENCY_BOUNDS_MS.length) return LATENCY_BOUNDS_MS[LATENCY_BOUNDS_MS.length - 1];
+      const lo = i === 0 ? 0 : LATENCY_BOUNDS_MS[i - 1];
+      const hi = LATENCY_BOUNDS_MS[i];
+      const frac = Math.min(1, Math.max(0, (target - prev) / count));
+      return Math.round(lo + (hi - lo) * frac);
+    }
+  }
+  return LATENCY_BOUNDS_MS[LATENCY_BOUNDS_MS.length - 1];
+}
+
+// Non-reversible 64-bit FNV-1a-style hash so we count distinct active clients
+// without persisting raw client IP addresses in SQLite telemetry tables.
+export function hashClientKey(raw: string): string {
+  const s = raw.trim();
+  if (!s) return "";
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= ch ^ ((i + 1) & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+function normalizeRegionTag(raw?: string): string {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s || s.length > 16 || !/^[a-z0-9_-]+$/.test(s)) return "";
+  return s;
+}
+
+function normalizeKeyFormat(raw?: string): "aes128cbc" | "x86" | "" {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "aes128cbc") return "aes128cbc";
+  if (s === "x86" || s === "x86_64") return "x86";
+  return "";
+}
+
+const MIGRATION_BUCKET_COLUMNS = [
+  "rate_limited",
+  "lat_b0",
+  "lat_b1",
+  "lat_b2",
+  "lat_b3",
+  "lat_b4",
+  "lat_b5",
+  "lat_b6",
+  "lat_b7",
+  "fmt_aes",
+  "fmt_x86",
+] as const;
+
 export class TelemetryStore {
   private readonly sql: SqlStorageLike | null;
   private readonly memMin = new Map<number, BucketRow>();
   private readonly memHour = new Map<number, BucketRow>();
   private readonly memSources = new Map<string, SourceRow>();
+  private readonly memClients = new Map<number, Set<string>>();
+  private readonly memRegions = new Map<number, Map<string, number>>();
 
   constructor(sql: SqlStorageLike | null = null) {
     this.sql = sql;
@@ -153,16 +266,28 @@ export class TelemetryStore {
           coalesced INTEGER NOT NULL DEFAULT 0,
           origin_ok INTEGER NOT NULL DEFAULT 0,
           origin_err INTEGER NOT NULL DEFAULT 0,
+          rate_limited INTEGER NOT NULL DEFAULT 0,
           failovers INTEGER NOT NULL DEFAULT 0,
           latency_sum_ms INTEGER NOT NULL DEFAULT 0,
           latency_count INTEGER NOT NULL DEFAULT 0,
+          lat_b0 INTEGER NOT NULL DEFAULT 0,
+          lat_b1 INTEGER NOT NULL DEFAULT 0,
+          lat_b2 INTEGER NOT NULL DEFAULT 0,
+          lat_b3 INTEGER NOT NULL DEFAULT 0,
+          lat_b4 INTEGER NOT NULL DEFAULT 0,
+          lat_b5 INTEGER NOT NULL DEFAULT 0,
+          lat_b6 INTEGER NOT NULL DEFAULT 0,
+          lat_b7 INTEGER NOT NULL DEFAULT 0,
           ep_key INTEGER NOT NULL DEFAULT 0,
           ep_m3u8 INTEGER NOT NULL DEFAULT 0,
           ep_lyrics INTEGER NOT NULL DEFAULT 0,
           ep_status INTEGER NOT NULL DEFAULT 0,
+          fmt_aes INTEGER NOT NULL DEFAULT 0,
+          fmt_x86 INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (granularity, bucket_ts)
         )
       `);
+      this.ensureBucketColumns();
       this.sql.exec(`
         CREATE TABLE IF NOT EXISTS source_metrics (
           source_id TEXT PRIMARY KEY,
@@ -175,39 +300,96 @@ export class TelemetryStore {
           updated_at INTEGER NOT NULL DEFAULT 0
         )
       `);
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS client_activity_buckets (
+          bucket_ts INTEGER NOT NULL,
+          client_hash TEXT NOT NULL,
+          PRIMARY KEY (bucket_ts, client_hash)
+        )
+      `);
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS region_metrics_buckets (
+          bucket_ts INTEGER NOT NULL,
+          region TEXT NOT NULL,
+          requests INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (bucket_ts, region)
+        )
+      `);
+    }
+  }
+
+  private ensureBucketColumns(): void {
+    if (!this.sql) return;
+    const existing = new Set<string>();
+    try {
+      for (const row of this.sql.exec("SELECT name FROM pragma_table_info('metrics_buckets')")) {
+        if (typeof row.name === "string") existing.add(row.name);
+      }
+    } catch {
+      // Fallback: attempt individual ALTER TABLE calls below.
+    }
+    for (const col of MIGRATION_BUCKET_COLUMNS) {
+      if (existing.has(col)) continue;
+      try {
+        this.sql.exec(`ALTER TABLE metrics_buckets ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`);
+      } catch {
+        // Column may already exist on legacy adapters that do not return pragma rows.
+      }
     }
   }
 
   recordEvent(opts: {
     nowMs: number;
     routeKind: WrapperRouteKind;
-    kind: "edge-hit" | "do-hit" | "coalesced" | "origin-ok" | "origin-err";
+    kind: "edge-hit" | "do-hit" | "coalesced" | "origin-ok" | "origin-err" | "rate-limited";
     count?: number;
     failover?: boolean;
     latencyMs?: number;
+    clientKey?: string;
+    region?: string;
+    keyFormat?: string;
   }): void {
     const n = Math.max(1, Math.floor(opts.count ?? 1));
     const minTs = Math.floor(opts.nowMs / MINUTE_MS) * MINUTE_MS;
     const hourTs = Math.floor(opts.nowMs / HOUR_MS) * HOUR_MS;
-    const delta = {
+    const hasLat = typeof opts.latencyMs === "number" && Number.isFinite(opts.latencyMs);
+    const latMs = hasLat ? Math.max(0, Math.round(opts.latencyMs!)) : 0;
+    const lat = emptyHistogram();
+    if (hasLat) {
+      lat[latencyBucketIndex(latMs)] = 1;
+    }
+    const fmt = normalizeKeyFormat(opts.keyFormat);
+    const delta: Omit<BucketRow, "bucketTs"> = {
       total: n,
       edgeHits: opts.kind === "edge-hit" ? n : 0,
       doHits: opts.kind === "do-hit" ? n : 0,
       coalesced: opts.kind === "coalesced" ? n : 0,
       originOk: opts.kind === "origin-ok" ? n : 0,
       originErr: opts.kind === "origin-err" ? n : 0,
+      rateLimited: opts.kind === "rate-limited" ? n : 0,
       failovers: opts.failover ? n : 0,
-      latencySumMs: typeof opts.latencyMs === "number" && Number.isFinite(opts.latencyMs) ? Math.max(0, Math.round(opts.latencyMs)) : 0,
-      latencyCount: typeof opts.latencyMs === "number" && Number.isFinite(opts.latencyMs) ? 1 : 0,
+      latencySumMs: latMs,
+      latencyCount: hasLat ? 1 : 0,
+      lat,
       epKey: 0,
       epM3u8: 0,
       epLyrics: 0,
       epStatus: 0,
+      fmtAes: fmt === "aes128cbc" ? n : 0,
+      fmtX86: fmt === "x86" ? n : 0,
     };
     delta[routeEndpointKey(opts.routeKind)] = n;
 
     this.incrementBucket("m", minTs, delta);
     this.incrementBucket("h", hourTs, delta);
+
+    if (opts.clientKey) {
+      this.recordClientActivity(hourTs, opts.clientKey);
+    }
+    const region = normalizeRegionTag(opts.region);
+    if (region) {
+      this.recordRegionTraffic(hourTs, region, n);
+    }
   }
 
   recordEdgeBatch(items: EdgeHitBatchItem[], nowMs: number): void {
@@ -218,6 +400,8 @@ export class TelemetryStore {
         routeKind: item.routeKind,
         kind: "edge-hit",
         count: item.count,
+        region: item.region,
+        keyFormat: item.keyFormat,
       });
     }
   }
@@ -301,10 +485,18 @@ export class TelemetryStore {
     for (const ts of this.memHour.keys()) {
       if (ts < hourCut) this.memHour.delete(ts);
     }
+    for (const ts of this.memClients.keys()) {
+      if (ts < hourCut) this.memClients.delete(ts);
+    }
+    for (const ts of this.memRegions.keys()) {
+      if (ts < hourCut) this.memRegions.delete(ts);
+    }
     if (!this.sql) return;
     try {
       this.sql.exec("DELETE FROM metrics_buckets WHERE granularity = 'm' AND bucket_ts < ?", minCut);
       this.sql.exec("DELETE FROM metrics_buckets WHERE granularity = 'h' AND bucket_ts < ?", hourCut);
+      this.sql.exec("DELETE FROM client_activity_buckets WHERE bucket_ts < ?", hourCut);
+      this.sql.exec("DELETE FROM region_metrics_buckets WHERE bucket_ts < ?", hourCut);
     } catch {
       // Best effort.
     }
@@ -349,13 +541,17 @@ export class TelemetryStore {
       target.coalesced += r.coalesced;
       target.originOk += r.originOk;
       target.originErr += r.originErr;
+      target.rateLimited += r.rateLimited;
       target.failovers += r.failovers;
       target.latencySumMs += r.latencySumMs;
       target.latencyCount += r.latencyCount;
+      for (let i = 0; i < target.lat.length; i++) target.lat[i] += r.lat[i];
       target.epKey += r.epKey;
       target.epM3u8 += r.epM3u8;
       target.epLyrics += r.epLyrics;
       target.epStatus += r.epStatus;
+      target.fmtAes += r.fmtAes;
+      target.fmtX86 += r.fmtX86;
     }
 
     let totalRequests = 0;
@@ -364,10 +560,13 @@ export class TelemetryStore {
     let coalesced = 0;
     let originOk = 0;
     let originErr = 0;
+    let rateLimited = 0;
     let failovers = 0;
     let latencySum = 0;
     let latencyCount = 0;
+    const totalHist = emptyHistogram();
     const endpoints: EndpointBreakdown = { key: 0, m3u8: 0, lyrics: 0, status: 0 };
+    const keyFormats: KeyFormatBreakdown = { aes128cbc: 0, x86: 0 };
 
     const series: TelemetryBucketPoint[] = [];
     for (let i = 0; i < bucketCount; i++) {
@@ -379,13 +578,17 @@ export class TelemetryStore {
       coalesced += b.coalesced;
       originOk += b.originOk;
       originErr += b.originErr;
+      rateLimited += b.rateLimited;
       failovers += b.failovers;
       latencySum += b.latencySumMs;
       latencyCount += b.latencyCount;
+      for (let k = 0; k < totalHist.length; k++) totalHist[k] += b.lat[k];
       endpoints.key += b.epKey;
       endpoints.m3u8 += b.epM3u8;
       endpoints.lyrics += b.epLyrics;
       endpoints.status += b.epStatus;
+      keyFormats.aes128cbc += b.fmtAes;
+      keyFormats.x86 += b.fmtX86;
 
       const hits = b.edgeHits + b.doHits + b.coalesced;
       series.push({
@@ -397,6 +600,7 @@ export class TelemetryStore {
         coalesced: b.coalesced,
         originOk: b.originOk,
         originErr: b.originErr,
+        rateLimited: b.rateLimited,
         failovers: b.failovers,
         hitRate: b.total > 0 ? Math.round((hits / b.total) * 1000) / 10 : 0,
         avgLatencyMs: b.latencyCount > 0 ? Math.round(b.latencySumMs / b.latencyCount) : null,
@@ -406,6 +610,16 @@ export class TelemetryStore {
     const cacheHits = edgeHits + doHits + coalesced;
     const hitRate = totalRequests > 0 ? Math.round((cacheHits / totalRequests) * 1000) / 10 : 0;
     const avgLatencyMs = latencyCount > 0 ? Math.round(latencySum / latencyCount) : null;
+    const p50LatencyMs = estimateHistogramQuantile(totalHist, 0.5);
+    const p95LatencyMs = estimateHistogramQuantile(totalHist, 0.95);
+    const p99LatencyMs = estimateHistogramQuantile(totalHist, 0.99);
+
+    const hourWindowStart =
+      range === "1h"
+        ? Math.floor((nowMs - HOUR_MS) / HOUR_MS) * HOUR_MS
+        : Math.floor(startSlot / HOUR_MS) * HOUR_MS;
+    const uniqueClients = this.readUniqueClients(hourWindowStart);
+    const regions = this.readRegions(hourWindowStart);
 
     const rawSources = this.readSources();
     const totalSourceReqs = rawSources.reduce((acc, s) => acc + s.requests, 0);
@@ -429,14 +643,132 @@ export class TelemetryStore {
       coalesced,
       originOk,
       originErr,
+      rateLimited,
       failovers,
       cacheHits,
       hitRate,
       avgLatencyMs,
+      p50LatencyMs,
+      p95LatencyMs,
+      p99LatencyMs,
+      uniqueClients,
       endpoints,
+      keyFormats,
+      regions,
       series,
       sources,
     };
+  }
+
+  private recordClientActivity(hourTs: number, clientKey: string): void {
+    const hash = hashClientKey(clientKey);
+    if (!hash) return;
+    if (!this.sql) {
+      let set = this.memClients.get(hourTs);
+      if (!set) {
+        set = new Set();
+        this.memClients.set(hourTs, set);
+      }
+      set.add(hash);
+      return;
+    }
+    try {
+      this.sql.exec(
+        "INSERT OR IGNORE INTO client_activity_buckets (bucket_ts, client_hash) VALUES (?, ?)",
+        hourTs,
+        hash,
+      );
+    } catch {
+      // Telemetry must never fail live traffic.
+    }
+  }
+
+  private recordRegionTraffic(hourTs: number, region: string, count: number): void {
+    if (!this.sql) {
+      let map = this.memRegions.get(hourTs);
+      if (!map) {
+        map = new Map();
+        this.memRegions.set(hourTs, map);
+      }
+      map.set(region, (map.get(region) ?? 0) + count);
+      return;
+    }
+    try {
+      this.sql.exec(
+        `INSERT INTO region_metrics_buckets (bucket_ts, region, requests)
+         VALUES (?, ?, ?)
+         ON CONFLICT(bucket_ts, region) DO UPDATE SET
+           requests = requests + excluded.requests`,
+        hourTs,
+        region,
+        count,
+      );
+    } catch {
+      // Telemetry must never fail live traffic.
+    }
+  }
+
+  private readUniqueClients(minHourTs: number): number {
+    if (!this.sql) {
+      const seen = new Set<string>();
+      for (const [ts, set] of this.memClients) {
+        if (ts >= minHourTs) {
+          for (const h of set) seen.add(h);
+        }
+      }
+      return seen.size;
+    }
+    try {
+      for (const r of this.sql.exec(
+        "SELECT COUNT(DISTINCT client_hash) AS n FROM client_activity_buckets WHERE bucket_ts >= ?",
+        minHourTs,
+      )) {
+        return Number(r.n) || 0;
+      }
+    } catch {
+      // Best effort.
+    }
+    return 0;
+  }
+
+  private readRegions(minHourTs: number): RegionTrafficStat[] {
+    const totals = new Map<string, number>();
+    if (!this.sql) {
+      for (const [ts, map] of this.memRegions) {
+        if (ts >= minHourTs) {
+          for (const [region, count] of map) {
+            totals.set(region, (totals.get(region) ?? 0) + count);
+          }
+        }
+      }
+    } else {
+      try {
+        for (const r of this.sql.exec(
+          `SELECT region, SUM(requests) AS reqs
+           FROM region_metrics_buckets
+           WHERE bucket_ts >= ?
+           GROUP BY region
+           ORDER BY reqs DESC
+           LIMIT 20`,
+          minHourTs,
+        )) {
+          const region = String(r.region || "");
+          const reqs = Number(r.reqs) || 0;
+          if (region && reqs > 0) totals.set(region, reqs);
+        }
+      } catch {
+        // Best effort.
+      }
+    }
+    const grandTotal = [...totals.values()].reduce((a, b) => a + b, 0);
+    return [...totals.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 20)
+      .map(([region, requests]) => ({
+        region,
+        requests,
+        sharePct: grandTotal > 0 ? Math.round((requests / grandTotal) * 1000) / 10 : 0,
+      }));
   }
 
   private incrementBucket(
@@ -457,13 +789,17 @@ export class TelemetryStore {
       cur.coalesced += d.coalesced;
       cur.originOk += d.originOk;
       cur.originErr += d.originErr;
+      cur.rateLimited += d.rateLimited;
       cur.failovers += d.failovers;
       cur.latencySumMs += d.latencySumMs;
       cur.latencyCount += d.latencyCount;
+      for (let i = 0; i < cur.lat.length; i++) cur.lat[i] += d.lat[i];
       cur.epKey += d.epKey;
       cur.epM3u8 += d.epM3u8;
       cur.epLyrics += d.epLyrics;
       cur.epStatus += d.epStatus;
+      cur.fmtAes += d.fmtAes;
+      cur.fmtX86 += d.fmtX86;
       return;
     }
 
@@ -471,9 +807,10 @@ export class TelemetryStore {
       this.sql.exec(
         `INSERT INTO metrics_buckets (
           granularity, bucket_ts, total, edge_hits, do_hits, coalesced,
-          origin_ok, origin_err, failovers, latency_sum_ms, latency_count,
-          ep_key, ep_m3u8, ep_lyrics, ep_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          origin_ok, origin_err, rate_limited, failovers, latency_sum_ms, latency_count,
+          lat_b0, lat_b1, lat_b2, lat_b3, lat_b4, lat_b5, lat_b6, lat_b7,
+          ep_key, ep_m3u8, ep_lyrics, ep_status, fmt_aes, fmt_x86
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(granularity, bucket_ts) DO UPDATE SET
           total = total + excluded.total,
           edge_hits = edge_hits + excluded.edge_hits,
@@ -481,13 +818,24 @@ export class TelemetryStore {
           coalesced = coalesced + excluded.coalesced,
           origin_ok = origin_ok + excluded.origin_ok,
           origin_err = origin_err + excluded.origin_err,
+          rate_limited = rate_limited + excluded.rate_limited,
           failovers = failovers + excluded.failovers,
           latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
           latency_count = latency_count + excluded.latency_count,
+          lat_b0 = lat_b0 + excluded.lat_b0,
+          lat_b1 = lat_b1 + excluded.lat_b1,
+          lat_b2 = lat_b2 + excluded.lat_b2,
+          lat_b3 = lat_b3 + excluded.lat_b3,
+          lat_b4 = lat_b4 + excluded.lat_b4,
+          lat_b5 = lat_b5 + excluded.lat_b5,
+          lat_b6 = lat_b6 + excluded.lat_b6,
+          lat_b7 = lat_b7 + excluded.lat_b7,
           ep_key = ep_key + excluded.ep_key,
           ep_m3u8 = ep_m3u8 + excluded.ep_m3u8,
           ep_lyrics = ep_lyrics + excluded.ep_lyrics,
-          ep_status = ep_status + excluded.ep_status`,
+          ep_status = ep_status + excluded.ep_status,
+          fmt_aes = fmt_aes + excluded.fmt_aes,
+          fmt_x86 = fmt_x86 + excluded.fmt_x86`,
         granularity,
         bucketTs,
         d.total,
@@ -496,13 +844,24 @@ export class TelemetryStore {
         d.coalesced,
         d.originOk,
         d.originErr,
+        d.rateLimited,
         d.failovers,
         d.latencySumMs,
         d.latencyCount,
+        d.lat[0],
+        d.lat[1],
+        d.lat[2],
+        d.lat[3],
+        d.lat[4],
+        d.lat[5],
+        d.lat[6],
+        d.lat[7],
         d.epKey,
         d.epM3u8,
         d.epLyrics,
         d.epStatus,
+        d.fmtAes,
+        d.fmtX86,
       );
     } catch {
       // Telemetry must never fail live traffic.
@@ -522,7 +881,9 @@ export class TelemetryStore {
     try {
       for (const r of this.sql.exec(
         `SELECT bucket_ts, total, edge_hits, do_hits, coalesced, origin_ok, origin_err,
-                failovers, latency_sum_ms, latency_count, ep_key, ep_m3u8, ep_lyrics, ep_status
+                rate_limited, failovers, latency_sum_ms, latency_count,
+                lat_b0, lat_b1, lat_b2, lat_b3, lat_b4, lat_b5, lat_b6, lat_b7,
+                ep_key, ep_m3u8, ep_lyrics, ep_status, fmt_aes, fmt_x86
          FROM metrics_buckets
          WHERE granularity = ? AND bucket_ts >= ?
          ORDER BY bucket_ts ASC`,
@@ -537,13 +898,26 @@ export class TelemetryStore {
           coalesced: Number(r.coalesced) || 0,
           originOk: Number(r.origin_ok) || 0,
           originErr: Number(r.origin_err) || 0,
+          rateLimited: Number(r.rate_limited) || 0,
           failovers: Number(r.failovers) || 0,
           latencySumMs: Number(r.latency_sum_ms) || 0,
           latencyCount: Number(r.latency_count) || 0,
+          lat: [
+            Number(r.lat_b0) || 0,
+            Number(r.lat_b1) || 0,
+            Number(r.lat_b2) || 0,
+            Number(r.lat_b3) || 0,
+            Number(r.lat_b4) || 0,
+            Number(r.lat_b5) || 0,
+            Number(r.lat_b6) || 0,
+            Number(r.lat_b7) || 0,
+          ],
           epKey: Number(r.ep_key) || 0,
           epM3u8: Number(r.ep_m3u8) || 0,
           epLyrics: Number(r.ep_lyrics) || 0,
           epStatus: Number(r.ep_status) || 0,
+          fmtAes: Number(r.fmt_aes) || 0,
+          fmtX86: Number(r.fmt_x86) || 0,
         });
       }
     } catch {

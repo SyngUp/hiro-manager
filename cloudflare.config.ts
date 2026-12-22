@@ -5,6 +5,7 @@ const name = process.env.HIRO_MANAGER_WORKER || "hiro-manager";
 const domain = process.env.HIRO_MANAGER_DOMAIN || "";
 const logsR2Bucket = (process.env.HIRO_MANAGER_LOGS_R2_BUCKET || "").trim();
 const logsR2Jurisdiction = (process.env.HIRO_MANAGER_LOGS_R2_JURISDICTION || "").trim();
+const analyticsDataset = (process.env.HIRO_MANAGER_ANALYTICS_DATASET || "").trim();
 
 export default defineConfig({
   worker: {
@@ -12,11 +13,28 @@ export default defineConfig({
     entrypoint,
     compatibilityDate: "2026-11-04",
     ...(domain ? { domains: [domain], workersDev: false, previewUrls: false } : {}),
+    observability: {
+      enabled: true,
+      headSamplingRate: 1,
+      logs: {
+        enabled: true,
+        headSamplingRate: 1,
+        invocationLogs: true,
+        persist: true,
+      },
+    },
     env: {
       HIRO_MANAGER: bindings.durableObject({
         worker: name,
         exportName: "HiroManager",
       }),
+      ...(analyticsDataset
+        ? {
+            HIRO_AE: bindings.analyticsEngineDataset({
+              name: analyticsDataset,
+            }),
+          }
+        : {}),
       ...(logsR2Bucket
         ? {
             LOGS_BACKUP_BUCKET: bindings.r2({
@@ -32,6 +50,7 @@ export default defineConfig({
         process.env.ALLOWED_ORIGINS || "https://demo.amdl.dev",
       ),
       ENFORCE_ORIGIN: bindings.text(process.env.ENFORCE_ORIGIN || "true"),
+      MOUNT_PREFIX: bindings.text(process.env.MOUNT_PREFIX || ""),
       DO_INSTANCE_NAME: bindings.text(process.env.DO_INSTANCE_NAME || ""),
       DO_LOCATION_HINT: bindings.text(process.env.DO_LOCATION_HINT || ""),
       IP_PER_MINUTE: bindings.text(process.env.IP_PER_MINUTE || "60"),

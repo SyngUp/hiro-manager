@@ -795,7 +795,6 @@ export class HiroManagerCoordinator {
     const scopedFlightKey = `e${eff.cacheEpoch}:${flightKey}`;
 
     const respondDoHit = (hit: { status: number; contentType: string; bodyText: string; keyFormat: string; remainingSec: number }): Response => {
-      this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "do-hit" });
       const baseRes: RelayResult = {
         status: hit.status,
         contentType: hit.contentType,
@@ -808,6 +807,14 @@ export class HiroManagerCoordinator {
       };
       const rendered = isKeyRoute ? renderKeyResultForFormat(baseRes, resolvedKeyFormat) : baseRes;
       const finalFmt = rendered.extraHeaders["x-relay-key-format"] || "";
+      this.telemetry.recordEvent({
+        nowMs: this.now(),
+        routeKind,
+        kind: "do-hit",
+        clientKey,
+        region,
+        keyFormat: finalFmt || resolvedKeyFormat,
+      });
       logRelay({
         status: rendered.status,
         cacheState: "DO-HIT",
@@ -831,11 +838,18 @@ export class HiroManagerCoordinator {
     };
 
     const respondCoalesced = async (flight: Promise<RelayResult>): Promise<Response> => {
-      this.telemetry.recordEvent({ nowMs: this.now(), routeKind, kind: "coalesced" });
       const canonical = await flight;
       const rendered = isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical;
       const srcHdr = rendered.extraHeaders["x-relay-source"] || "";
       const finalFmt = rendered.extraHeaders["x-relay-key-format"] || "";
+      this.telemetry.recordEvent({
+        nowMs: this.now(),
+        routeKind,
+        kind: "coalesced",
+        clientKey,
+        region,
+        keyFormat: finalFmt || resolvedKeyFormat,
+      });
       logRelay({
         status: rendered.status,
         cacheState: "COALESCED",
@@ -904,6 +918,14 @@ export class HiroManagerCoordinator {
       }
       releaseIP = await ipSem.acquire();
       if (!releaseIP) {
+        this.telemetry.recordEvent({
+          nowMs: this.now(),
+          routeKind,
+          kind: "rate-limited",
+          clientKey,
+          region,
+          keyFormat: resolvedKeyFormat,
+        });
         logRelay({
           level: "warn",
           status: 429,
@@ -919,7 +941,7 @@ export class HiroManagerCoordinator {
         return jsonReply(
           429,
           { code: 429, msg: "Too many concurrent requests from this client" },
-          { "retry-after": "2" },
+          { "retry-after": "2", "x-relay-limit-kind": "ip-concurrency" },
         );
       }
     }
@@ -932,6 +954,14 @@ export class HiroManagerCoordinator {
 
       const releaseGlobal = await this.globalSem.acquire();
       if (!releaseGlobal) {
+        this.telemetry.recordEvent({
+          nowMs: this.now(),
+          routeKind,
+          kind: "rate-limited",
+          clientKey,
+          region,
+          keyFormat: resolvedKeyFormat,
+        });
         logRelay({
           level: "warn",
           status: 429,
@@ -947,7 +977,7 @@ export class HiroManagerCoordinator {
         return jsonReply(
           429,
           { code: 429, msg: "Wrapper relay is saturated; retry shortly" },
-          { "retry-after": "2" },
+          { "retry-after": "2", "x-relay-limit-kind": "global-concurrency" },
         );
       }
       const coalescedAfterGlobal = this.inflight.get(scopedFlightKey);
@@ -960,6 +990,14 @@ export class HiroManagerCoordinator {
         const retryIP = this.checkAndRecordIPQuota(clientKey, eff.limits);
         if (retryIP > 0) {
           releaseGlobal(0);
+          this.telemetry.recordEvent({
+            nowMs: this.now(),
+            routeKind,
+            kind: "rate-limited",
+            clientKey,
+            region,
+            keyFormat: resolvedKeyFormat,
+          });
           logRelay({
             level: "warn",
             status: 429,
@@ -975,12 +1013,20 @@ export class HiroManagerCoordinator {
           return jsonReply(
             429,
             { code: 429, msg: "Rate limit exceeded for this client; retry shortly" },
-            { "retry-after": String(retryIP) },
+            { "retry-after": String(retryIP), "x-relay-limit-kind": "ip-quota" },
           );
         }
         const retryGlobal = this.checkAndRecordGlobalQuota(eff.limits);
         if (retryGlobal > 0) {
           releaseGlobal(0);
+          this.telemetry.recordEvent({
+            nowMs: this.now(),
+            routeKind,
+            kind: "rate-limited",
+            clientKey,
+            region,
+            keyFormat: resolvedKeyFormat,
+          });
           logRelay({
             level: "warn",
             status: 429,
@@ -995,7 +1041,7 @@ export class HiroManagerCoordinator {
           return jsonReply(
             429,
             { code: 429, msg: "Wrapper relay is busy; retry shortly" },
-            { "retry-after": String(retryGlobal) },
+            { "retry-after": String(retryGlobal), "x-relay-limit-kind": "global-per-minute" },
           );
         }
       }
@@ -1008,7 +1054,7 @@ export class HiroManagerCoordinator {
         routeKind,
         scopedFlightKey,
         releaseGlobal,
-        { region, instance, trace },
+        { region, instance, trace, clientKey, keyFormat: resolvedKeyFormat },
       );
       this.inflight.set(scopedFlightKey, flight);
       try {
@@ -1070,7 +1116,14 @@ export class HiroManagerCoordinator {
     routeKind: WrapperRouteKind,
     scopedFlightKey: string,
     releaseGlobal: ReleaseFn,
-    opts: { region?: string; instance?: string; skipL2Write?: boolean; trace?: PoolExecutionTrace } = {},
+    opts: {
+      region?: string;
+      instance?: string;
+      skipL2Write?: boolean;
+      trace?: PoolExecutionTrace;
+      clientKey?: string;
+      keyFormat?: string;
+    } = {},
   ): Promise<RelayResult> {
     let holdMs = 0;
     const reqStartMs = this.now();
@@ -1083,6 +1136,8 @@ export class HiroManagerCoordinator {
           routeKind,
           kind: res.status === 200 ? "origin-ok" : "origin-err",
           latencyMs: this.now() - reqStartMs,
+          clientKey: opts.clientKey,
+          region: opts.region,
         });
         if (trace) {
           trace.winningSourceId = stripSourcePrefix(res.extraHeaders["x-relay-source"] || "pool");
@@ -1280,6 +1335,9 @@ export class HiroManagerCoordinator {
             kind: outcome.kind === "success" ? "origin-ok" : "origin-err",
             failover: attempts > 1,
             latencyMs: nowAfter - reqStartMs,
+            clientKey: opts.clientKey,
+            region: targetRegion || source.regions?.[0] || "",
+            keyFormat: opts.keyFormat,
           });
           let l2Ttl = 0;
           if (!opts.skipL2Write) l2Ttl = this.maybeCacheL2(scopedFlightKey, routeKind, res);
@@ -1358,8 +1416,11 @@ export class HiroManagerCoordinator {
         this.telemetry.recordEvent({
           nowMs: this.now(),
           routeKind,
-          kind: "origin-err",
+          kind: "rate-limited",
           latencyMs: this.now() - reqStartMs,
+          clientKey: opts.clientKey,
+          region: targetRegion,
+          keyFormat: opts.keyFormat,
         });
         if (trace) {
           trace.errorMsg = "Per-source rate limit reached";
@@ -1372,6 +1433,7 @@ export class HiroManagerCoordinator {
           extraHeaders: {
             "x-relay-cache": "MISS",
             "retry-after": String(throttledRetry),
+            "x-relay-limit-kind": "source-limit",
           },
         };
       }
@@ -1385,6 +1447,9 @@ export class HiroManagerCoordinator {
           kind: "origin-err",
           failover: attempts > 1,
           latencyMs: this.now() - reqStartMs,
+          clientKey: opts.clientKey,
+          region: targetRegion || finalSource?.regions?.[0] || "",
+          keyFormat: opts.keyFormat,
         });
         let l2Ttl = 0;
         if (!opts.skipL2Write) l2Ttl = this.maybeCacheL2(scopedFlightKey, routeKind, finalRes);
