@@ -21,6 +21,269 @@
 
 ---
 
+## 公网 API 端点契约
+
+Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**（`/status`、`/m3u8`、`/key`、`/lyrics`、`/webplayback`、`POST /license`），现有下载器与浏览器扩展无需改造即可直接接入；在此之上，**所有原生 Hiro 可选扩展**（`?format=aes128cbc`、`?kind=mv`、`GET /classic` 以及 `/webplayback` 附带元数据）均通过 `GET /status` 的 `data.capabilities` 动态协商，旧客户端零感知、零破坏。
+
+### 通用响应信封、路由参数与调试头
+
+- **统一 JSON 信封**：
+  - 成功：`HTTP 200` `{ "code": 0, "msg": "SUCCESS", "data": ... }`
+  - 错误：`HTTP 4xx/5xx` `{ "code": <状态码>, "msg": "<原因>" }`
+- **通用可选查询覆盖参数**（除 `/status` 外全部数据端点均支持）：
+  - `region=<cc>`：商店地区提示（ISO-2/3，如 `jp`、`us`）。在 EAFP `round-robin` 模式下，无状态播放端点（`/m3u8`、`/key`、`/webplayback`、`/license`、`/classic`）会在主区与未熔断同辈源间直接均衡并在同辈 `404` 时立即跳回主区源；未显式传 `language` 的 `/lyrics` 以及 `failover` 模式严格优先命中对应地区。
+  - `instance=<id>`：将单次请求定向固定到指定的原生账号或远程桥接 ID。
+- **响应诊断头**：
+  - `x-relay-cache`：`EDGE-HIT` | `DO-HIT` | `COALESCED` | `MISS`
+  - `x-relay-source`：`native:<id>` | `relay:<id>` | `pool`
+  - `x-relay-key-format`：`aes128cbc` | `x86`（仅 `/key`）
+  - `x-relay-attempts` / `x-relay-failover`：本次 EAFP 尝试次数，以及发生故障转移救援时的 `1` 标记。
+- **公网访问与方法护栏**：
+  - 读接口仅允许 `GET`、`HEAD`、`OPTIONS`；**公网 `POST` 仅放行 `/license`**（向其他公网路径发 `POST` 直接返回 `405`）。
+  - `/token` 永久拦截（`404`），杜绝原生 `mediaUserToken` 外泄。
+
+### 1. `GET /status` — 源池状态与能力协商
+
+聚合当前源池中所有已启用源的状态，并结合**控制台能力开关**与**源池实际能力并集**动态输出 `capabilities`：
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "ready": true,
+    "status": true,
+    "clientCount": 2,
+    "degraded": 0,
+    "regions": ["jp", "us"],
+    "name": "hiro-manager",
+    "capabilities": {
+      "key": true,
+      "keyFormats": ["aes128cbc", "x86"],
+      "webPlayback": true,
+      "license": true,
+      "licenseDrmTypes": ["wv", "pr"],
+      "mvFairPlayKey": true,
+      "classic": true
+    }
+  }
+}
+```
+
+| `capabilities` 字段 | 类型 | 含义与动态生效条件 |
+| --- | --- | --- |
+| `key` | `boolean` | 恒为 `true`（支持音频 FairPlay `/key`） |
+| `keyFormats` | `("aes128cbc" \| "x86")[]` | `/admin` 中当前启用的密钥输出格式 |
+| `webPlayback` | `boolean` | `/admin` 开关开启 **且** 至少有 1 个启用源 |
+| `license` | `boolean` | `/admin` 开关开启 **且** 至少有 1 个启用源 |
+| `licenseDrmTypes` | `("wv" \| "pr")[]` | `license` 为 `true` 时为 `["wv", "pr"]`，否则为 `[]` |
+| `mvFairPlayKey` | `boolean` | `/admin` 开关开启、`aes128cbc` 开启 **且** 至少有 1 个启用**原生源** |
+| `classic` | `boolean` | `/admin` 开关开启 **且** 至少有 1 个启用**原生源** |
+
+> 旧客户端自动忽略未知字段；当源池仅启用老旧远程 `relay` 桥接而无原生账号时，`mvFairPlayKey` 与 `classic` 自动通告为 `false`。
+
+### 2. `GET /m3u8` — 增强 HLS 主清单
+
+- **查询参数**：`adamId`（必填，1–20 位数字），可选 `region`、`instance`。
+- **响应（`200`）**：
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "adamId": "1720704575",
+    "m3u8": "https://aod.itunes.apple.com/.../master.m3u8"
+  }
+}
+```
+
+- **路由与缓存**：原生源 + 远程桥接混池 EAFP；L1 `6 h` / L2 `24 h` / 浏览器 `30 min`；多区池首次 `404` 触发 Apple Catalog 地区探测。
+
+### 3. `GET /key` — FairPlay 内容密钥（音频 + 可选 MV 扩展）
+
+#### 3a. 音频 FairPlay 密钥（默认 / `kind=audio`）
+
+- **查询参数**：
+  - `adamId`（必填，1–20 位数字；仅全局预热 URI `skd://itunes.apple.com/P000000000/s1/e1` 允许传 `0`）
+  - `uri`（必填，必须以 `skd://` 开头，长度 ≤ `256`）
+  - `format`（可选：`aes128cbc` 或 `x86` / `x86_64` / `amd64`；省略时按配置的默认输出格式返回）
+  - `kind`（可选：省略或 `audio`）
+- **响应（`200`，`format=aes128cbc`）**：
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "arch": "aes128cbc",
+    "key": "00112233445566778899aabbccddeeff",
+    "iv": "ffeeddccbbaa99887766554433221100"
+  }
+}
+```
+
+- **响应（`200`，`format=x86`）**：基于校验通过的紧凑密钥在 ~0.12 ms 内实时合成 `{ "ctx", "state", "rcx", "rax", "rdx", "r9", "rbp" }` 白盒模板。
+
+#### 3b. MV FairPlay 密钥扩展（`kind=mv`，能力标记：`mvFairPlayKey`）
+
+面向无外部 `.prd`/`.wvd` CDM 的纯远程客户端，通过原生 Hiro 账号直接解包增强 HLS 音乐视频的 FairPlay 密钥——统一兼容视频轨 **ExtendedCK**（448 B 密钥调度派生）与音轨标准 **EncryptedCK**，直接输出与音频完全同构的 ~115 B `aes128cbc` 紧凑载荷。
+
+- **查询参数**：
+  - `adamId`（必填，1–20 位非零数字）
+  - `uri`（必填，必须以 `skd://` 开头，长度 ≤ `512`）
+  - `kind=mv`（必填）
+  - `format`（可选；若传入则仅允许 `aes128cbc`，传 `x86` 直接返回 `400`）
+  - `keyServer`（可选 HTTPS URL；严格校验 Apple 官方 FairPlay 许可域名与路径白名单，非法直接 `400` 防 SSRF；省略时默认走 Apple `acquireWebPlaybackLicense`）
+  - `keyCert`（可选 HTTPS URL；严格校验 Apple 官方证书域名 `apple.com` / `mzstatic.com` / `applemusic.com`，非法直接 `400`；省略时默认走内置 FPS 证书链）
+- **路由与缓存**：**仅路由至原生源**（混池中自动跳过老旧远程 `relay` 桥接，无可用原生账号返回 `503`）；缓存与音频键隔离，L1 `24 h` / L2 `30 d`。
+- **画质边界**：受 Apple 服务端硬件信任根策略（`HDCP TYPE-1`）约束，免 CDM 的 FairPlay MV 扩展最高覆盖 **1080p**；4K MV 需由客户端使用本地 PlayReady `.prd` 走 `POST /license`。
+
+### 4. `GET /lyrics` — 时间轴 TTML 歌词
+
+- **查询参数**：
+  - `adamId`（必填，1–20 位数字）
+  - `language`（可选 BCP-47 语言标签，如 `ja-JP`、`en-US`）
+  - `script`（可选音译文字标签，如 `en-Latn`）
+  - `syllable`（可选：`1`/`true` 默认逐字歌词；`0`/`false` 逐行歌词）
+- **响应（`200`）**：`{ "code": 0, "msg": "SUCCESS", "data": { "lyrics": "<tt ...>...</tt>" } }`
+- **路由与缓存**：原生源 + 远程桥接混池；`200` 缓存 L1 `24 h` / L2 `7 d`，`404` 负缓存 `1 h`。
+
+### 5. `GET /webplayback` — WebPlayback 播放清单（能力标记：`webPlayback`）
+
+完全兼容 `wrapper-lite` / `native-lite` 与 `amdl-extension`。调用 Apple `webPlayback` 接口，优先提取 `hls-playlist-url`（MV 增强 HLS 主清单），无值时自动回退遗留 Widevine AAC-LC（`28:ctrp256`）。
+
+- **查询参数**：`adamId`（必填，1–20 位非零数字），可选 `region`、`instance`。
+- **响应（`200`）**：
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "adamId": "1440857781",
+    "m3u8": "https://mvod.itunes.apple.com/.../master.m3u8",
+    "keyServerUrl": "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense",
+    "keyCertUrl": "https://s.mzstatic.com/..."
+  }
+}
+```
+
+- `keyServerUrl` 与 `keyCertUrl` 为可选附加字段，仅 Apple 返回时附带（只读 `m3u8` 的旧客户端完全无感）。
+- **路由与缓存**：原生源 + 远程桥接混池 EAFP（**不占用**远程桥接的 playback 互斥锁）；L1 `6 h` / L2 `24 h` / 浏览器 `30 min`。
+
+### 6. `POST /license` — Widevine / PlayReady DRM 许可交换（能力标记：`license`）
+
+完全兼容 `wrapper-lite` / `native-lite`、`amdl-extension` 以及远程 PlayReady（含 4K）/ Widevine MV 管线。使用源池账号的 `mediaUserToken` 将客户端 CDM 生成的挑战透传至 Apple `acquireWebPlaybackLicense`。
+
+- **方法与体上限**：**仅限 `POST`**（`GET` 返回 `405`）；`Content-Type: application/json`；请求体上限 **`64 KiB`**（超限返回 `413`）。
+- **可选查询参数**：`region`、`instance`。
+- **请求体**：
+
+```json
+{
+  "adamId": "1440857781",
+  "challenge": "<Base64 编码的 DRM challenge，解码后 <= 32 KiB>",
+  "uri": "data:text/plain;base64,...",
+  "drm-type": "pr"
+}
+```
+
+| 字段 | 必填 | 校验规则 |
+| --- | --- | --- |
+| `adamId` | 是 | 1–20 位非零数字 |
+| `challenge` | 是 | 合法 Base64，解码长度 `1 .. 32768` 字节 |
+| `uri` | 是 | 非空字符串，长度 ≤ `2048`（支持承载 PSSH / WRMHeader 的 `data:` URI） |
+| `drm-type` | 否 | `"wv"`（`com.widevine.alpha`，默认）或 `"pr"`（`com.microsoft.playready`）；其他值返回 `400` |
+
+- **响应（`200`）**：
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "adamId": "1440857781",
+    "license": "<Base64 编码的 DRM 许可>",
+    "renew": 0
+  }
+}
+```
+
+- **路由、缓存与脱敏**：
+  - **严格不缓存**（`Cache-Control: no-store`，绕过 L1、L2 与 Single-Flight 合并，因为每次 challenge 含一次性随机 nonce）。
+  - 原生源 + 远程桥接混池，受单 IP / 全局 / 单源限流保护。
+  - 日志递归脱敏确保 `challenge` 与 `license` 原文**绝不**落入 DO SQLite `event_logs` 或 R2 归档。
+
+### 7. `GET /classic` — Classic 非分片资产与预派生密钥（能力标记：`classic`）
+
+暴露原生 Hiro 的 Classic `.m4p`（音频）与 `.m4v`（音乐视频）派发链路。服务端在首次调用时自动执行 628 B `subKeyBag` 冷启动引导，并在服务端离线派生好每条轨道的 AES-128 Key/IV——客户端拿到即可直接下载并解密，**无需任何 Apple 账号、`subKeyBag` 或 `sinf2` 派生逻辑**。
+
+- **查询参数**：
+  - `adamId`（必填，1–20 位非零数字）
+  - `media`（可选：`all` 默认 | `audio` | `video`）
+  - `includeSubtitles`（可选：`1`/`true` 默认 | `0`/`false`）
+  - 可选 `region`、`instance`
+- **响应（`200`）**：
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "adamId": "1440857781",
+    "title": "曲目或 MV 标题",
+    "cdnHeaders": {
+      "User-Agent": "Music/5.0.2 ..."
+    },
+    "assets": [
+      {
+        "flavor": "1080p",
+        "kind": "music-video",
+        "isVideo": true,
+        "fileExtension": "m4v",
+        "url": "https://mvod.itunes.apple.com/.../file.m4v",
+        "fileSize": 182451200,
+        "md5": "...",
+        "chunks": {
+          "chunkSize": 10485760,
+          "hashes": ["..."]
+        },
+        "artworkUrl": "https://...",
+        "metadata": {
+          "bitRate": 256,
+          "sampleRate": 44100
+        },
+        "keys": {
+          "video": { "trackId": 1, "key": "<32位十六进制>", "iv": "<32位十六进制>" },
+          "audio": { "trackId": 2, "key": "<32位十六进制>", "iv": "<32位十六进制>" },
+          "subtitle": { "trackId": 3, "key": "<32位十六进制>", "iv": "<32位十六进制>" }
+        }
+      }
+    ]
+  }
+}
+```
+
+- **安全与字段裁剪**：不下发原始 `sinf2` 字节与任何账号 Cookie/Token；`metadata` 仅透传轻量白名单字段（`bitRate`、`sampleRate`、`duration`、`itemName`、`artistName`、`playlistName`、`xid`、`trackNumber`、`discNumber`、`year`、`copyright`、`genre`、`genreId`、`isrc`、`explicit`、`releaseDate`）。
+- **路由与缓存**：**仅路由至原生源**（自动跳过老旧远程 `relay` 桥接，无启用原生账号返回 `503`）；L1 `6 h` / L2 `24 h` / 浏览器 `30 min`；无匹配 Classic 资产返回 `404`。
+
+### 统一 HTTP 错误语义
+
+| 状态码 | 触发场景 |
+| ---: | --- |
+| `400` | 参数非法、不支持的 `drm-type`、未过白名单的 `keyServer`/`keyCert`（SSRF 拦截）、禁用的密钥格式、或 `kind=mv` 请求 `x86` |
+| `403` | `Origin` 不在 `ALLOWED_ORIGINS` 白名单、跨站请求、或 `ENFORCE_ORIGIN=true` 时缺少 `Origin` |
+| `404` | 曲目/资产在源池地区不可用、对应扩展端点在 `/admin` 被禁用、未知路径或被拦截的 `/token` |
+| `405` | 向非 `/license` 路径发 `POST`、向 `/license` 发 `GET`/`HEAD`、或其他不支持的 HTTP 方法 |
+| `413` | `POST /license` 请求体超过 `64 KiB` |
+| `429` | 触发单 IP、全局或全池单源限流/并发上限（附带 `Retry-After`） |
+| `502` | 上游/Apple 异常，或白盒模板 3-block 自校验 fail-closed 拒绝 |
+| `503` | 源池无可用源，或调用 `/key?kind=mv` / `/classic` 时无启用的**原生账号** |
+| `504` | 原生引擎或远程桥接单次尝试超时 |
+
+---
+
 ## 架构总览
 
 ![Hiro Manager 架构图](docs/assets/architecture.svg)
@@ -85,12 +348,15 @@
 
 | 端点 | L1 边缘 TTL | L2 DO SQLite TTL | 浏览器 `max-age` | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| `/status` | 60 s | 60 s | 30 s | 免计回源配额 |
-| `/m3u8` | 6 h | 24 h | 30 min | 按 `region` / `instance` 隔离 |
-| `/lyrics`（`200`） | 24 h | 7 d | 6 h | 按 `region`、`language`、`script`、`syllable` 隔离 |
-| `/lyrics`（`404`） | 1 h | 1 h | 1 h | 负缓存避免重复穿透 |
-| `/key`（曲目） | 24 h | 30 d | 6 h | L2 仅存 ~115 B，按请求格式实时输出 |
-| `/key`（预热 `adamId=0`） | 7 d | 30 d | 24 h | 免计回源配额 |
+| `GET /status` | 60 s | 60 s | 30 s | 免计回源配额；动态通告 `capabilities` |
+| `GET /m3u8` | 6 h | 24 h | 30 min | 按 `region` / `instance` 隔离 |
+| `GET /webplayback` | 6 h | 24 h | 30 min | 按 `region` / `instance` 隔离 |
+| `GET /classic` | 6 h | 24 h | 30 min | 仅原生源；按 `media`、`includeSubtitles`、`region` / `instance` 隔离 |
+| `GET /lyrics`（`200`） | 24 h | 7 d | 6 h | 按 `region`、`language`、`script`、`syllable` 隔离 |
+| `GET /lyrics`（`404`） | 1 h | 1 h | 1 h | 负缓存避免重复穿透 |
+| `GET /key`（音频 / `kind=mv`） | 24 h | 30 d | 6 h | L2 仅存 ~115 B；音频按请求格式渲染，`kind=mv` 为原生 `aes128cbc` |
+| `GET /key`（预热 `adamId=0`） | 7 d | 30 d | 24 h | 免计回源配额 |
+| `POST /license` | — | — | `no-store` | 严格不缓存、不合并；请求体上限 `64 KiB` |
 
 ### 4. 全网缓存失效（`cacheEpoch`）
 
@@ -119,8 +385,8 @@
 - **控制台能力**：
   - **总览**：缓存综合命中率、L1 / L2 / 回源比例标尺、`1h / 24h / 7d` 交互式 SVG 趋势图、端点分布与主力源性能卡片。
   - **统一账号源池**：启停/设默认/重置冷却均采用 **0ms 乐观更新**（单 RTT 写接口直接带回最新 `overview` 并以序列号保护回滚基准），支持原位单源限流编辑、Apple ID 2FA 登录、凭证 JSON 导入导出与设备槽位管理。
-  - **在线接口自测**：支持对 `/status`、`/m3u8`、`/key`、`/lyrics` 进行实时探测，可选跳过缓存、指定目标源/地区/格式并查看缓存状态与耗时。
-  - **详细事件日志（144 小时 DO SQLite + 可选 R2 归档备份）**：完整记录边缘事件（`EDGE-HIT`、`403` Origin 拦截、路由/方法拒绝、根路径跳转）、DO 缓存（`DO-HIT`、`COALESCED`）、回源与 EAFP 每次尝试链（含选中原因、延迟、状态与 Apple 曲库探测结果）、`429` 限流、在线自测与管理操作审计（`event_logs` 表，默认保留 144 小时，内置密钥字段递归脱敏、多维筛选、游标分页、5 秒实时刷新与 JSON 导出，接口 `GET /_admin/logs` / `POST /_admin/logs/clear`）。配置 `HIRO_MANAGER_LOGS_R2_BUCKET` 后自动开启可选 R2 备份，通过 DO Alarm 每天 `00:05 UTC` 及 144 小时过期/50,000 条硬上限截断前无损增量上传 `.ndjson.gz` 归档，并支持在控制台手动备份与下载历史归档。
+  - **在线接口自测**：支持对 `/status`、`/m3u8`、`/key`（音频与 `kind=mv`）、`/lyrics`、`/webplayback`、`/classic` 与 `POST /license` 进行实时探测，可选跳过缓存、指定目标源/地区/格式/媒体类型并查看缓存状态与耗时；输出能力页同时提供 `aes128cbc`、`x86` 及 4 项扩展端点的独立热开关。
+  - **详细事件日志（144 小时 DO SQLite + 可选 R2 归档备份）**：完整记录边缘事件（`EDGE-HIT`、`403` Origin 拦截、路由/方法拒绝、根路径跳转）、DO 缓存（`DO-HIT`、`COALESCED`）、回源与 EAFP 每次尝试链（含选中原因、延迟、状态与 Apple 曲库探测结果）、`429` 限流、在线自测与管理操作审计（`event_logs` 表，默认保留 144 小时，内置密钥/`challenge`/`license` 字段递归脱敏、多维筛选、游标分页、5 秒实时刷新与 JSON 导出，接口 `GET /_admin/logs` / `POST /_admin/logs/clear`）。配置 `HIRO_MANAGER_LOGS_R2_BUCKET` 后自动开启可选 R2 备份，通过 DO Alarm 每天 `00:05 UTC` 及 144 小时过期/50,000 条硬上限截断前无损增量上传 `.ndjson.gz` 归档，并支持在控制台手动备份与下载历史归档。
   - **中英文双语（i18n）**：自动跟随浏览器语言，支持顶栏一键切换 `EN / 中文`（持久化至 `localStorage`）以及 `?lang=en|zh` 直达参数。
 - **安全护栏（Fail-Closed）**：
   - 访问根路径（`GET` / `HEAD /`）自动返回 `302`（`no-store`）重定向至 `/admin` 并保留查询参数（如 `?lang=zh`）。
@@ -128,7 +394,7 @@
   - `GET /admin` 服务端直判登录态，未登录时不触发无意义的 `401` 控制台报错，登录切换零额外往返。
   - 浏览器会话采用 WebCrypto HMAC-SHA256 常量时间校验 → 签名 `HttpOnly; SameSite=Strict` Cookie（HTTPS 下自动带 `Secure`，24 小时有效），所有写接口强制校验同源 `Origin` / `Sec-Fetch-Site` 防 CSRF。
   - 自动化/CLI 可使用 `Authorization: Bearer <ADMIN_PASSWORD>`，也支持开启 `ALLOW_CF_ACCESS=true` 接入 Cloudflare Access。
-  - 公网接口严格白名单（`/status`、`/m3u8`、`/key`、`/lyrics`）；`/token` 永久拦截（`404`），杜绝原生 `mediaUserToken` 外泄。
+  - 公网接口严格白名单（`GET` `/status`、`/m3u8`、`/key`、`/lyrics`、`/webplayback`、`/classic` 及仅限 `/license` 的 `POST`）；`/token` 永久拦截（`404`），杜绝原生 `mediaUserToken` 外泄。
 
 ---
 

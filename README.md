@@ -21,6 +21,269 @@ Native TypeScript Cloudflare Worker + configurable SQLite Durable Object (`HiroM
 
 ---
 
+## Public API Endpoint Contract
+
+Hiro Manager's **baseline surface is 100% compatible with `wrapper-lite` / `native-lite`** (`/status`, `/m3u8`, `/key`, `/lyrics`, `/webplayback`, `POST /license`) so existing downloaders and browser extensions work without changes. **Optional Hiro extensions** (`?format=aes128cbc`, `?kind=mv`, `GET /classic`, and additive MV metadata on `/webplayback`) are negotiated dynamically via `GET /status` `data.capabilities`.
+
+### Envelope, Common Parameters & Diagnostic Headers
+
+- **Standard JSON envelope**:
+  - Success: `HTTP 200` `{ "code": 0, "msg": "SUCCESS", "data": ... }`
+  - Error: `HTTP 4xx/5xx` `{ "code": <status>, "msg": "<reason>" }`
+- **Common optional query overrides** (supported on all data endpoints except `/status`):
+  - `region=<cc>`: ISO-2/3 storefront hint (e.g. `jp`, `us`). Under EAFP `round-robin`, stateless playback endpoints (`/m3u8`, `/key`, `/webplayback`, `/license`, `/classic`) balance across primary + non-suspended peers and jump straight to primary sources on a peer `404`; `/lyrics` (without explicit `language`) and `failover` mode strictly prefer exact region matches first.
+  - `instance=<id>`: pin a request to one specific native account or remote bridge ID.
+- **Response headers**:
+  - `x-relay-cache`: `EDGE-HIT` | `DO-HIT` | `COALESCED` | `MISS`
+  - `x-relay-source`: `native:<id>` | `relay:<id>` | `pool`
+  - `x-relay-key-format`: `aes128cbc` | `x86` (on `/key`)
+  - `x-relay-attempts` / `x-relay-failover`: EAFP attempt count and `1` when failover rescued the request.
+- **Public access & CORS**:
+  - Allowed methods: `GET`, `HEAD`, `OPTIONS` on read endpoints; **`POST` is allowed exclusively on `/license`** (all other public routes return `405` on `POST`).
+  - `/token` is permanently blocked (`404`) so native `mediaUserToken`s are never exposed publicly.
+
+### 1. `GET /status` — Pool Health & Capability Negotiation
+
+Aggregates enabled sources across the pool and dynamically advertises capabilities based on both **admin toggles** and **whether an enabled source supports each capability**.
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "ready": true,
+    "status": true,
+    "clientCount": 2,
+    "degraded": 0,
+    "regions": ["jp", "us"],
+    "name": "hiro-manager",
+    "capabilities": {
+      "key": true,
+      "keyFormats": ["aes128cbc", "x86"],
+      "webPlayback": true,
+      "license": true,
+      "licenseDrmTypes": ["wv", "pr"],
+      "mvFairPlayKey": true,
+      "classic": true
+    }
+  }
+}
+```
+
+| Capability field | Type | Meaning & dynamic condition |
+| --- | --- | --- |
+| `key` | `boolean` | Always `true` (audio FairPlay `/key` supported) |
+| `keyFormats` | `("aes128cbc" \| "x86")[]` | Enabled output formats configured in `/admin` |
+| `webPlayback` | `boolean` | `true` when enabled in `/admin` and ≥1 source is enabled |
+| `license` | `boolean` | `true` when enabled in `/admin` and ≥1 source is enabled |
+| `licenseDrmTypes` | `("wv" \| "pr")[]` | `["wv", "pr"]` when `license` is `true`, otherwise `[]` |
+| `mvFairPlayKey` | `boolean` | `true` when enabled in `/admin`, `aes128cbc` is enabled, and ≥1 **native** account is enabled |
+| `classic` | `boolean` | `true` when enabled in `/admin` and ≥1 **native** account is enabled |
+
+> Legacy clients ignore unknown fields inside `capabilities`. When a pool only has legacy `relay` bridges enabled, `mvFairPlayKey` and `classic` automatically report `false`.
+
+### 2. `GET /m3u8` — Enhanced HLS Master Playlist
+
+- **Query**: `adamId` (required, 1–20 digits), optional `region`, `instance`.
+- **Response (`200`)**:
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "adamId": "1720704575",
+    "m3u8": "https://aod.itunes.apple.com/.../master.m3u8"
+  }
+}
+```
+
+- **Routing & Cache**: native + relay mixed pool; L1 `6 h` / L2 `24 h` / Browser `30 min`; triggers on-miss Apple Catalog region probe on multi-region `404`.
+
+### 3. `GET /key` — FairPlay Content Key (Audio & Optional MV Extension)
+
+#### 3a. Audio FairPlay Key (default / `kind=audio`)
+
+- **Query**:
+  - `adamId` (required, 1–20 digits; `0` is valid **only** for the global prefetch URI `skd://itunes.apple.com/P000000000/s1/e1`)
+  - `uri` (required, must start with `skd://`, ≤ `256` chars)
+  - `format` (optional: `aes128cbc` or `x86` / `x86_64` / `amd64`; omitted uses the configured default format)
+  - `kind` (optional: omitted or `audio`)
+- **Response (`200`, `format=aes128cbc`)**:
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "arch": "aes128cbc",
+    "key": "00112233445566778899aabbccddeeff",
+    "iv": "ffeeddccbbaa99887766554433221100"
+  }
+}
+```
+
+- **Response (`200`, `format=x86`)**: returns `{ "ctx", "state", "rcx", "rax", "rdx", "r9", "rbp" }` synthesized on the fly in ~0.12 ms from the verified canonical key.
+
+#### 3b. MV FairPlay Key Extension (`kind=mv`, capability: `mvFairPlayKey`)
+
+Unwraps 1080p Enhanced HLS music-video FairPlay keys — handling both **ExtendedCK** (448-byte video key schedule derivation) and standard **EncryptedCK** audio tracks — and emits the exact same ~115 B `aes128cbc` envelope.
+
+- **Query**:
+  - `adamId` (required, 1–20 digits, non-zero)
+  - `uri` (required, must start with `skd://`, ≤ `512` chars)
+  - `kind=mv` (required)
+  - `format` (optional; must be `aes128cbc` if specified — `x86` is rejected with `400`)
+  - `keyServer` (optional HTTPS URL; strictly validated against Apple's official FairPlay license host & path allowlist, otherwise `400` to prevent SSRF; defaults to Apple's `acquireWebPlaybackLicense`)
+  - `keyCert` (optional HTTPS URL; strictly validated against Apple's official FairPlay cert domains `apple.com` / `mzstatic.com` / `applemusic.com`, otherwise `400`; defaults to Apple's FPS cert bundle)
+- **Routing & Cache**: **native-only** (automatically skips legacy `relay` bridges; returns `503` if no enabled native account exists); cached in L1 `24 h` / L2 `30 d` isolated from audio keys.
+- **Note**: Apple enforces a hardware root-of-trust gate (`HDCP TYPE-1`) on 4K FairPlay MV tracks, so CDM-less FairPlay MV keys cover up to **1080p**; 4K MV decryption uses client-side PlayReady (`.prd`) via `POST /license`.
+
+### 4. `GET /lyrics` — Time-Synced TTML Lyrics
+
+- **Query**:
+  - `adamId` (required, 1–20 digits)
+  - `language` (optional BCP-47 tag, e.g. `ja-JP`, `en-US`)
+  - `script` (optional transliteration script tag, e.g. `en-Latn`)
+  - `syllable` (optional: `1`/`true` default for word-timed syllable lyrics; `0`/`false` for line-timed lyrics)
+- **Response (`200`)**: `{ "code": 0, "msg": "SUCCESS", "data": { "lyrics": "<tt ...>...</tt>" } }`
+- **Routing & Cache**: native + relay mixed pool; L1 `24 h` / L2 `7 d` on `200`, negative-cached `1 h` on `404`.
+
+### 5. `GET /webplayback` — WebPlayback Manifest (Capability: `webPlayback`)
+
+Compatible with `wrapper-lite` / `native-lite` and `amdl-extension`. Resolves Apple's `webPlayback` endpoint, preferring `hls-playlist-url` (Enhanced HLS music-video master playlist) and falling back to `28:ctrp256` (legacy Widevine AAC-LC).
+
+- **Query**: `adamId` (required, 1–20 digits, non-zero), optional `region`, `instance`.
+- **Response (`200`)**:
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "adamId": "1440857781",
+    "m3u8": "https://mvod.itunes.apple.com/.../master.m3u8",
+    "keyServerUrl": "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense",
+    "keyCertUrl": "https://s.mzstatic.com/..."
+  }
+}
+```
+
+- `keyServerUrl` and `keyCertUrl` are optional additive fields emitted when Apple returns them (safely ignored by legacy clients that only read `m3u8`).
+- **Routing & Cache**: native + relay mixed pool (does **not** occupy remote relay playback mutex slots); L1 `6 h` / L2 `24 h` / Browser `30 min`.
+
+### 6. `POST /license` — Widevine & PlayReady DRM License Exchange (Capability: `license`)
+
+Compatible with `wrapper-lite` / `native-lite`, `amdl-extension`, and remote PlayReady/Widevine MV pipelines. Proxies a client-generated DRM challenge against Apple's `acquireWebPlaybackLicense` using the pool account's `mediaUserToken`.
+
+- **Method & Limits**: **`POST` only** (`GET` returns `405`); `Content-Type: application/json`; maximum body size **`64 KiB`** (`413` if exceeded).
+- **Optional Query**: `region`, `instance`.
+- **Request Body**:
+
+```json
+{
+  "adamId": "1440857781",
+  "challenge": "<base64-encoded DRM challenge, decoded <= 32 KiB>",
+  "uri": "data:text/plain;base64,...",
+  "drm-type": "pr"
+}
+```
+
+| Field | Required | Validation |
+| --- | --- | --- |
+| `adamId` | Yes | 1–20 digits, non-zero |
+| `challenge` | Yes | Valid Base64; decoded payload `1 .. 32768` bytes |
+| `uri` | Yes | Non-empty string, ≤ `2048` chars (supports `data:` PSSH / WRMHeader URIs) |
+| `drm-type` | No | `"wv"` (`com.widevine.alpha`, default) or `"pr"` (`com.microsoft.playready`); any other value returns `400` |
+
+- **Response (`200`)**:
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "adamId": "1440857781",
+    "license": "<base64-encoded DRM license>",
+    "renew": 0
+  }
+}
+```
+
+- **Routing, Caching & Privacy**:
+  - **Strictly uncached** (`Cache-Control: no-store`, bypasses L1, L2, and Single-Flight coalescing because every DRM challenge carries a unique nonce).
+  - Native + relay mixed pool under per-IP, global, and per-source rate limits.
+  - Recursive log redaction guarantees raw `challenge` and `license` values are **never** persisted in DO SQLite `event_logs` or R2 archives.
+
+### 7. `GET /classic` — Classic Non-Fragmented Assets & Derived Keys (Capability: `classic`)
+
+Exposes native Hiro's Classic `.m4p` (audio) and `.m4v` (music video) dispatch pipeline. The server automatically performs cold-start `subKeyBag` bootstrap when needed and derives per-track AES-128 keys/IVs offline — clients receive ready-to-use keys without needing any Apple account, `subKeyBag`, or `sinf2` derivation logic.
+
+- **Query**:
+  - `adamId` (required, 1–20 digits, non-zero)
+  - `media` (optional: `all` default | `audio` | `video`)
+  - `includeSubtitles` (optional: `1`/`true` default | `0`/`false`)
+  - Optional `region`, `instance`
+- **Response (`200`)**:
+
+```json
+{
+  "code": 0,
+  "msg": "SUCCESS",
+  "data": {
+    "adamId": "1440857781",
+    "title": "Track or MV Title",
+    "cdnHeaders": {
+      "User-Agent": "Music/5.0.2 ..."
+    },
+    "assets": [
+      {
+        "flavor": "1080p",
+        "kind": "music-video",
+        "isVideo": true,
+        "fileExtension": "m4v",
+        "url": "https://mvod.itunes.apple.com/.../file.m4v",
+        "fileSize": 182451200,
+        "md5": "...",
+        "chunks": {
+          "chunkSize": 10485760,
+          "hashes": ["..."]
+        },
+        "artworkUrl": "https://...",
+        "metadata": {
+          "bitRate": 256,
+          "sampleRate": 44100
+        },
+        "keys": {
+          "video": { "trackId": 1, "key": "<32-hex>", "iv": "<32-hex>" },
+          "audio": { "trackId": 2, "key": "<32-hex>", "iv": "<32-hex>" },
+          "subtitle": { "trackId": 3, "key": "<32-hex>", "iv": "<32-hex>" }
+        }
+      }
+    ]
+  }
+}
+```
+
+- **Security & Pruning**: raw `sinf2` blobs and account cookies/tokens are never emitted; `metadata` is filtered to a lightweight allowlist (`bitRate`, `sampleRate`, `duration`, `itemName`, `artistName`, `playlistName`, `xid`, `trackNumber`, `discNumber`, `year`, `copyright`, `genre`, `genreId`, `isrc`, `explicit`, `releaseDate`).
+- **Routing & Cache**: **native-only** (automatically skips legacy `relay` bridges; returns `503` if no enabled native account exists); L1 `6 h` / L2 `24 h` / Browser `30 min`; returns `404` when no matching Classic assets exist.
+
+### Error Status Summary
+
+| HTTP Status | Meaning |
+| ---: | --- |
+| `400` | Invalid query/body parameters, unsupported `drm-type`, disallowed `keyServer`/`keyCert` (SSRF blocked), disabled key format, or `kind=mv` with `format=x86` |
+| `403` | Request `Origin` not on `ALLOWED_ORIGINS`, cross-site browser request, or missing `Origin` when `ENFORCE_ORIGIN=true` |
+| `404` | Track/asset unavailable in pool regions, endpoint disabled via `/admin` capability toggle, unknown path, or blocked `/token` |
+| `405` | `POST` to any public path other than `/license`, `GET`/`HEAD` to `/license`, or unsupported HTTP verb |
+| `413` | `POST /license` request body exceeds `64 KiB` |
+| `429` | Per-IP, global, or all-candidate per-source rate/concurrency limit exhausted (includes `Retry-After`) |
+| `502` | Upstream/Apple error or fail-closed white-box template verification failure |
+| `503` | No enabled source available (or no enabled **native** account for `/key?kind=mv` and `/classic`) |
+| `504` | Native or upstream bridge attempt timed out |
+
+---
+
 ## Architecture Overview
 
 ![Hiro Manager architecture](docs/assets/architecture.svg)
@@ -85,12 +348,15 @@ Input sources and output key formats are completely independent:
 
 | Endpoint | L1 Edge TTL | L2 DO SQLite TTL | Browser `max-age` | Notes |
 | --- | ---: | ---: | ---: | --- |
-| `/status` | 60 s | 60 s | 30 s | Quota-exempt |
-| `/m3u8` | 6 h | 24 h | 30 min | Scoped by optional `region` / `instance` |
-| `/lyrics` (`200`) | 24 h | 7 d | 6 h | Scoped by `region`, `language`, `script`, `syllable` |
-| `/lyrics` (`404`) | 1 h | 1 h | 1 h | Negative cache avoids repeat misses |
-| `/key` (track) | 24 h | 30 d | 6 h | Stored as ~115 B in L2; rendered per format |
-| `/key` (prefetch `adamId=0`) | 7 d | 30 d | 24 h | Quota-exempt |
+| `GET /status` | 60 s | 60 s | 30 s | Quota-exempt; dynamic `capabilities` |
+| `GET /m3u8` | 6 h | 24 h | 30 min | Scoped by optional `region` / `instance` |
+| `GET /webplayback` | 6 h | 24 h | 30 min | Scoped by optional `region` / `instance` |
+| `GET /classic` | 6 h | 24 h | 30 min | Native-only; scoped by `media`, `includeSubtitles`, `region` / `instance` |
+| `GET /lyrics` (`200`) | 24 h | 7 d | 6 h | Scoped by `region`, `language`, `script`, `syllable` |
+| `GET /lyrics` (`404`) | 1 h | 1 h | 1 h | Negative cache avoids repeat misses |
+| `GET /key` (audio / `kind=mv`) | 24 h | 30 d | 6 h | Stored as ~115 B in L2; audio rendered per format, `kind=mv` is `aes128cbc` native-only |
+| `GET /key` (prefetch `adamId=0`) | 7 d | 30 d | 24 h | Quota-exempt |
+| `POST /license` | — | — | `no-store` | Strictly uncached & uncoalesced; `64 KiB` body cap |
 
 ### 4. Cache Invalidation (`cacheEpoch`)
 
@@ -119,16 +385,16 @@ Input sources and output key formats are completely independent:
 - **Analytics & Control Surface**:
   - **Overview**: hero cache hit rate, L1 / L2 / Origin proportion bar, interactive `1h / 24h / 7d` SVG trend chart with hover breakdown, endpoint distribution, and top source performance cards.
   - **Unified Source Pool**: toggle/star/reset sources with **0ms optimistic updates** (single-RTT mutations returning fresh `overview` inline with sequence-guarded rollback), inline per-source rate limit editor, interactive Apple ID 2FA login, JSON import/export, and in-place device slot management.
-  - **Live Endpoint Inspector**: test `/status`, `/m3u8`, `/key`, and `/lyrics` directly with optional cache bypass, region/format overrides, and timing/cache-status badges.
-  - **Detailed Event Logs (144 h DO SQLite + Optional R2 Backup)**: captures full edge (`EDGE-HIT`, `403` origin rejects, route/method rejects, `/` redirects), DO cache (`DO-HIT`, `COALESCED`), origin/EAFP attempt chains (including per-attempt pick reason, latency, status, and Apple Catalog probe results), `429` rate limits, live probes, and admin audit actions for 144 hours (`event_logs`, recursive secret redaction, cursor pagination, live 5 s polling, and JSON export via `GET /_admin/logs` / `POST /_admin/logs/clear`). When `HIRO_MANAGER_LOGS_R2_BUCKET` is configured, a DO Alarm automatically archives incremental gzipped NDJSON logs to R2 once daily (`00:05 UTC`) and before any 144 h expiry or 50,000-row forced truncation, with manual backup and archive download in `/admin`.
-  - **Policy & Quotas**: live editing of output formats, default key format, routing strategy, CORS allowlist, origin enforcement, global/per-IP quotas, and one-click `cacheEpoch` purge.
+  - **Live Endpoint Inspector**: test `/status`, `/m3u8`, `/key` (audio & `kind=mv`), `/lyrics`, `/webplayback`, `/classic`, and `POST /license` directly with optional cache bypass, region/format/media overrides, and timing/cache-status badges.
+  - **Detailed Event Logs (144 h DO SQLite + Optional R2 Backup)**: captures full edge (`EDGE-HIT`, `403` origin rejects, route/method rejects, `/` redirects), DO cache (`DO-HIT`, `COALESCED`), origin/EAFP attempt chains (including per-attempt pick reason, latency, status, and Apple Catalog probe results), `429` rate limits, live probes, and admin audit actions for 144 hours (`event_logs`, recursive secret redaction including `challenge`/`license`/`key`/`iv`, cursor pagination, live 5 s polling, and JSON export via `GET /_admin/logs` / `POST /_admin/logs/clear`). When `HIRO_MANAGER_LOGS_R2_BUCKET` is configured, a DO Alarm automatically archives incremental gzipped NDJSON logs to R2 once daily (`00:05 UTC`) and before any 144 h expiry or 50,000-row forced truncation, with manual backup and archive download in `/admin`.
+  - **Policy & Quotas**: live editing of output key formats, default key format, independent extension toggles (`/webplayback`, `POST /license`, `/key?kind=mv`, `/classic`), routing strategy, CORS allowlist, origin enforcement, global/per-IP quotas, and one-click `cacheEpoch` purge.
 - **Fail-Closed Auth & Guardrails**:
   - Visiting the root path (`GET` / `HEAD /`) redirects (`302`, `no-store`) directly to `/admin` while preserving query parameters (such as `?lang=zh`).
   - `/admin` and `/_admin/*` are disabled (`503`) unless `ADMIN_PASSWORD` (or `ALLOW_CF_ACCESS=true`) is configured.
   - SSR auth check on `GET /admin` eliminates unauthenticated boot-time `401` noise and enables 0-RTT login transitions.
   - Browser sessions use constant-time HMAC-SHA256 verification → signed `HttpOnly; SameSite=Strict` cookie (`Secure` on HTTPS, 24 h TTL) + same-origin `Origin` / `Sec-Fetch-Site` CSRF checks on all mutations.
   - CLI/automation supports `Authorization: Bearer <ADMIN_PASSWORD>`; optional Cloudflare Access via `ALLOW_CF_ACCESS=true`.
-  - Strict public API allowlist (`/status`, `/m3u8`, `/key`, `/lyrics`); `/token` is always blocked (`404`) so native `mediaUserToken`s are never exposed publicly.
+  - Strict public API allowlist (`GET` `/status`, `/m3u8`, `/key`, `/lyrics`, `/webplayback`, `/classic`, plus `POST /license` only); `/token` is always blocked (`404`) so native `mediaUserToken`s are never exposed publicly.
 
 ---
 
