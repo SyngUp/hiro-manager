@@ -117,17 +117,19 @@ Aggregates enabled sources across the pool and dynamically advertises capabiliti
   "msg": "SUCCESS",
   "data": {
     "arch": "aes128cbc",
-    "key": "00112233445566778899aabbccddeeff",
-    "iv": "ffeeddccbbaa99887766554433221100"
+    "key": "AAECAwQFBgcICQoLDA0ODw",
+    "iv": "8vLy8vLy8vLy8vLy8vLy8g"
   }
 }
 ```
+
+> `key` / `iv` are 16-byte **unpadded Base64** strings (22 chars each), matching the legacy `amcore-hiro-go` / `wrapper-lite` compact payload contract — not 32-char hex.
 
 - **Response (`200`, `format=x86`)**: returns `{ "ctx", "state", "rcx", "rax", "rdx", "r9", "rbp" }` synthesized on the fly in ~0.12 ms from the verified canonical key.
 
 #### 3b. MV FairPlay Key Extension (`kind=mv`, capability: `mvFairPlayKey`)
 
-Unwraps 1080p Enhanced HLS music-video FairPlay keys — handling both **ExtendedCK** (448-byte video key schedule derivation) and standard **EncryptedCK** audio tracks — and emits the exact same ~115 B `aes128cbc` envelope.
+Unwraps 1080p Enhanced HLS music-video FairPlay keys — handling both **ExtendedCK** (448-byte video key schedule derivation) and standard **EncryptedCK** audio tracks — and emits the exact same ~115 B `aes128cbc` envelope (`key` / `iv` are likewise 16-byte unpadded Base64, 22 chars each).
 
 - **Query**:
   - `adamId` (required, 1–20 digits, non-zero)

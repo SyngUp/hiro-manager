@@ -117,17 +117,19 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
   "msg": "SUCCESS",
   "data": {
     "arch": "aes128cbc",
-    "key": "00112233445566778899aabbccddeeff",
-    "iv": "ffeeddccbbaa99887766554433221100"
+    "key": "AAECAwQFBgcICQoLDA0ODw",
+    "iv": "8vLy8vLy8vLy8vLy8vLy8g"
   }
 }
 ```
+
+> `key` / `iv` 为 16 字节**无填充 Base64**（各 22 字符，沿用 `amcore-hiro-go` / `wrapper-lite` 紧凑载荷契约，不是 32 位十六进制）。
 
 - **响应（`200`，`format=x86`）**：基于校验通过的紧凑密钥在 ~0.12 ms 内实时合成 `{ "ctx", "state", "rcx", "rax", "rdx", "r9", "rbp" }` 白盒模板。
 
 #### 3b. MV FairPlay 密钥扩展（`kind=mv`，能力标记：`mvFairPlayKey`）
 
-面向无外部 `.prd`/`.wvd` CDM 的纯远程客户端，通过原生 Hiro 账号直接解包增强 HLS 音乐视频的 FairPlay 密钥——统一兼容视频轨 **ExtendedCK**（448 B 密钥调度派生）与音轨标准 **EncryptedCK**，直接输出与音频完全同构的 ~115 B `aes128cbc` 紧凑载荷。
+面向无外部 `.prd`/`.wvd` CDM 的纯远程客户端，通过原生 Hiro 账号直接解包增强 HLS 音乐视频的 FairPlay 密钥——统一兼容视频轨 **ExtendedCK**（448 B 密钥调度派生）与音轨标准 **EncryptedCK**，直接输出与音频完全同构的 ~115 B `aes128cbc` 紧凑载荷（`key` / `iv` 同为 16 字节无填充 Base64，各 22 字符）。
 
 - **查询参数**：
   - `adamId`（必填，1–20 位非零数字）

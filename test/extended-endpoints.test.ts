@@ -246,8 +246,8 @@ test("end-to-end Worker + DO serves /webplayback, uncached POST /license, /key?k
             msg: "SUCCESS",
             data: {
               arch: "aes128cbc",
-              key: "00112233445566778899aabbccddeeff",
-              iv: "ffeeddccbbaa99887766554433221100",
+              key: "AAECAwQFBgcICQoLDA0ODw",
+              iv: "8vLy8vLy8vLy8vLy8vLy8g",
             },
           }),
           keyFormat: "aes128cbc",
@@ -420,7 +420,7 @@ test("end-to-end Worker + DO serves /webplayback, uncached POST /license, /key?k
   assert.equal(relayCalls.length, relayCountBefore, "legacy relay must never receive mv-key");
   const mvKeyJson = (await mvKeyRes.json()) as { data: { arch: string; key: string; iv: string } };
   assert.equal(mvKeyJson.data.arch, "aes128cbc");
-  assert.equal(mvKeyJson.data.key, "00112233445566778899aabbccddeeff");
+  assert.equal(mvKeyJson.data.key, "AAECAwQFBgcICQoLDA0ODw");
 
   // 5. /classic skips relay-us and returns pre-derived track keys from native account
   const classicRes = await handleFetch(
