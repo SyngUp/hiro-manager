@@ -129,6 +129,10 @@ export interface OutputCapabilitiesConfig {
   x86: boolean;
   defaultKeyFormat: KeyFormat;
   keyFormats: KeyFormat[];
+  webPlayback?: boolean;
+  license?: boolean;
+  mvFairPlayKey?: boolean;
+  classic?: boolean;
 }
 
 export interface RateLimitsConfig {
@@ -145,6 +149,10 @@ export interface StoredRuntimeConfig {
   outputAes128Cbc: boolean;
   outputX86Whitebox: boolean;
   defaultKeyFormat: KeyFormat;
+  enableWebPlayback: boolean;
+  enableLicense: boolean;
+  enableMvFairPlayKey: boolean;
+  enableClassic: boolean;
   allowedOrigins: string;
   enforceOrigin: boolean | null;
   ipPerMinute: number | null;

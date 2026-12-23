@@ -116,8 +116,8 @@ export interface SweepOptions {
   protectUnbackedUp?: boolean;
 }
 
-const SECRET_KEY_RE = /^(?:pass(?:word)?|passwd|secret|token|cookie|authorization|passwordToken|mediaUserToken|privateKey|cipher|key|iv|ctx|state)$/i;
-const SECRET_SUBSTR_RE = /(?:password|secret|cookie|authorization|privatekey|accesstoken|refreshtoken|passwordtoken|mediausertoken)/i;
+const SECRET_KEY_RE = /^(?:pass(?:word)?|passwd|secret|token|cookie|authorization|passwordToken|mediaUserToken|privateKey|cipher|key|iv|ctx|state|challenge|license)$/i;
+const SECRET_SUBSTR_RE = /(?:password|secret|cookie|authorization|privatekey|accesstoken|refreshtoken|passwordtoken|mediausertoken|challenge|license)/i;
 
 function isSecretKey(k: string): boolean {
   if (/^has[A-Z]/.test(k)) return false;

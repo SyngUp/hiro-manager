@@ -17,6 +17,10 @@ export const DEFAULT_RUNTIME_CONFIG: Readonly<StoredRuntimeConfig> = Object.free
   outputAes128Cbc: true,
   outputX86Whitebox: false,
   defaultKeyFormat: "x86",
+  enableWebPlayback: true,
+  enableLicense: true,
+  enableMvFairPlayKey: true,
+  enableClassic: true,
   allowedOrigins: "",
   enforceOrigin: null,
   ipPerMinute: null,
@@ -82,6 +86,15 @@ export function sanitizeRuntimeConfig(
       : String(base.defaultKeyFormat || "x86").toLowerCase();
   const defaultKeyFormat: KeyFormat = defFmtRaw === "aes128cbc" ? "aes128cbc" : "x86";
 
+  const enableWebPlayback =
+    "enableWebPlayback" in input ? Boolean(input.enableWebPlayback) : Boolean(base.enableWebPlayback ?? true);
+  const enableLicense =
+    "enableLicense" in input ? Boolean(input.enableLicense) : Boolean(base.enableLicense ?? true);
+  const enableMvFairPlayKey =
+    "enableMvFairPlayKey" in input ? Boolean(input.enableMvFairPlayKey) : Boolean(base.enableMvFairPlayKey ?? true);
+  const enableClassic =
+    "enableClassic" in input ? Boolean(input.enableClassic) : Boolean(base.enableClassic ?? true);
+
   const stratRaw =
     typeof input.routingStrategy === "string"
       ? input.routingStrategy.trim().toLowerCase()
@@ -118,6 +131,10 @@ export function sanitizeRuntimeConfig(
     outputAes128Cbc: finalAes,
     outputX86Whitebox,
     defaultKeyFormat,
+    enableWebPlayback,
+    enableLicense,
+    enableMvFairPlayKey,
+    enableClassic,
     allowedOrigins,
     enforceOrigin,
     ipPerMinute,
@@ -181,6 +198,10 @@ export function resolveEffectiveConfig(
       x86: cfg.outputX86Whitebox,
       defaultKeyFormat: cfg.defaultKeyFormat,
       keyFormats: enabledKeyFormatsList(cfg),
+      webPlayback: cfg.enableWebPlayback,
+      license: cfg.enableLicense,
+      mvFairPlayKey: cfg.enableMvFairPlayKey,
+      classic: cfg.enableClassic,
     },
     cacheEpoch: cfg.cacheEpoch,
     allowedOrigins: cfg.allowedOrigins || String(env?.ALLOWED_ORIGINS || "https://demo.amdl.dev"),

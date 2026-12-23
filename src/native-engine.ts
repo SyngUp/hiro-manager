@@ -7,11 +7,59 @@ import {
   type StoreSessionFile,
 } from "amcore-hiro-ts";
 import { TwoFactorRequiredError, type DeviceSlotList } from "amcore-hiro-ts/account";
-import { AmpApiClient, storefrontCountryCode, storefrontLanguage } from "amcore-hiro-ts/ampapi";
+import {
+  AmpApiClient,
+  KEY_SYSTEM_PLAYREADY,
+  KEY_SYSTEM_WIDEVINE,
+  storefrontCountryCode,
+  storefrontLanguage,
+} from "amcore-hiro-ts/ampapi";
 import { formatCompactAesCbc } from "amcore-hiro-ts/fairplay";
 import type { HttpClient } from "amcore-hiro-ts/net";
+import { toHex } from "amcore-hiro-ts/util";
 import type { WrapperRouteKind } from "./policy.ts";
 import type { NativeAccountView } from "./types.ts";
+
+const CLASSIC_METADATA_ALLOWLIST = new Set([
+  "bitRate",
+  "sampleRate",
+  "duration",
+  "itemName",
+  "artistName",
+  "playlistName",
+  "xid",
+  "trackNumber",
+  "discNumber",
+  "year",
+  "copyright",
+  "genre",
+  "genreId",
+  "isrc",
+  "explicit",
+  "releaseDate",
+]);
+
+function pickClassicMetadata(raw: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!raw || typeof raw !== "object") return {};
+  const out: Record<string, unknown> = {};
+  for (const key of CLASSIC_METADATA_ALLOWLIST) {
+    const val = raw[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function normalizeClassicChunks(raw: Record<string, unknown> | null | undefined): { chunkSize: number; hashes: string[] } | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const chunkSize = Number(raw.chunkSize ?? raw["chunk-size"] ?? 0);
+  const hashesRaw = Array.isArray(raw.chunks) ? raw.chunks : Array.isArray(raw.hashes) ? raw.hashes : [];
+  const hashes = hashesRaw.filter((h): h is string => typeof h === "string" && h.trim().length > 0);
+  if (!Number.isFinite(chunkSize) || chunkSize <= 0 || hashes.length === 0) return undefined;
+  return { chunkSize: Math.floor(chunkSize), hashes };
+}
 
 const PENDING_LOGIN_TTL_MS = 5 * 60 * 1000;
 
@@ -73,6 +121,7 @@ export interface NativeEngineLike {
     upstreamPath: string,
     selector?: string,
     signal?: AbortSignal,
+    requestBody?: string,
   ): Promise<NativeWrapperResponse>;
 }
 
@@ -335,6 +384,7 @@ export class NativeWrapperEngine implements NativeEngineLike {
     upstreamPath: string,
     selector = "",
     signal?: AbortSignal,
+    requestBody?: string,
   ): Promise<NativeWrapperResponse> {
     const url = new URL(`https://native.internal${upstreamPath}`);
     const mgr = await this.manager();
@@ -354,7 +404,15 @@ export class NativeWrapperEngine implements NativeEngineLike {
           degraded: 0,
           regions,
           name: "hiro-manager-native",
-          capabilities: { key: true, keyFormats: ["aes128cbc"] },
+          capabilities: {
+            key: true,
+            keyFormats: ["aes128cbc"],
+            webPlayback: true,
+            license: true,
+            licenseDrmTypes: ["wv", "pr"],
+            mvFairPlayKey: true,
+            classic: true,
+          },
         }),
         keyFormat: "",
       };
@@ -386,6 +444,182 @@ export class NativeWrapperEngine implements NativeEngineLike {
           status: 200,
           contentType: "application/json; charset=utf-8",
           bodyText: jsonBody(0, "SUCCESS", { adamId, m3u8 }),
+          keyFormat: "",
+        };
+      } catch (err) {
+        const status = mapCoreErrorToHttp(err, 502, signal);
+        return {
+          status,
+          contentType: "application/json; charset=utf-8",
+          bodyText: jsonBody(
+            status,
+            status === 504 ? "Native wrapper timed out" : err instanceof Error ? err.message : String(err),
+          ),
+          keyFormat: "",
+        };
+      }
+    }
+
+    if (routeKind === "webplayback") {
+      const adamId = (url.searchParams.get("adamId") || "").trim();
+      try {
+        const res = await mgr.webPlayback(adamId, { ...(sel ? { selector: sel } : {}), signal });
+        const data: Record<string, unknown> = {
+          adamId: res.adamId || adamId,
+          m3u8: res.m3u8,
+        };
+        if (res.keyServerUrl) data.keyServerUrl = res.keyServerUrl;
+        if (res.keyCertUrl) data.keyCertUrl = res.keyCertUrl;
+        return {
+          status: 200,
+          contentType: "application/json; charset=utf-8",
+          bodyText: jsonBody(0, "SUCCESS", data),
+          keyFormat: "",
+        };
+      } catch (err) {
+        const status = mapCoreErrorToHttp(err, 502, signal);
+        return {
+          status,
+          contentType: "application/json; charset=utf-8",
+          bodyText: jsonBody(
+            status,
+            status === 504 ? "Native wrapper timed out" : err instanceof Error ? err.message : String(err),
+          ),
+          keyFormat: "",
+        };
+      }
+    }
+
+    if (routeKind === "license") {
+      let bodyObj: Record<string, unknown>;
+      try {
+        bodyObj = JSON.parse(requestBody || "{}") as Record<string, unknown>;
+      } catch {
+        return {
+          status: 400,
+          contentType: "application/json; charset=utf-8",
+          bodyText: jsonBody(400, "Invalid JSON body"),
+          keyFormat: "",
+        };
+      }
+      const adamId = String(bodyObj.adamId || "").trim();
+      const challenge = String(bodyObj.challenge || "").trim();
+      const keyUri = String(bodyObj.uri || "").trim();
+      const drmType = String(bodyObj["drm-type"] || "wv").trim().toLowerCase();
+      const keySystem = drmType === "pr" ? KEY_SYSTEM_PLAYREADY : KEY_SYSTEM_WIDEVINE;
+      try {
+        const res = await mgr.acquireWebPlaybackLicense({
+          ...(sel ? { selector: sel } : {}),
+          adamId,
+          keySystem,
+          keyUri,
+          challenge,
+          signal,
+        });
+        return {
+          status: 200,
+          contentType: "application/json; charset=utf-8",
+          bodyText: jsonBody(0, "SUCCESS", {
+            adamId,
+            license: res.licenseBase64,
+            renew: res.renewAfter,
+          }),
+          keyFormat: "",
+        };
+      } catch (err) {
+        const status = mapCoreErrorToHttp(err, 502, signal);
+        return {
+          status,
+          contentType: "application/json; charset=utf-8",
+          bodyText: jsonBody(
+            status,
+            status === 504 ? "Native wrapper timed out" : err instanceof Error ? err.message : String(err),
+          ),
+          keyFormat: "",
+        };
+      }
+    }
+
+    if (routeKind === "mv-key") {
+      const adamId = (url.searchParams.get("adamId") || "").trim();
+      const keyUri = (url.searchParams.get("uri") || "").trim();
+      const keyServerUrl = (url.searchParams.get("keyServer") || "").trim() || undefined;
+      const keyCertUrl = (url.searchParams.get("keyCert") || "").trim() || undefined;
+      try {
+        const fpKey = await mgr.acquireFairPlayMusicVideoKey(adamId, keyUri, {
+          ...(sel ? { selector: sel } : {}),
+          ...(keyServerUrl ? { keyServerUrl } : {}),
+          ...(keyCertUrl ? { keyCertUrl } : {}),
+          signal,
+        });
+        const compact = formatCompactAesCbc(fpKey.key, fpKey.iv);
+        return {
+          status: 200,
+          contentType: "application/json; charset=utf-8",
+          bodyText: jsonBody(0, "SUCCESS", compact),
+          keyFormat: "aes128cbc",
+        };
+      } catch (err) {
+        const status = mapCoreErrorToHttp(err, 502, signal);
+        return {
+          status,
+          contentType: "application/json; charset=utf-8",
+          bodyText: jsonBody(
+            status,
+            status === 504 ? "Native wrapper timed out" : err instanceof Error ? err.message : String(err),
+          ),
+          keyFormat: "",
+        };
+      }
+    }
+
+    if (routeKind === "classic") {
+      const adamId = (url.searchParams.get("adamId") || "").trim();
+      const mediaRaw = (url.searchParams.get("media") || "all").trim().toLowerCase();
+      const media = mediaRaw === "audio" || mediaRaw === "video" ? mediaRaw : "all";
+      const subParam = (url.searchParams.get("includeSubtitles") || "1").trim().toLowerCase();
+      const includeSubtitles = subParam !== "0" && subParam !== "false";
+      try {
+        const res = await mgr.classicDispatch(adamId, {
+          ...(sel ? { selector: sel } : {}),
+          media,
+          includeSubtitles,
+          signal,
+        });
+        const assets = res.assets.map(({ asset, keys }) => {
+          const serializedKeys: Record<string, { trackId: number; key: string; iv: string }> = {};
+          for (const [trackName, km] of Object.entries(keys)) {
+            serializedKeys[trackName] = {
+              trackId: km.trackId,
+              key: toHex(km.key),
+              iv: toHex(km.iv),
+            };
+          }
+          const chunks = normalizeClassicChunks(asset.chunks);
+          const item: Record<string, unknown> = {
+            flavor: asset.flavor,
+            kind: asset.kind,
+            isVideo: asset.isVideo,
+            fileExtension: asset.fileExtension,
+            url: asset.url,
+            ...(asset.fileSize !== null ? { fileSize: asset.fileSize } : {}),
+            ...(asset.md5 ? { md5: asset.md5 } : {}),
+            ...(chunks ? { chunks } : {}),
+            ...(asset.artworkUrl ? { artworkUrl: asset.artworkUrl } : {}),
+            metadata: pickClassicMetadata(asset.metadata),
+            keys: serializedKeys,
+          };
+          return item;
+        });
+        return {
+          status: 200,
+          contentType: "application/json; charset=utf-8",
+          bodyText: jsonBody(0, "SUCCESS", {
+            adamId: res.adamId,
+            ...(res.title ? { title: res.title } : {}),
+            cdnHeaders: res.cdnHeaders,
+            assets,
+          }),
           keyFormat: "",
         };
       } catch (err) {

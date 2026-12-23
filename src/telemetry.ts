@@ -162,8 +162,12 @@ function routeEndpointKey(kind: WrapperRouteKind): "epKey" | "epM3u8" | "epLyric
   switch (kind) {
     case "key":
     case "prefetch-key":
+    case "mv-key":
+    case "license":
       return "epKey";
     case "m3u8":
+    case "webplayback":
+    case "classic":
       return "epM3u8";
     case "lyrics":
       return "epLyrics";

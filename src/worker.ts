@@ -13,8 +13,10 @@ import {
   checkRequestAccess,
   corsHeaders,
   jsonResponse,
+  MAX_LICENSE_BODY_BYTES,
   normalizeClientKey,
   parseWrapperRoute,
+  validateLicenseBody,
   type ParsedWrapperRoute,
   type WrapperRouteKind,
 } from "./policy.ts";
@@ -681,7 +683,8 @@ export async function handleFetch(
   const globalCaches = (globalThis as { caches?: { default?: CacheLike } }).caches;
   const cache: CacheLike | null = deps.cache !== undefined ? deps.cache : (globalCaches?.default ?? null);
 
-  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+  const isPostAllowed = method === "POST" && pathname === "/license";
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && !isPostAllowed) {
     recordEdgeLogInIsolate(
       env,
       {
@@ -756,7 +759,7 @@ export async function handleFetch(
     });
   }
 
-  const route = parseWrapperRoute(innerUrl, edgeMeta?.output);
+  const route = parseWrapperRoute(innerUrl, edgeMeta?.output, method);
   if (!route.ok) {
     const elapsedMs = Math.max(0, Date.now() - startedAt);
     writeHiroAnalytics(env, meta, {
@@ -771,7 +774,7 @@ export async function handleFetch(
       {
         category: "edge",
         level: "warn",
-        action: "route-reject",
+        action: route.status === 405 ? "method-reject" : "route-reject",
         method,
         path: meta.requestPath,
         status: route.status,
@@ -786,9 +789,56 @@ export async function handleFetch(
     return jsonResponse(route.status, { code: route.status, msg: route.msg }, access.origin);
   }
 
-  const l1Key = scopedL1CacheKey(route.cacheKey, edgeMeta, route);
-  const cacheRequest = new Request(l1Key, { method: "GET" });
-  if (cache) {
+  let validatedLicense: {
+    adamId: string;
+    drmType: string;
+    challengeBytes: number;
+    canonicalBody: string;
+  } | null = null;
+  if (route.kind === "license") {
+    const contentLen = Number(request.headers.get("content-length") || "0");
+    if (Number.isFinite(contentLen) && contentLen > MAX_LICENSE_BODY_BYTES) {
+      return jsonResponse(
+        413,
+        { code: 413, msg: `License request body exceeds ${MAX_LICENSE_BODY_BYTES} bytes` },
+        access.origin,
+      );
+    }
+    const rawBody = await request.text();
+    const check = validateLicenseBody(rawBody);
+    if (!check.ok) {
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "edge",
+          level: "warn",
+          action: "route-reject",
+          method,
+          path: meta.requestPath,
+          status: check.status,
+          clientIp: meta.clientIp,
+          durationMs: elapsedMs,
+          summary: `${check.status} ${check.msg}`,
+          detail: { reason: check.msg, ...meta },
+        },
+        ctx,
+        true,
+      );
+      return jsonResponse(check.status, { code: check.status, msg: check.msg }, access.origin);
+    }
+    validatedLicense = {
+      adamId: check.value.adamId,
+      drmType: check.value.drmType,
+      challengeBytes: check.value.challengeBytes,
+      canonicalBody: check.value.canonicalBody,
+    };
+  }
+
+  const noCache = Boolean(route.noCache) || !route.cacheKey;
+  const l1Key = noCache ? "" : scopedL1CacheKey(route.cacheKey, edgeMeta, route);
+  const cacheRequest = l1Key ? new Request(l1Key, { method: "GET" }) : null;
+  if (cache && cacheRequest) {
     const cached = await cache.match(cacheRequest);
     if (cached) {
       const keyFmt = cached.headers.get("x-relay-key-format");
@@ -881,6 +931,14 @@ export async function handleFetch(
       instance: route.instance || "",
       clientKey: meta.clientKey,
       quotaExempt: route.quotaExempt,
+      ...(validatedLicense
+        ? {
+            requestBody: validatedLicense.canonicalBody,
+            adamId: validatedLicense.adamId,
+            drmType: validatedLicense.drmType,
+            challengeBytes: validatedLicense.challengeBytes,
+          }
+        : {}),
       requestMeta: {
         clientIp: meta.clientIp,
         clientKey: meta.clientKey,
@@ -944,7 +1002,7 @@ export async function handleFetch(
         : maxEdgeTTL
       : 0;
 
-  if (cache && edgeTTL > 0) {
+  if (cache && cacheRequest && edgeTTL > 0) {
     const cacheHeaders: Record<string, string> = {
       "content-type": contentType,
       "cache-control": `public, max-age=${edgeTTL}`,

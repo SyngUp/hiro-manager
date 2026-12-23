@@ -1,13 +1,19 @@
+import { isAllowedRadioCertUrl, isAllowedRadioKeyServer } from "amcore-hiro-ts";
 import type { KeyFormat, OutputCapabilitiesConfig, UpstreamConfig, WorkerEnv } from "./types.ts";
 
 export const PREFETCH_KEY_URI = "skd://itunes.apple.com/P000000000/s1/e1";
 export const PREFETCH_ADAM_ID = "0";
+export const MAX_LICENSE_BODY_BYTES = 64 * 1024;
+export const MAX_LICENSE_CHALLENGE_BYTES = 32 * 1024;
+export const MAX_LICENSE_URI_LEN = 2048;
+export const MAX_MV_KEY_URI_LEN = 512;
 
 const ALLOWED_FETCH_SITES = new Set(["same-origin", "same-site"]);
 const ADAM_ID_RE = /^[0-9]{1,20}$/;
 const LANG_TAG_RE = /^[0-9A-Za-z-]{1,35}$/;
 const REGION_RE = /^[a-z]{2,3}$/;
 const INSTANCE_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const BASE64_RE = /^[A-Za-z0-9+/=_-]+$/;
 const CACHE_KEY_ORIGIN = "https://hiro-manager-cache.internal/v1";
 
 export const CACHE_TTLS = Object.freeze({
@@ -15,6 +21,10 @@ export const CACHE_TTLS = Object.freeze({
   statusDO: 60,
   m3u8Edge: 6 * 3600,
   m3u8DO: 24 * 3600,
+  webplaybackEdge: 6 * 3600,
+  webplaybackDO: 24 * 3600,
+  classicEdge: 6 * 3600,
+  classicDO: 24 * 3600,
   lyricsEdge: 24 * 3600,
   lyricsDO: 7 * 86400,
   lyricsNotFoundEdge: 3600,
@@ -25,7 +35,27 @@ export const CACHE_TTLS = Object.freeze({
   prefetchKeyDO: 30 * 86400,
 });
 
-export type WrapperRouteKind = "status" | "m3u8" | "key" | "prefetch-key" | "lyrics";
+export type WrapperRouteKind =
+  | "status"
+  | "m3u8"
+  | "key"
+  | "prefetch-key"
+  | "mv-key"
+  | "lyrics"
+  | "webplayback"
+  | "license"
+  | "classic";
+
+export type LicenseDrmType = "wv" | "pr";
+
+export interface ValidatedLicenseRequest {
+  adamId: string;
+  challenge: string;
+  uri: string;
+  drmType: LicenseDrmType;
+  challengeBytes: number;
+  canonicalBody: string;
+}
 
 export type ParsedWrapperRoute =
   | {
@@ -40,6 +70,8 @@ export type ParsedWrapperRoute =
       doTTL: number;
       browserTTL: number;
       quotaExempt: boolean;
+      noCache?: boolean;
+      nativeOnly?: boolean;
     }
   | { ok: false; status: number; msg: string };
 
@@ -48,6 +80,10 @@ export const DEFAULT_OUTPUT_FLAGS: OutputCapabilitiesConfig = Object.freeze({
   x86: false,
   defaultKeyFormat: "x86" as const,
   keyFormats: ["aes128cbc" as const],
+  webPlayback: true,
+  license: true,
+  mvFairPlayKey: true,
+  classic: true,
 });
 
 export function parseAllowedOrigins(raw?: string): Set<string> {
@@ -123,7 +159,7 @@ export function corsHeaders(origin: string): Record<string, string> {
   };
   if (origin) {
     headers["access-control-allow-origin"] = origin;
-    headers["access-control-allow-methods"] = "GET, HEAD, OPTIONS";
+    headers["access-control-allow-methods"] = "GET, HEAD, POST, OPTIONS";
     headers["access-control-allow-headers"] = "Content-Type";
     headers["access-control-max-age"] = "86400";
   }
@@ -177,15 +213,116 @@ export function resolveRequestedKeyFormat(
   return { ok: true, format: x86On ? "x86" : "aes128cbc" };
 }
 
+export function isNativeOnlyRouteKind(kind: WrapperRouteKind): boolean {
+  return kind === "mv-key" || kind === "classic";
+}
+
+export function validateLicenseBody(
+  rawBody: string,
+): { ok: true; value: ValidatedLicenseRequest } | { ok: false; status: number; msg: string } {
+  const byteLen = new TextEncoder().encode(rawBody).byteLength;
+  if (byteLen > MAX_LICENSE_BODY_BYTES) {
+    return { ok: false, status: 413, msg: `License request body exceeds ${MAX_LICENSE_BODY_BYTES} bytes` };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return { ok: false, status: 400, msg: "Invalid JSON body" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, status: 400, msg: "License request body must be a JSON object" };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const adamId = String(obj.adamId ?? "").trim();
+  const challenge = String(obj.challenge ?? "").replace(/\s+/g, "");
+  const uri = String(obj.uri ?? "").trim();
+  const drmRaw = String(obj["drm-type"] ?? obj.drmType ?? "wv").trim().toLowerCase() || "wv";
+
+  if (!ADAM_ID_RE.test(adamId) || adamId === "0") {
+    return { ok: false, status: 400, msg: "Invalid adamId" };
+  }
+  if (!uri || uri.length > MAX_LICENSE_URI_LEN) {
+    return { ok: false, status: 400, msg: "Invalid license uri" };
+  }
+  if (drmRaw !== "wv" && drmRaw !== "pr") {
+    return { ok: false, status: 400, msg: "drm-type must be wv or pr" };
+  }
+  if (!challenge || !BASE64_RE.test(challenge)) {
+    return { ok: false, status: 400, msg: "Invalid base64 challenge" };
+  }
+  const normalizedB64 = challenge.replace(/-/g, "+").replace(/_/g, "/");
+  const paddedB64 = normalizedB64 + "=".repeat((4 - (normalizedB64.length % 4)) % 4);
+  let decodedLen = 0;
+  try {
+    const bin = atob(paddedB64);
+    decodedLen = bin.length;
+  } catch {
+    return { ok: false, status: 400, msg: "Invalid base64 challenge" };
+  }
+  if (decodedLen === 0 || decodedLen > MAX_LICENSE_CHALLENGE_BYTES) {
+    return {
+      ok: false,
+      status: 400,
+      msg: `Decoded challenge must be between 1 and ${MAX_LICENSE_CHALLENGE_BYTES} bytes`,
+    };
+  }
+  const canonicalBody = JSON.stringify({
+    adamId,
+    challenge: paddedB64,
+    uri,
+    "drm-type": drmRaw,
+  });
+  return {
+    ok: true,
+    value: {
+      adamId,
+      challenge: paddedB64,
+      uri,
+      drmType: drmRaw,
+      challengeBytes: decodedLen,
+      canonicalBody,
+    },
+  };
+}
+
 export function parseWrapperRoute(
   url: URL,
   outputFlags: Partial<OutputCapabilitiesConfig> = DEFAULT_OUTPUT_FLAGS,
+  method = "GET",
 ): ParsedWrapperRoute {
   const path = url.pathname.replace(/\/+$/, "") || "/";
+  const upperMethod = String(method || "GET").trim().toUpperCase();
   const region = (url.searchParams.get("region") || "").trim().toLowerCase();
   const instance = (url.searchParams.get("instance") || "").trim();
   const cleanRegion = REGION_RE.test(region) ? region : "";
   const cleanInstance = INSTANCE_RE.test(instance) ? instance : "";
+
+  if (path === "/license") {
+    if (upperMethod !== "POST") {
+      return { ok: false, status: 405, msg: "Method not allowed; use POST for /license" };
+    }
+    if (outputFlags?.license === false) {
+      return { ok: false, status: 404, msg: "Endpoint not available" };
+    }
+    return {
+      ok: true,
+      kind: "license",
+      region: cleanRegion,
+      instance: cleanInstance,
+      upstreamPath: "/license",
+      cacheKey: "",
+      edgeTTL: 0,
+      doTTL: 0,
+      browserTTL: 0,
+      quotaExempt: false,
+      noCache: true,
+    };
+  }
+
+  if (upperMethod === "POST") {
+    return { ok: false, status: 405, msg: "Method not allowed" };
+  }
 
   if (path === "/status") {
     return {
@@ -227,10 +364,97 @@ export function parseWrapperRoute(
     };
   }
 
+  if (path === "/webplayback") {
+    if (outputFlags?.webPlayback === false) {
+      return { ok: false, status: 404, msg: "Endpoint not available" };
+    }
+    const adamId = (url.searchParams.get("adamId") || "").trim();
+    if (!ADAM_ID_RE.test(adamId) || adamId === "0") {
+      return { ok: false, status: 400, msg: "Invalid adamId" };
+    }
+    const qs = new URLSearchParams({ adamId }).toString();
+    const scope = cleanInstance
+      ? `&instance=${encodeURIComponent(cleanInstance)}`
+      : cleanRegion
+        ? `&region=${cleanRegion}`
+        : "";
+    return {
+      ok: true,
+      kind: "webplayback",
+      region: cleanRegion,
+      instance: cleanInstance,
+      upstreamPath: `/webplayback?${qs}`,
+      cacheKey: `${CACHE_KEY_ORIGIN}/webplayback?${qs}${scope}`,
+      edgeTTL: CACHE_TTLS.webplaybackEdge,
+      doTTL: CACHE_TTLS.webplaybackDO,
+      browserTTL: 1800,
+      quotaExempt: false,
+    };
+  }
+
   if (path === "/key") {
     const adamId = (url.searchParams.get("adamId") || "").trim();
     const uri = (url.searchParams.get("uri") || "").trim();
     const format = (url.searchParams.get("format") || "").trim();
+    const kindRaw = (url.searchParams.get("kind") || "").trim().toLowerCase();
+
+    if (kindRaw && kindRaw !== "audio" && kindRaw !== "mv") {
+      return { ok: false, status: 400, msg: "Unsupported key kind; use audio or mv" };
+    }
+
+    if (kindRaw === "mv") {
+      if (outputFlags?.mvFairPlayKey === false) {
+        return { ok: false, status: 404, msg: "Endpoint not available" };
+      }
+      if (!ADAM_ID_RE.test(adamId) || adamId === "0") {
+        return { ok: false, status: 400, msg: "Invalid adamId" };
+      }
+      if (!uri.startsWith("skd://") || uri.length > MAX_MV_KEY_URI_LEN) {
+        return { ok: false, status: 400, msg: "Invalid MV FairPlay key uri" };
+      }
+      const fmtLow = format.toLowerCase();
+      if (fmtLow && fmtLow !== "aes128cbc") {
+        return {
+          ok: false,
+          status: 400,
+          msg: "MV FairPlay keys only support aes128cbc format",
+        };
+      }
+      if (outputFlags?.aes128cbc === false) {
+        return { ok: false, status: 400, msg: "aes128cbc key format is disabled on this wrapper" };
+      }
+      const keyServer = (url.searchParams.get("keyServer") || "").trim();
+      const keyCert = (url.searchParams.get("keyCert") || "").trim();
+      if (keyServer && !isAllowedRadioKeyServer(keyServer)) {
+        return { ok: false, status: 400, msg: "Unsupported keyServer URL" };
+      }
+      if (keyCert && !isAllowedRadioCertUrl(keyCert)) {
+        return { ok: false, status: 400, msg: "Unsupported keyCert URL" };
+      }
+      const params = new URLSearchParams();
+      params.set("adamId", adamId);
+      params.set("uri", uri);
+      params.set("kind", "mv");
+      if (keyServer) params.set("keyServer", keyServer);
+      if (keyCert) params.set("keyCert", keyCert);
+      const qs = params.toString();
+      const scope = cleanInstance ? `&instance=${encodeURIComponent(cleanInstance)}` : "";
+      return {
+        ok: true,
+        kind: "mv-key",
+        region: cleanRegion,
+        instance: cleanInstance,
+        targetKeyFormat: "aes128cbc",
+        upstreamPath: `/key?${qs}`,
+        cacheKey: `${CACHE_KEY_ORIGIN}/mv-key?${qs}${scope}`,
+        edgeTTL: CACHE_TTLS.keyEdge,
+        doTTL: CACHE_TTLS.keyDO,
+        browserTTL: 21600,
+        quotaExempt: false,
+        nativeOnly: true,
+      };
+    }
+
     if (!ADAM_ID_RE.test(adamId)) {
       return { ok: false, status: 400, msg: "Invalid adamId" };
     }
@@ -261,6 +485,48 @@ export function parseWrapperRoute(
       doTTL: isPrefetch ? CACHE_TTLS.prefetchKeyDO : CACHE_TTLS.keyDO,
       browserTTL: isPrefetch ? 86400 : 21600,
       quotaExempt: isPrefetch,
+    };
+  }
+
+  if (path === "/classic") {
+    if (outputFlags?.classic === false) {
+      return { ok: false, status: 404, msg: "Endpoint not available" };
+    }
+    const adamId = (url.searchParams.get("adamId") || "").trim();
+    if (!ADAM_ID_RE.test(adamId) || adamId === "0") {
+      return { ok: false, status: 400, msg: "Invalid adamId" };
+    }
+    const mediaRaw = (url.searchParams.get("media") || "all").trim().toLowerCase() || "all";
+    if (mediaRaw !== "all" && mediaRaw !== "audio" && mediaRaw !== "video") {
+      return { ok: false, status: 400, msg: "Invalid media filter; use all, audio, or video" };
+    }
+    const subRaw = (url.searchParams.get("includeSubtitles") || "1").trim().toLowerCase();
+    if (subRaw && !["1", "0", "true", "false"].includes(subRaw)) {
+      return { ok: false, status: 400, msg: "Invalid includeSubtitles flag" };
+    }
+    const includeSubtitles = subRaw !== "0" && subRaw !== "false";
+    const params = new URLSearchParams();
+    params.set("adamId", adamId);
+    if (mediaRaw !== "all") params.set("media", mediaRaw);
+    if (!includeSubtitles) params.set("includeSubtitles", "0");
+    const qs = params.toString();
+    const scope = cleanInstance
+      ? `&instance=${encodeURIComponent(cleanInstance)}`
+      : cleanRegion
+        ? `&region=${cleanRegion}`
+        : "";
+    return {
+      ok: true,
+      kind: "classic",
+      region: cleanRegion,
+      instance: cleanInstance,
+      upstreamPath: `/classic?${qs}`,
+      cacheKey: `${CACHE_KEY_ORIGIN}/classic?${qs}${scope}`,
+      edgeTTL: CACHE_TTLS.classicEdge,
+      doTTL: CACHE_TTLS.classicDO,
+      browserTTL: 1800,
+      quotaExempt: false,
+      nativeOnly: true,
     };
   }
 
@@ -355,12 +621,19 @@ export function cacheTTLsForKind(
         return { edgeTTL: CACHE_TTLS.statusEdge, doTTL: CACHE_TTLS.statusDO };
       case "m3u8":
         return { edgeTTL: CACHE_TTLS.m3u8Edge, doTTL: CACHE_TTLS.m3u8DO };
+      case "webplayback":
+        return { edgeTTL: CACHE_TTLS.webplaybackEdge, doTTL: CACHE_TTLS.webplaybackDO };
+      case "classic":
+        return { edgeTTL: CACHE_TTLS.classicEdge, doTTL: CACHE_TTLS.classicDO };
       case "lyrics":
         return { edgeTTL: CACHE_TTLS.lyricsEdge, doTTL: CACHE_TTLS.lyricsDO };
       case "prefetch-key":
         return { edgeTTL: CACHE_TTLS.prefetchKeyEdge, doTTL: CACHE_TTLS.prefetchKeyDO };
       case "key":
+      case "mv-key":
         return { edgeTTL: CACHE_TTLS.keyEdge, doTTL: CACHE_TTLS.keyDO };
+      case "license":
+        return { edgeTTL: 0, doTTL: 0 };
     }
   }
   if (kind === "lyrics" && parsed.code === 404) {

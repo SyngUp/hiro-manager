@@ -99,8 +99,8 @@ export function classifyRelayOutcome(result: RelayResult, sourceKind: SourceKind
   if (logicalStatus === 400) {
     return { kind: "client-error", reason: env.msg || "HTTP 400", shouldHoldGlobalSlot: false };
   }
-  if (logicalStatus === 404) {
-    return { kind: "not-found", reason: env.msg || "Not found", shouldHoldGlobalSlot: false };
+  if (logicalStatus === 404 || (logicalStatus === 405 && sourceKind === "relay")) {
+    return { kind: "not-found", reason: env.msg || `HTTP ${logicalStatus}`, shouldHoldGlobalSlot: false };
   }
   if (logicalStatus === 429) {
     return {
@@ -133,6 +133,7 @@ export interface SelectCandidateOptions {
   region: string;
   instance: string;
   hasExplicitLanguage?: boolean;
+  nativeOnly?: boolean;
   preferPrimary: boolean;
   tried: ReadonlySet<string>;
   now: number;
@@ -144,12 +145,16 @@ export interface CandidatePick {
   reason?: string;
 }
 
-export function extractResourceKey(routeKind: WrapperRouteKind, upstreamPath: string): string {
+export function extractResourceKey(
+  routeKind: WrapperRouteKind,
+  upstreamPath: string,
+  adamIdOverride = "",
+): string {
   try {
     const u = new URL(`https://res.internal${upstreamPath}`);
-    const adamId = (u.searchParams.get("adamId") || "").trim();
+    const adamId = (adamIdOverride || u.searchParams.get("adamId") || "").trim();
     if (!adamId || adamId === "0") return "";
-    if (routeKind === "key") {
+    if (routeKind === "key" || routeKind === "mv-key") {
       const uri = (u.searchParams.get("uri") || "").trim();
       return uri ? `${adamId}:${uri}` : adamId;
     }
@@ -158,6 +163,10 @@ export function extractResourceKey(routeKind: WrapperRouteKind, upstreamPath: st
       const script = (u.searchParams.get("script") || "").trim().toLowerCase();
       const syl = (u.searchParams.get("syllable") || "").trim().toLowerCase();
       return `${adamId}|${lang}|${script}|${syl}`;
+    }
+    if (routeKind === "classic") {
+      const media = (u.searchParams.get("media") || "all").trim().toLowerCase();
+      return `${adamId}|${media}`;
     }
     return adamId;
   } catch {
@@ -178,16 +187,27 @@ export function extractResourceKey(routeKind: WrapperRouteKind, upstreamPath: st
  *   immediately suspended for 60s without penalizing overall source health, and the current
  *   request immediately jumps to untried primary-region sources first.
  */
-export function extractAffinityKey(routeKind: WrapperRouteKind, upstreamPath: string): string {
+export function extractAffinityKey(
+  routeKind: WrapperRouteKind,
+  upstreamPath: string,
+  adamIdOverride = "",
+): string {
   try {
     const u = new URL(`https://res.internal${upstreamPath}`);
-    const adamId = (u.searchParams.get("adamId") || "").trim();
+    const adamId = (adamIdOverride || u.searchParams.get("adamId") || "").trim();
     if (!adamId || adamId === "0") return "";
     if (routeKind === "lyrics") {
-      const resourceKey = extractResourceKey(routeKind, upstreamPath);
+      const resourceKey = extractResourceKey(routeKind, upstreamPath, adamId);
       return resourceKey ? `lyrics|${resourceKey}` : "";
     }
-    if (routeKind === "m3u8" || routeKind === "key") {
+    if (
+      routeKind === "m3u8" ||
+      routeKind === "key" ||
+      routeKind === "mv-key" ||
+      routeKind === "webplayback" ||
+      routeKind === "license" ||
+      routeKind === "classic"
+    ) {
       return adamId;
     }
     return "";
@@ -610,10 +630,12 @@ export class EafpPoolTracker {
     now: number,
     instance = "",
     routeKind?: WrapperRouteKind,
+    nativeOnly = false,
   ): number {
     let minRetry = 0;
     for (const s of sources) {
       if (!s.enabled || tried.has(s.id)) continue;
+      if (nativeOnly && s.kind !== "native") continue;
       if (instance && s.id !== instance) continue;
       const retry = this.sourceThrottleRetrySec(s, now, routeKind);
       if (retry > 0 && (minRetry === 0 || retry < minRetry)) {
@@ -626,6 +648,9 @@ export class EafpPoolTracker {
   pickNextCandidate(sources: UnifiedSource[], opts: SelectCandidateOptions): CandidatePick | null {
     const enabled = sources.filter((s) => {
       if (!s.enabled || opts.tried.has(s.id) || this.sourceThrottleRetrySec(s, opts.now, opts.routeKind) !== 0) {
+        return false;
+      }
+      if (opts.nativeOnly && s.kind !== "native") {
         return false;
       }
       if (opts.allowedRegions && !opts.instance) {
@@ -713,6 +738,10 @@ export class EafpPoolTracker {
       (opts.routeKind === "m3u8" ||
         opts.routeKind === "key" ||
         opts.routeKind === "prefetch-key" ||
+        opts.routeKind === "mv-key" ||
+        opts.routeKind === "webplayback" ||
+        opts.routeKind === "license" ||
+        opts.routeKind === "classic" ||
         (opts.routeKind === "lyrics" && Boolean(opts.hasExplicitLanguage)));
 
     if (!allowCrossRegionEafp) {

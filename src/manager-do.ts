@@ -25,7 +25,14 @@ import {
 import { L2Cache, type L2CacheOptions } from "./l2-cache.ts";
 import { LogBackupManager, type LogBackupManagerOptions } from "./log-backup.ts";
 import { NativeWrapperEngine, type NativeEngineLike, type NativeImportInput, type NativeLoginInput } from "./native-engine.ts";
-import { cacheTTLsForKind, parseBridgeUrl, parseWrapperRoute, type WrapperRouteKind } from "./policy.ts";
+import {
+  cacheTTLsForKind,
+  isNativeOnlyRouteKind,
+  parseBridgeUrl,
+  parseWrapperRoute,
+  validateLicenseBody,
+  type WrapperRouteKind,
+} from "./policy.ts";
 import { TelemetryStore, type EdgeHitBatchItem, type TelemetryRange } from "./telemetry.ts";
 import { compactKeyResponse } from "./transform.ts";
 import type {
@@ -345,7 +352,39 @@ function renderKeyResultForFormat(canonicalResult: RelayResult, targetFormat: Ke
   }
 }
 
-function overrideStatusCapabilities(bodyText: string, keyFormats: KeyFormat[]): string {
+interface EffectiveStatusCapabilities {
+  key: boolean;
+  keyFormats: KeyFormat[];
+  webPlayback: boolean;
+  license: boolean;
+  licenseDrmTypes: Array<"wv" | "pr">;
+  mvFairPlayKey: boolean;
+  classic: boolean;
+}
+
+function buildEffectiveStatusCapabilities(
+  allSources: UnifiedSource[],
+  eff: EffectiveConfig,
+): EffectiveStatusCapabilities {
+  const enabled = allSources.filter((s) => s.enabled);
+  const hasAny = enabled.length > 0;
+  const hasNative = enabled.some((s) => s.kind === "native");
+  const webPlayback = eff.output.webPlayback !== false && hasAny;
+  const license = eff.output.license !== false && hasAny;
+  const mvFairPlayKey = eff.output.mvFairPlayKey !== false && eff.output.aes128cbc && hasNative;
+  const classic = eff.output.classic !== false && hasNative;
+  return {
+    key: true,
+    keyFormats: eff.output.keyFormats,
+    webPlayback,
+    license,
+    licenseDrmTypes: license ? ["wv", "pr"] : [],
+    mvFairPlayKey,
+    classic,
+  };
+}
+
+function overrideStatusCapabilities(bodyText: string, caps: EffectiveStatusCapabilities): string {
   let envelope: Record<string, unknown>;
   try {
     envelope = JSON.parse(bodyText) as Record<string, unknown>;
@@ -366,8 +405,7 @@ function overrideStatusCapabilities(bodyText: string, keyFormats: KeyFormat[]): 
       ...data,
       capabilities: {
         ...existingCaps,
-        key: true,
-        keyFormats,
+        ...caps,
       },
     },
   });
@@ -721,10 +759,15 @@ export class HiroManagerCoordinator {
     const instance = String(payload?.instance || "");
     const clientKey = String(payload?.clientKey || "unknown");
     const quotaExempt = Boolean(payload?.quotaExempt);
+    const requestBody = typeof payload?.requestBody === "string" ? payload.requestBody : "";
+    const drmType = String(payload?.drmType || "").trim().toLowerCase();
+    const challengeBytes = Number(payload?.challengeBytes || 0) || 0;
     const reqMeta = normalizeRequestMeta(payload?.requestMeta, clientKey, upstreamPath);
-    const adamId = extractAdamIdFromPath(upstreamPath);
+    const adamId = String(payload?.adamId || "").trim() || extractAdamIdFromPath(upstreamPath);
+    const noCache = routeKind === "license" || !flightKey;
+    const nativeOnly = isNativeOnlyRouteKind(routeKind);
 
-    if (!upstreamPath || !flightKey) {
+    if (!upstreamPath || (!noCache && !flightKey)) {
       return jsonReply(400, { code: 400, msg: "Missing relay target" });
     }
 
@@ -747,7 +790,7 @@ export class HiroManagerCoordinator {
           category: "relay",
           level: opts.level ?? levelForStatus(opts.status, Boolean(opts.detail?.failover)),
           action: routeKind,
-          method: reqMeta.method || "GET",
+          method: reqMeta.method || (routeKind === "license" ? "POST" : "GET"),
           path: reqMeta.requestPath || upstreamPath,
           status: opts.status,
           cacheState: opts.cacheState,
@@ -760,6 +803,8 @@ export class HiroManagerCoordinator {
             routeKind,
             upstreamPath,
             adamId: adamId || undefined,
+            drmType: drmType || undefined,
+            challengeBytes: challengeBytes > 0 ? challengeBytes : undefined,
             region: region || undefined,
             instance: instance || undefined,
             targetKeyFormat: targetKeyFormat || undefined,
@@ -774,6 +819,38 @@ export class HiroManagerCoordinator {
       );
       this.noteLogsWritten(1);
     };
+
+    if (
+      (routeKind === "webplayback" && eff.output.webPlayback === false) ||
+      (routeKind === "license" && eff.output.license === false) ||
+      (routeKind === "mv-key" && eff.output.mvFairPlayKey === false) ||
+      (routeKind === "classic" && eff.output.classic === false)
+    ) {
+      logRelay({
+        level: "warn",
+        status: 404,
+        cacheState: "",
+        summary: `404 ${routeKind} endpoint disabled`,
+        detail: { rejectKind: "endpoint-disabled" },
+      });
+      return jsonReply(404, { code: 404, msg: "Endpoint not available" });
+    }
+
+    let normalizedRequestBody = requestBody;
+    if (routeKind === "license") {
+      const check = validateLicenseBody(requestBody);
+      if (!check.ok) {
+        logRelay({
+          level: "warn",
+          status: check.status,
+          cacheState: "",
+          summary: `${check.status} ${check.msg}`,
+          detail: { rejectKind: "invalid-license-body", msg: check.msg },
+        });
+        return jsonReply(check.status, { code: check.status, msg: check.msg });
+      }
+      normalizedRequestBody = check.value.canonicalBody;
+    }
 
     const isKeyRoute = routeKind === "key" || routeKind === "prefetch-key";
     let resolvedKeyFormat: KeyFormat = "aes128cbc";
@@ -790,9 +867,22 @@ export class HiroManagerCoordinator {
         return jsonReply(fmtCheck.status, { code: fmtCheck.status, msg: fmtCheck.msg });
       }
       resolvedKeyFormat = fmtCheck.format;
+    } else if (routeKind === "mv-key") {
+      if (!eff.output.aes128cbc) {
+        const msg = "aes128cbc key output is disabled on this wrapper";
+        logRelay({
+          level: "warn",
+          status: 400,
+          cacheState: "",
+          summary: `400 ${msg}`,
+          detail: { rejectKind: "format-disabled", msg },
+        });
+        return jsonReply(400, { code: 400, msg });
+      }
+      resolvedKeyFormat = "aes128cbc";
     }
 
-    const scopedFlightKey = `e${eff.cacheEpoch}:${flightKey}`;
+    const scopedFlightKey = noCache ? "" : `e${eff.cacheEpoch}:${flightKey}`;
 
     const respondDoHit = (hit: { status: number; contentType: string; bodyText: string; keyFormat: string; remainingSec: number }): Response => {
       const baseRes: RelayResult = {
@@ -874,39 +964,47 @@ export class HiroManagerCoordinator {
       return buildRelayResponse(rendered);
     };
 
-    const l2Hit = this.l2.get(scopedFlightKey, this.now());
-    if (l2Hit) {
-      return respondDoHit(l2Hit);
-    }
+    if (!noCache) {
+      const l2Hit = this.l2.get(scopedFlightKey, this.now());
+      if (l2Hit) {
+        return respondDoHit(l2Hit);
+      }
 
-    const existingFlight = this.inflight.get(scopedFlightKey);
-    if (existingFlight) {
-      return respondCoalesced(existingFlight);
+      const existingFlight = this.inflight.get(scopedFlightKey);
+      if (existingFlight) {
+        return respondCoalesced(existingFlight);
+      }
     }
 
     const sources = await this.listUnifiedSources(eff);
+    const eligiblePool = nativeOnly ? sources.filter((s) => s.kind === "native") : sources;
     const hasEligible = instance
-      ? sources.some((s) => s.enabled && s.id === instance)
-      : sources.some((s) => s.enabled);
+      ? eligiblePool.some((s) => s.enabled && s.id === instance)
+      : eligiblePool.some((s) => s.enabled);
     if (!hasEligible && routeKind !== "status") {
+      const msg = nativeOnly
+        ? "No enabled native Apple Music account supports this endpoint"
+        : "No enabled native account or wrapper bridge available";
       logRelay({
         level: "error",
         status: 503,
         cacheState: "MISS",
-        summary: "503 No enabled source available",
-        detail: { rejectKind: "no-enabled-source", totalSources: sources.length },
+        summary: `503 ${msg}`,
+        detail: { rejectKind: nativeOnly ? "no-native-source" : "no-enabled-source", totalSources: sources.length },
       });
-      return jsonReply(503, { code: 503, msg: "No enabled native account or wrapper bridge available" });
+      return jsonReply(503, { code: 503, msg });
     }
 
     // Re-check L2 & in-flight after async source listing so simultaneous arrivals coalesce before spending quota.
-    const l2AfterList = this.l2.get(scopedFlightKey, this.now());
-    if (l2AfterList) {
-      return respondDoHit(l2AfterList);
-    }
-    const flightAfterList = this.inflight.get(scopedFlightKey);
-    if (flightAfterList) {
-      return respondCoalesced(flightAfterList);
+    if (!noCache) {
+      const l2AfterList = this.l2.get(scopedFlightKey, this.now());
+      if (l2AfterList) {
+        return respondDoHit(l2AfterList);
+      }
+      const flightAfterList = this.inflight.get(scopedFlightKey);
+      if (flightAfterList) {
+        return respondCoalesced(flightAfterList);
+      }
     }
 
     let releaseIP: ReleaseFn | null = null;
@@ -947,7 +1045,7 @@ export class HiroManagerCoordinator {
     }
 
     try {
-      const coalesced = this.inflight.get(scopedFlightKey);
+      const coalesced = !noCache ? this.inflight.get(scopedFlightKey) : undefined;
       if (coalesced) {
         return respondCoalesced(coalesced);
       }
@@ -980,7 +1078,7 @@ export class HiroManagerCoordinator {
           { "retry-after": "2", "x-relay-limit-kind": "global-concurrency" },
         );
       }
-      const coalescedAfterGlobal = this.inflight.get(scopedFlightKey);
+      const coalescedAfterGlobal = !noCache ? this.inflight.get(scopedFlightKey) : undefined;
       if (coalescedAfterGlobal) {
         releaseGlobal(0);
         return respondCoalesced(coalescedAfterGlobal);
@@ -1054,9 +1152,21 @@ export class HiroManagerCoordinator {
         routeKind,
         scopedFlightKey,
         releaseGlobal,
-        { region, instance, trace, clientKey, keyFormat: resolvedKeyFormat },
+        {
+          region,
+          instance,
+          skipL2Write: noCache,
+          trace,
+          clientKey,
+          keyFormat: resolvedKeyFormat,
+          requestBody: normalizedRequestBody,
+          adamIdOverride: adamId,
+          nativeOnly,
+        },
       );
-      this.inflight.set(scopedFlightKey, flight);
+      if (!noCache) {
+        this.inflight.set(scopedFlightKey, flight);
+      }
       try {
         const canonical = await flight;
         const rendered = isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical;
@@ -1066,6 +1176,7 @@ export class HiroManagerCoordinator {
         const summaryParts = [
           routeKind,
           adamId ? `adamId=${adamId}` : "",
+          drmType ? `drm=${drmType}` : "",
           trace.winningSourceName || srcHdr || "",
           finalFmt,
           trace.failover ? `failover (${trace.attempts.length} tries)` : "",
@@ -1096,7 +1207,7 @@ export class HiroManagerCoordinator {
         });
         return buildRelayResponse(rendered);
       } finally {
-        if (this.inflight.get(scopedFlightKey) === flight) {
+        if (!noCache && this.inflight.get(scopedFlightKey) === flight) {
           this.inflight.delete(scopedFlightKey);
         }
       }
@@ -1123,6 +1234,9 @@ export class HiroManagerCoordinator {
       trace?: PoolExecutionTrace;
       clientKey?: string;
       keyFormat?: string;
+      requestBody?: string;
+      adamIdOverride?: string;
+      nativeOnly?: boolean;
     } = {},
   ): Promise<RelayResult> {
     let holdMs = 0;
@@ -1157,20 +1271,20 @@ export class HiroManagerCoordinator {
 
       const targetRegion = (opts.region || "").trim().toLowerCase();
       const targetInstance = (opts.instance || "").trim();
-      const resourceKey = extractResourceKey(routeKind, upstreamPath);
-      const affinityKey = extractAffinityKey(routeKind, upstreamPath);
-      let adamId = "";
+      const nativeOnly = Boolean(opts.nativeOnly ?? isNativeOnlyRouteKind(routeKind));
+      let adamId = (opts.adamIdOverride || "").trim();
       let hasExplicitLanguage = false;
       try {
         const parsedUp = new URL(`https://res.internal${upstreamPath}`);
-        adamId = (parsedUp.searchParams.get("adamId") || "").trim();
+        if (!adamId) adamId = (parsedUp.searchParams.get("adamId") || "").trim();
         if (routeKind === "lyrics") {
           hasExplicitLanguage = Boolean(parsedUp.searchParams.get("language"));
         }
       } catch {
-        adamId = "";
         hasExplicitLanguage = false;
       }
+      const resourceKey = extractResourceKey(routeKind, upstreamPath, adamId);
+      const affinityKey = extractAffinityKey(routeKind, upstreamPath, adamId);
 
       const tried = new Set<string>();
       let preferPrimary = false;
@@ -1200,6 +1314,7 @@ export class HiroManagerCoordinator {
           region: targetRegion,
           instance: targetInstance,
           hasExplicitLanguage,
+          nativeOnly,
           preferPrimary,
           tried,
           now: loopNow,
@@ -1228,6 +1343,7 @@ export class HiroManagerCoordinator {
                 region: targetRegion,
                 instance: targetInstance,
                 hasExplicitLanguage,
+                nativeOnly,
                 preferPrimary,
                 tried,
                 now: this.now(),
@@ -1250,8 +1366,8 @@ export class HiroManagerCoordinator {
         try {
           res =
             source.kind === "native"
-              ? await this.callNativeSource(source, upstreamPath, routeKind, attemptTimeoutMs)
-              : await this.callRelaySource(source, upstreamPath, routeKind, attemptTimeoutMs);
+              ? await this.callNativeSource(source, upstreamPath, routeKind, attemptTimeoutMs, opts.requestBody)
+              : await this.callRelaySource(source, upstreamPath, routeKind, attemptTimeoutMs, opts.requestBody);
         } catch (err) {
           res = {
             status: 502,
@@ -1411,6 +1527,7 @@ export class HiroManagerCoordinator {
         this.now(),
         targetInstance,
         routeKind,
+        nativeOnly,
       );
       if (!lastRes && throttledRetry > 0) {
         this.telemetry.recordEvent({
@@ -1516,12 +1633,12 @@ export class HiroManagerCoordinator {
 
   private async executeAggregatedStatus(allSources: UnifiedSource[], eff: EffectiveConfig): Promise<RelayResult> {
     const enabled = allSources.filter((s) => s.enabled);
-    const keyFormats = eff.output.keyFormats;
+    const caps = buildEffectiveStatusCapabilities(allSources, eff);
 
     if (enabled.length === 1 && enabled[0]!.kind === "relay") {
       const single = await this.callRelaySource(enabled[0]!, "/status", "status");
       if (single.status === 200) {
-        single.bodyText = overrideStatusCapabilities(single.bodyText, keyFormats);
+        single.bodyText = overrideStatusCapabilities(single.bodyText, caps);
       }
       return single;
     }
@@ -1540,7 +1657,7 @@ export class HiroManagerCoordinator {
             degraded: 0,
             regions: [],
             name: "hiro-manager",
-            capabilities: { key: true, keyFormats },
+            capabilities: caps,
           },
         }),
         extraHeaders: { "x-relay-cache": "MISS", "x-relay-source": "pool" },
@@ -1603,7 +1720,7 @@ export class HiroManagerCoordinator {
           degraded: degradedCount,
           regions: [...regionSet],
           name: "hiro-manager",
-          capabilities: { key: true, keyFormats },
+          capabilities: caps,
         },
       }),
       extraHeaders: { "x-relay-cache": "MISS", "x-relay-source": "pool" },
@@ -1615,6 +1732,7 @@ export class HiroManagerCoordinator {
     upstreamPath: string,
     routeKind: WrapperRouteKind,
     timeoutMs: number = isPlaybackRouteKind(routeKind) ? this.playbackTimeoutMs : this.otherTimeoutMs,
+    requestBody?: string,
   ): Promise<RelayResult> {
     const controller = new AbortController();
     let timer: (ReturnType<typeof setTimeout> & { unref?: () => void }) | null = null;
@@ -1630,7 +1748,7 @@ export class HiroManagerCoordinator {
 
     try {
       const res = await Promise.race([
-        this.nativeEngine.executeWrapperRequest(routeKind, upstreamPath, source.id, controller.signal),
+        this.nativeEngine.executeWrapperRequest(routeKind, upstreamPath, source.id, controller.signal, requestBody),
         timeoutPromise,
       ]);
       const extraHeaders: Record<string, string> = {
@@ -1672,6 +1790,7 @@ export class HiroManagerCoordinator {
     upstreamPath: string,
     routeKind: WrapperRouteKind,
     timeoutMs: number = isPlaybackRouteKind(routeKind) ? this.playbackTimeoutMs : this.otherTimeoutMs,
+    requestBody?: string,
   ): Promise<RelayResult> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs) as ReturnType<typeof setTimeout> & {
@@ -1680,11 +1799,14 @@ export class HiroManagerCoordinator {
     timer.unref?.();
 
     try {
+      const isPost = routeKind === "license";
       const headers: Record<string, string> = { accept: "application/json" };
+      if (isPost) headers["content-type"] = "application/json";
       if (source.token) headers.authorization = `Bearer ${source.token}`;
       const res = await this.fetchImpl(`${source.url}${upstreamPath}`, {
-        method: "GET",
+        method: isPost ? "POST" : "GET",
         headers,
+        ...(isPost ? { body: requestBody || "{}" } : {}),
         signal: controller.signal,
       });
       let status = res.status;
@@ -1899,6 +2021,10 @@ export class HiroManagerCoordinator {
         "outputAes128Cbc",
         "outputX86Whitebox",
         "defaultKeyFormat",
+        "enableWebPlayback",
+        "enableLicense",
+        "enableMvFairPlayKey",
+        "enableClassic",
         "allowedOrigins",
         "enforceOrigin",
         "ipPerMinute",
@@ -1916,7 +2042,11 @@ export class HiroManagerCoordinator {
         nextPreview.defaultSourceId !== prev.defaultSourceId ||
         nextPreview.outputAes128Cbc !== prev.outputAes128Cbc ||
         nextPreview.outputX86Whitebox !== prev.outputX86Whitebox ||
-        nextPreview.defaultKeyFormat !== prev.defaultKeyFormat;
+        nextPreview.defaultKeyFormat !== prev.defaultKeyFormat ||
+        nextPreview.enableWebPlayback !== prev.enableWebPlayback ||
+        nextPreview.enableLicense !== prev.enableLicense ||
+        nextPreview.enableMvFairPlayKey !== prev.enableMvFairPlayKey ||
+        nextPreview.enableClassic !== prev.enableClassic;
       if (cacheSensitiveChanged) patch.cacheEpoch = prev.cacheEpoch + 1;
 
       const savedCfg = this.configStore.save(patch);
@@ -2223,27 +2353,64 @@ export class HiroManagerCoordinator {
     if (path === "/admin/probe" && method === "POST") {
       const body = await readJson();
       const endpoint = String(body.endpoint || "/status").trim();
+      const isLicenseEndpoint = endpoint.replace(/\/+$/, "") === "/license";
       const query = new URLSearchParams();
-      for (const k of ["adamId", "uri", "format", "instance", "region", "language", "script"] as const) {
-        if (body[k]) query.set(k, String(body[k]).trim());
+      for (const k of [
+        "adamId",
+        "uri",
+        "format",
+        "kind",
+        "keyServer",
+        "keyCert",
+        "media",
+        "instance",
+        "region",
+        "language",
+        "script",
+      ] as const) {
+        if (body[k] && !(isLicenseEndpoint && (k === "adamId" || k === "uri"))) {
+          query.set(k, String(body[k]).trim());
+        }
       }
       if (body.syllable !== undefined && body.syllable !== "") query.set("syllable", String(body.syllable));
+      if (body.includeSubtitles !== undefined && body.includeSubtitles !== "") {
+        query.set("includeSubtitles", String(body.includeSubtitles));
+      }
 
       const eff = this.effectiveConfig();
       const qs = query.toString();
       const targetUrl = new URL(
         `https://probe.internal${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}${qs ? `?${qs}` : ""}`,
       );
-      const route = parseWrapperRoute(targetUrl, eff.output);
+      const route = parseWrapperRoute(targetUrl, eff.output, isLicenseEndpoint ? "POST" : "GET");
       if (!route.ok) return jsonReply(route.status, { ok: false, status: route.status, msg: route.msg });
 
-      const isKeyRoute = route.kind === "key" || route.kind === "prefetch-key";
-      const bypassCache = Boolean(body.bypassCache);
-      const scopedKey = `e${eff.cacheEpoch}:${route.cacheKey}`;
-      const t0 = this.now();
-      const adamId = extractAdamIdFromPath(route.upstreamPath);
+      let probeRequestBody = "";
+      let probeAdamId = extractAdamIdFromPath(route.upstreamPath);
+      if (route.kind === "license") {
+        const licCheck = validateLicenseBody(
+          JSON.stringify({
+            adamId: body.adamId ?? "",
+            challenge: body.challenge ?? "",
+            uri: body.uri ?? "",
+            "drm-type": body.drmType ?? body["drm-type"] ?? "wv",
+          }),
+        );
+        if (!licCheck.ok) {
+          return jsonReply(licCheck.status, { ok: false, status: licCheck.status, msg: licCheck.msg });
+        }
+        probeRequestBody = licCheck.value.canonicalBody;
+        probeAdamId = licCheck.value.adamId;
+      }
 
-      if (!bypassCache && !route.instance) {
+      const isKeyRoute = route.kind === "key" || route.kind === "prefetch-key";
+      const noCache = Boolean(route.noCache);
+      const bypassCache = noCache || Boolean(body.bypassCache);
+      const scopedKey = noCache ? "" : `e${eff.cacheEpoch}:${route.cacheKey}`;
+      const t0 = this.now();
+      const adamId = probeAdamId;
+
+      if (!bypassCache && !route.instance && scopedKey) {
         const hit = this.l2.get(scopedKey, t0);
         if (hit) {
           const base: RelayResult = {
@@ -2309,7 +2476,15 @@ export class HiroManagerCoordinator {
         route.kind,
         scopedKey,
         release,
-        { region: route.region, instance: route.instance, skipL2Write: bypassCache, trace },
+        {
+          region: route.region,
+          instance: route.instance,
+          skipL2Write: bypassCache,
+          trace,
+          requestBody: probeRequestBody,
+          adamIdOverride: adamId,
+          nativeOnly: Boolean(route.nativeOnly),
+        },
       );
       const finalRes = isKeyRoute
         ? renderKeyResultForFormat(canonical, route.targetKeyFormat ?? "aes128cbc")

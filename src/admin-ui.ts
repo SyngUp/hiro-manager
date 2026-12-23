@@ -2014,6 +2014,46 @@ export function renderAdminHtml({
               <button id="defFmtAes" class="seg-btn" type="button" aria-pressed="false">aes128cbc</button>
             </div>
           </div>
+          <div class="m3-item setting-slab">
+            <div>
+              <div class="setting-title"><span data-i18n="webPlaybackTitle">WebPlayback Manifest</span><code>/webplayback</code></div>
+              <div class="setting-desc" data-i18n="webPlaybackDesc">Serves MV master HLS playlists (with keyServerUrl/keyCertUrl) and legacy Widevine AAC-LC</div>
+            </div>
+            <label class="switch">
+              <input id="capWebPlayback" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="m3-item setting-slab">
+            <div>
+              <div class="setting-title"><span data-i18n="licenseTitle">DRM License Exchange</span><code>POST /license</code></div>
+              <div class="setting-desc" data-i18n="licenseDesc">Proxies uncached Widevine (wv) and PlayReady (pr) challenges under rate &amp; body limits</div>
+            </div>
+            <label class="switch">
+              <input id="capLicense" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="m3-item setting-slab">
+            <div>
+              <div class="setting-title"><span data-i18n="mvFpTitle">MV FairPlay Key Extension</span><code>/key?kind=mv</code></div>
+              <div class="setting-desc" data-i18n="mvFpDesc">Unwraps 1080p MV FairPlay ExtendedCK/EncryptedCK keys via native Hiro into aes128cbc</div>
+            </div>
+            <label class="switch">
+              <input id="capMvFairPlay" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="m3-item setting-slab">
+            <div>
+              <div class="setting-title"><span data-i18n="classicTitle">Classic Non-Fragmented Assets</span><code>/classic</code></div>
+              <div class="setting-desc" data-i18n="classicDesc">Dispatches .m4p/.m4v URLs and pre-derived per-track AES-128 keys via native Hiro accounts</div>
+            </div>
+            <label class="switch">
+              <input id="capClassic" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </div>
         </div>
       </section>
 
@@ -2036,6 +2076,9 @@ export function renderAdminHtml({
                 <button class="ep-btn" data-ep="/m3u8" type="button">/m3u8</button>
                 <button class="ep-btn" data-ep="/key" type="button">/key</button>
                 <button class="ep-btn" data-ep="/lyrics" type="button">/lyrics</button>
+                <button class="ep-btn" data-ep="/webplayback" type="button">/webplayback</button>
+                <button class="ep-btn" data-ep="/classic" type="button">/classic</button>
+                <button class="ep-btn" data-ep="/license" type="button">/license</button>
               </div>
               <div class="btn-row">
                 <select id="probeInstance" style="width:auto;height:36px;font-size:13px;min-width:184px;border-radius:9999px;padding-left:16px;" data-i18n-aria="probeTargetAria" aria-label="Target source">
@@ -2055,12 +2098,34 @@ export function renderAdminHtml({
               <div id="pWrapUri" class="hidden">
                 <input id="probeUri" class="mono-input" type="text" placeholder="skd://itunes.apple.com/..." />
               </div>
+              <div id="pWrapKeyKind" class="hidden">
+                <select id="probeKeyKind" data-i18n-aria="probeKeyKindAria" aria-label="Key kind">
+                  <option value="" data-i18n="probeOptKeyAudio">Audio (/key)</option>
+                  <option value="mv" data-i18n="probeOptKeyMv">MV FairPlay (kind=mv)</option>
+                </select>
+              </div>
               <div id="pWrapFmt" class="hidden">
                 <select id="probeFormat" data-i18n-aria="probeFmtAria" aria-label="Key format">
                   <option value="" data-i18n="probeOptDefFmt">Default format</option>
                   <option value="aes128cbc">aes128cbc</option>
                   <option value="x86" data-i18n="probeOptX86">x86 White-Box</option>
                 </select>
+              </div>
+              <div id="pWrapMedia" class="hidden">
+                <select id="probeMedia" data-i18n-aria="probeMediaAria" aria-label="Classic media filter">
+                  <option value="all" data-i18n="probeOptMediaAll">All media</option>
+                  <option value="video" data-i18n="probeOptMediaVideo">Video (.m4v)</option>
+                  <option value="audio" data-i18n="probeOptMediaAudio">Audio (.m4p)</option>
+                </select>
+              </div>
+              <div id="pWrapDrmType" class="hidden">
+                <select id="probeDrmType" data-i18n-aria="probeDrmAria" aria-label="DRM type">
+                  <option value="wv">Widevine (wv)</option>
+                  <option value="pr">PlayReady (pr)</option>
+                </select>
+              </div>
+              <div id="pWrapChallenge" class="hidden">
+                <input id="probeChallenge" class="mono-input" type="text" data-i18n-placeholder="phProbeChallenge" placeholder="Base64 DRM challenge" />
               </div>
               <div id="pWrapRegion" class="hidden">
                 <input id="probeRegion" class="mono-input" type="text" data-i18n-placeholder="phProbeRegion" placeholder="region (optional, e.g. jp)" />
@@ -2503,6 +2568,14 @@ const I18N = {
     defFmtDesc: "Modern clients pass ?format= from /status; legacy clients usually omit it",
     defFmtAria: "Default key format",
     defFmtX86: "x86 White-Box",
+    webPlaybackTitle: "WebPlayback Manifest",
+    webPlaybackDesc: "Serves MV master HLS playlists (with keyServerUrl/keyCertUrl) and legacy Widevine AAC-LC",
+    licenseTitle: "DRM License Exchange",
+    licenseDesc: "Proxies uncached Widevine (wv) and PlayReady (pr) challenges under rate & body limits",
+    mvFpTitle: "MV FairPlay Key Extension",
+    mvFpDesc: "Unwraps 1080p MV FairPlay ExtendedCK/EncryptedCK keys via native Hiro into aes128cbc",
+    classicTitle: "Classic Non-Fragmented Assets",
+    classicDesc: "Dispatches .m4p/.m4v URLs and pre-derived per-track AES-128 keys via native Hiro accounts",
     outputNeedOne: "At least one output format must stay enabled",
     outputApplied: "Active · {fmts}",
     outputUpdateFail: "Failed to update output formats",
@@ -2517,9 +2590,18 @@ const I18N = {
     probeDisabledSuffix: " (disabled)",
     probeBypass: "Bypass cache",
     phAdamId: "adamId, e.g. 1720704575",
+    probeKeyKindAria: "Key kind",
+    probeOptKeyAudio: "Audio (/key)",
+    probeOptKeyMv: "MV FairPlay (kind=mv)",
     probeFmtAria: "Key format",
     probeOptDefFmt: "Default format",
     probeOptX86: "x86 White-Box",
+    probeMediaAria: "Classic media filter",
+    probeOptMediaAll: "All media",
+    probeOptMediaVideo: "Video (.m4v)",
+    probeOptMediaAudio: "Audio (.m4p)",
+    probeDrmAria: "DRM type",
+    phProbeChallenge: "Base64 DRM challenge",
     phProbeRegion: "region (optional, e.g. jp)",
     phProbeLang: "language (optional, e.g. ja-JP)",
     probeSyllable: "Syllable lyrics",
@@ -2810,6 +2892,14 @@ const I18N = {
     defFmtDesc: "现代客户端会按 /status 主动传 format 参数，旧版客户端通常省略该参数",
     defFmtAria: "默认输出格式",
     defFmtX86: "x86 白盒",
+    webPlaybackTitle: "WebPlayback 播放清单",
+    webPlaybackDesc: "提供 MV 主 HLS 清单（附带 keyServerUrl/keyCertUrl）及遗留 Widevine AAC-LC",
+    licenseTitle: "DRM 许可透传",
+    licenseDesc: "无缓存代理 Widevine (wv) 与 PlayReady (pr) 挑战请求，受限流与请求体上限保护",
+    mvFpTitle: "MV FairPlay 密钥扩展",
+    mvFpDesc: "通过原生 Hiro 账号解包 1080p MV FairPlay 密钥，直接输出 aes128cbc 紧凑载荷",
+    classicTitle: "Classic 非分片资产",
+    classicDesc: "通过原生 Hiro 账号派发 .m4p/.m4v 下载直链及已派生好的各轨道 AES-128 密钥",
     outputNeedOne: "至少需保留一种输出格式开启",
     outputApplied: "已生效 · {fmts}",
     outputUpdateFail: "更新输出格式失败",
@@ -2824,9 +2914,18 @@ const I18N = {
     probeDisabledSuffix: " (已停用)",
     probeBypass: "跳过缓存",
     phAdamId: "adamId，如 1720704575",
+    probeKeyKindAria: "密钥类型",
+    probeOptKeyAudio: "音频 (/key)",
+    probeOptKeyMv: "MV FairPlay (kind=mv)",
     probeFmtAria: "密钥格式",
     probeOptDefFmt: "默认输出格式",
     probeOptX86: "x86 白盒",
+    probeMediaAria: "Classic 媒体筛选",
+    probeOptMediaAll: "全部媒体",
+    probeOptMediaVideo: "视频 (.m4v)",
+    probeOptMediaAudio: "音频 (.m4p)",
+    probeDrmAria: "DRM 类型",
+    phProbeChallenge: "Base64 DRM challenge",
     phProbeRegion: "region（可选，如 jp）",
     phProbeLang: "language（可选，如 ja-JP）",
     probeSyllable: "逐字歌词",
@@ -3593,6 +3692,10 @@ function renderOverview(ov, opts = {}) {
   const x86On = Boolean(ov.output?.x86);
   $("capAes").checked = aesOn;
   $("capX86").checked = x86On;
+  $("capWebPlayback").checked = ov.output?.webPlayback !== false;
+  $("capLicense").checked = ov.output?.license !== false;
+  $("capMvFairPlay").checked = ov.output?.mvFairPlayKey !== false;
+  $("capClassic").checked = ov.output?.classic !== false;
   $("defaultFmtRow").classList.toggle("hidden", !(aesOn && x86On));
   const isDefAes = ov.output?.defaultKeyFormat === "aes128cbc";
   $("defFmtSeg").dataset.index = isDefAes ? "1" : "0";
@@ -4155,6 +4258,10 @@ function saveOutputConfigOptimistic(patch) {
   const nextDef = "defaultKeyFormat" in patch
     ? patch.defaultKeyFormat
     : (state.overview?.output?.defaultKeyFormat || "x86");
+  const nextWebPlayback = "enableWebPlayback" in patch ? patch.enableWebPlayback : $("capWebPlayback").checked;
+  const nextLicense = "enableLicense" in patch ? patch.enableLicense : $("capLicense").checked;
+  const nextMvFairPlay = "enableMvFairPlayKey" in patch ? patch.enableMvFairPlayKey : $("capMvFairPlay").checked;
+  const nextClassic = "enableClassic" in patch ? patch.enableClassic : $("capClassic").checked;
 
   optimisticMutate({
     statusId: "outputStatus",
@@ -4167,6 +4274,10 @@ function saveOutputConfigOptimistic(patch) {
         x86: nextX86,
         defaultKeyFormat: nextDef,
         keyFormats: formats.length ? formats : ["aes128cbc"],
+        webPlayback: nextWebPlayback,
+        license: nextLicense,
+        mvFairPlayKey: nextMvFairPlay,
+        classic: nextClassic,
       };
       ov.cacheEpoch = (ov.cacheEpoch || 1) + 1;
     },
@@ -4177,6 +4288,10 @@ function saveOutputConfigOptimistic(patch) {
           outputAes128Cbc: nextAes,
           outputX86Whitebox: nextX86,
           defaultKeyFormat: nextDef,
+          enableWebPlayback: nextWebPlayback,
+          enableLicense: nextLicense,
+          enableMvFairPlayKey: nextMvFairPlay,
+          enableClassic: nextClassic,
         }),
       }),
     successMsg: (d) => t("outputApplied", { fmts: (d?.output?.keyFormats || []).join(" + ") }),
@@ -4190,14 +4305,21 @@ function selectProbeEndpoint(ep) {
     b.classList.toggle("active", b.dataset.ep === ep);
   });
   const isStatus = ep === "/status";
+  const isKey = ep === "/key";
+  const isLicense = ep === "/license";
+  const isClassic = ep === "/classic";
   $("probeParams").classList.toggle("hidden", isStatus);
   $("pWrapAdam").classList.toggle("hidden", isStatus);
-  $("pWrapUri").classList.toggle("hidden", ep !== "/key");
-  $("pWrapFmt").classList.toggle("hidden", ep !== "/key");
+  $("pWrapUri").classList.toggle("hidden", !isKey && !isLicense);
+  $("pWrapKeyKind").classList.toggle("hidden", !isKey);
+  $("pWrapFmt").classList.toggle("hidden", !isKey);
+  $("pWrapMedia").classList.toggle("hidden", !isClassic);
+  $("pWrapDrmType").classList.toggle("hidden", !isLicense);
+  $("pWrapChallenge").classList.toggle("hidden", !isLicense);
   $("pWrapRegion").classList.toggle("hidden", isStatus);
   $("pWrapLang").classList.toggle("hidden", ep !== "/lyrics");
   $("pWrapSyllable").classList.toggle("hidden", ep !== "/lyrics");
-  $("probePrefetchBtn").classList.toggle("hidden", ep !== "/key");
+  $("probePrefetchBtn").classList.toggle("hidden", !isKey);
 }
 
 async function runProbe() {
@@ -4215,6 +4337,16 @@ async function runProbe() {
   if (ep === "/key") {
     payload.uri = $("probeUri").value.trim();
     payload.format = $("probeFormat").value;
+    const keyKind = $("probeKeyKind").value;
+    if (keyKind) payload.kind = keyKind;
+  }
+  if (ep === "/classic") {
+    payload.media = $("probeMedia").value;
+  }
+  if (ep === "/license") {
+    payload.uri = $("probeUri").value.trim();
+    payload.drmType = $("probeDrmType").value;
+    payload.challenge = $("probeChallenge").value.trim();
   }
   if (ep === "/lyrics") {
     payload.language = $("probeLang").value.trim();
@@ -4984,6 +5116,10 @@ function wireEvents() {
 
   $("capAes").addEventListener("change", () => saveOutputConfigOptimistic({ outputAes128Cbc: $("capAes").checked }));
   $("capX86").addEventListener("change", () => saveOutputConfigOptimistic({ outputX86Whitebox: $("capX86").checked }));
+  $("capWebPlayback").addEventListener("change", () => saveOutputConfigOptimistic({ enableWebPlayback: $("capWebPlayback").checked }));
+  $("capLicense").addEventListener("change", () => saveOutputConfigOptimistic({ enableLicense: $("capLicense").checked }));
+  $("capMvFairPlay").addEventListener("change", () => saveOutputConfigOptimistic({ enableMvFairPlayKey: $("capMvFairPlay").checked }));
+  $("capClassic").addEventListener("change", () => saveOutputConfigOptimistic({ enableClassic: $("capClassic").checked }));
   $("defFmtX86").addEventListener("click", () => {
     if (state.overview?.output?.defaultKeyFormat !== "x86") saveOutputConfigOptimistic({ defaultKeyFormat: "x86" });
   });
