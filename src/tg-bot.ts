@@ -364,51 +364,31 @@ export class TgBotController {
     return base.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
   }
 
-  private formatEndpointsList(eff: EffectiveConfig): string {
-    const out = eff.publicOutput;
-    const list = ["/m3u8", "/key", "/lyrics"];
-    if (out.webPlayback !== false) list.push("/webplayback");
-    if (out.license !== false) list.push("/license");
-    if (out.classic !== false) list.push("/classic");
-    list.push("/status");
-    return list.join(" ");
-  }
-
   private buildHelpText(eff: EffectiveConfig): string {
     const host = escapeHtml(this.formatPublicHostDisplay(eff));
-    const mult = eff.publicLimits.sponsorMultiplier;
-    const endpoints = escapeHtml(this.formatEndpointsList(eff));
+    const lim = eff.publicLimits;
+    const fmt = (n: number) => n.toLocaleString("en-US");
     return [
-      "<b>Hiro Manager Relay</b>",
-      "Get an API key here to access the standalone Hiro Manager API.",
+      `<b>AMDL Relay Bot</b> (<code>${host}</code>)`,
+      "Personal API keys for the standalone Apple Music wrapper API.",
       "",
       "<b>Commands</b>",
-      "/status — online regions &amp; extended protocol capabilities",
-      "/newkey — get your API key (creates your account on first use)",
-      "/mykey — show your current key",
-      "/revoke — replace your key (the old one stops working immediately)",
-      "/quota — your quota and today's usage",
-      "/accounts — view or check your linked Apple Music accounts",
-      "/cancel — cancel a pending 2FA login",
-      "/issue [summary] — open a prefilled GitHub issue",
-      "/help — this help",
+      "/newkey · /mykey · /revoke — create, view, or rotate your key",
+      "/quota — today's usage, rate limits &amp; endpoint breakdown",
+      "/status — online regions &amp; enabled endpoints",
+      "/accounts — view or check your linked Apple IDs",
+      "/issue [summary] — report a bug on GitHub",
       "",
-      "<b>Get more quota</b>",
-      `Link an active Apple Music account to the shared pool with <code>/login &lt;apple_id&gt; &lt;password&gt;</code> and your quota becomes <b>${mult}x</b> the default. Your message is deleted immediately after receipt.`,
-      "If Apple asks for a two-factor code, send <code>/code &lt;6-digit-code&gt;</code> (or /cancel to abort).",
-      "/logout unlinks your account and restores the default quota when no linked accounts remain (pass an Apple ID if you linked more than one).",
+      `<b>${lim.sponsorMultiplier}x Quota (Sponsor)</b>`,
+      `Send <code>/login &lt;apple_id&gt; &lt;password&gt;</code> to link an active Apple Music account (${lim.sponsorMultiplier}x daily, ${lim.sponsorRateMultiplier}x rate). Your message is deleted immediately; use <code>/code &lt;6-digit&gt;</code> for 2FA, /cancel to abort, or /logout to unlink.`,
       "",
-      "<b>Using the key</b>",
-      "As a header (preferred):",
-      "<code>Authorization: Bearer &lt;key&gt;</code>",
-      "In the URL, for clients that cannot set headers:",
-      `<code>https://&lt;key&gt;@${host}</code>`,
+      "<b>Usage</b>",
+      "Header: <code>Authorization: Bearer &lt;key&gt;</code>",
+      `URL: <code>https://&lt;key&gt;@${host}</code>`,
       "",
-      "<b>Endpoints</b>",
-      `<code>${endpoints}</code>`,
-      "",
-      "<b>Quota</b>",
-      "Daily quotas only count cache misses (origin fetches); L1/L2 cache hits are free. Exceeding a limit returns HTTP 429.",
+      "<b>Limits (default · UTC day)</b>",
+      `${fmt(lim.userTotalPerDay)} total req/day (incl. cache) · ${fmt(lim.userPerDay)} origin misses/day · ${lim.userEdgeQps} req/s · ${lim.userConcurrency} concurrent.`,
+      "Cache hits don't use origin quotas, but still count toward total &amp; QPS limits (HTTP 429 on limit).",
     ].join("\n");
   }
 
@@ -713,11 +693,10 @@ export class TgBotController {
         ? ` · ${limits.multiplier}x daily / ${limits.rateMultiplier}x rate`
         : "";
     const lines = [
-      `<b>Your quota</b> (group <code>${escapeHtml(tier)}</code>${tierTag})`,
+      `<b>Your quota</b> (group <code>${escapeHtml(tier)}</code>${tierTag})${user.banned ? " · <b>SUSPENDED</b>" : ""}`,
       "",
-      `Group: <code>${escapeHtml(tier)}</code>${user.banned ? " · <b>SUSPENDED</b>" : ""}`,
-      `Requests today (${escapeHtml(usage.utcDay)} UTC): <b>${usage.totalRequests}</b> / ${limits.totalPerDay}`,
-      `Origin misses (cache hits free): <b>${usage.totalMiss}</b> / ${limits.perDay}`,
+      `Requests today (${escapeHtml(usage.utcDay)} UTC, incl. cache): <b>${usage.totalRequests}</b> / ${limits.totalPerDay}`,
+      `Origin misses (cache hits exempt): <b>${usage.totalMiss}</b> / ${limits.perDay}`,
       `Rate: ${limits.edgeQps} req/s (${limits.originQps} origin/s, ${limits.perMinute} miss/min), ${limits.concurrency} concurrent`,
       "",
       "<b>By endpoint (today)</b>",

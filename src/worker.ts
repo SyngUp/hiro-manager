@@ -7,6 +7,7 @@ import {
 } from "./admin-auth.ts";
 import { renderAdminHtml } from "./admin-ui.ts";
 import type { EventLogInput } from "./event-log.ts";
+import { getAmdlFaviconIco, getAmdlFaviconPng } from "./favicon.ts";
 import { HiroManager } from "./manager-do.ts";
 import {
   cacheTTLsForKind,
@@ -690,6 +691,8 @@ function buildPublicLandingResponse(
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Hiro Manager API</title>
+<link rel="icon" type="image/png" href="/icon.png" />
+<link rel="icon" href="/favicon.ico" />
 <style>
   :root { color-scheme: light dark; --bg: #f6f8fc; --fg: #181a1f; --muted: #5f6573; --code-bg: #e9eef6; --accent: #0b57d0; --border: rgba(15,23,42,.1); }
   @media (prefers-color-scheme: dark) {
@@ -697,7 +700,9 @@ function buildPublicLandingResponse(
   }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--fg); line-height: 1.6; }
   main { max-width: 640px; margin: 12vh auto 0; padding: 0 24px 48px; }
-  h1 { font-size: 24px; font-weight: 650; margin: 0 0 8px; letter-spacing: -0.02em; }
+  .brand { display: flex; align-items: center; gap: 12px; margin: 0 0 8px; }
+  .brand img { width: 34px; height: 34px; border-radius: 9px; flex: none; }
+  h1 { font-size: 24px; font-weight: 650; margin: 0; letter-spacing: -0.02em; }
   p { margin: 0 0 16px; }
   .muted { color: var(--muted); }
   .cta a { display: inline-block; padding: 10px 18px; border-radius: 999px; background: var(--accent); color: #fff; text-decoration: none; font-weight: 600; font-size: 14px; }
@@ -711,7 +716,10 @@ function buildPublicLandingResponse(
 </head>
 <body>
   <main>
-    <h1>Hiro Manager Relay API</h1>
+    <div class="brand">
+      <img src="/icon.png" alt="AMDL" width="34" height="34" />
+      <h1>Hiro Manager Relay API</h1>
+    </div>
     <p class="muted">Authenticated Apple Music wrapper endpoint. All API calls require a personal API key.</p>
     ${botCta}
     <h2>Authentication</h2>
@@ -1141,6 +1149,19 @@ export async function handleFetch(
 
   const accessProfile: AccessProfile = resolveAccessProfile(url, effectiveEnv);
   const isPublicProfile = accessProfile === "public";
+
+  if ((pathname === "/favicon.ico" || pathname === "/icon.png") && (method === "GET" || method === "HEAD")) {
+    const isIco = pathname === "/favicon.ico";
+    const body = isIco ? getAmdlFaviconIco() : getAmdlFaviconPng();
+    return new Response(method === "HEAD" ? null : body, {
+      status: 200,
+      headers: {
+        "content-type": isIco ? "image/x-icon" : "image/png",
+        "cache-control": "public, max-age=86400",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  }
 
   if (pathname === "/" && (method === "GET" || method === "HEAD")) {
     const meta = extractRequestMeta(request, url);

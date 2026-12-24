@@ -1117,8 +1117,8 @@ test("DO origin QPS, persistent IP daily quotas across restarts, async daily-tot
   h2.tgCalls.length = 0;
   await h2.sendTgCommand("/quota");
   const quotaText = String(h2.tgCalls.at(-1)?.body.text || "");
-  assert.match(quotaText, /Requests today \([^)]+ UTC\): <b>4<\/b> \/ 4/);
-  assert.match(quotaText, /Origin misses \(cache hits free\): <b>2<\/b> \/ 10/);
+  assert.match(quotaText, /Requests today \([^)]+ UTC, incl\. cache\): <b>4<\/b> \/ 4/);
+  assert.match(quotaText, /Origin misses \(cache hits exempt\): <b>2<\/b> \/ 10/);
   assert.match(quotaText, /50 req\/s \(2 origin\/s, 20 miss\/min\), 2 concurrent/);
 
   // Next request (even on L1-cached /m3u8?adamId=8001) is blocked at Edge with 429 daily-total!
@@ -1292,6 +1292,39 @@ test("telemetry, WAE, logs, landing link, and admin UI capture caller identity, 
   );
   const jsonBody = (await jsonLanding.json()) as { auth: { telegramBot?: string } };
   assert.equal(jsonBody.auth.telegramBot, "https://t.me/amdl_app");
+
+  // Favicon and PNG icon serve the embedded AMDL icon directly (zero noisy 401 logs).
+  const favRes = await handleFetch(
+    new Request("https://hm.amdl.dev/favicon.ico", { method: "GET" }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(favRes.status, 200);
+  assert.equal(favRes.headers.get("content-type"), "image/x-icon");
+  const icoBytes = new Uint8Array(await favRes.arrayBuffer());
+  assert.equal(icoBytes[0], 0);
+  assert.equal(icoBytes[2], 1);
+
+  const pngRes = await handleFetch(
+    new Request("https://hm.amdl.dev/icon.png", { method: "GET" }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(pngRes.status, 200);
+  assert.equal(pngRes.headers.get("content-type"), "image/png");
+  const pngBytes = new Uint8Array(await pngRes.arrayBuffer());
+  assert.deepEqual([...pngBytes.slice(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+
+  // /start welcome message is concise and accurately reflects cache total & QPS limits.
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/start");
+  const startText = String(h.tgCalls.at(-1)?.body.text || "");
+  assert.match(startText, /10,000 total req\/day \(incl\. cache\)/);
+  assert.match(startText, /3 origin misses\/day/);
+  assert.match(startText, /still count toward total &amp; QPS limits/);
+  assert.doesNotMatch(startText, /cache hits are free/i);
 
   // 2. Issue TG API key for @alice, make both DO origin hit and L1 EDGE-HIT, plus a Demo request.
   await h.sendTgCommand("/newkey");
