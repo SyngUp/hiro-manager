@@ -1,5 +1,5 @@
-import type { WrapperRouteKind } from "./policy.ts";
-import type { PublicRateLimitsConfig, SqlStorageLike, TgUserTier, WorkerEnv } from "./types.ts";
+import { normalizeClientKey, type WrapperRouteKind } from "./policy.ts";
+import type { IpBanRecord, PublicRateLimitsConfig, SqlStorageLike, TgUserTier, WorkerEnv } from "./types.ts";
 
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
@@ -244,6 +244,19 @@ export function formatTgUserLabel(user: Pick<TgUserRecord, "tgUserId" | "tgUsern
   return `tg:${user.tgUserId}`;
 }
 
+const AUTO_BAN_FIRST_MS = 24 * 60 * 60 * 1000;
+const AUTO_BAN_REPEAT_MS = 7 * 24 * 60 * 60 * 1000;
+const AUTO_BAN_REPEAT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function normalizeBanClientKey(raw: string): string {
+  const trimmed = String(raw || "").trim().toLowerCase();
+  if (!trimmed || trimmed === "unknown") return "";
+  const bare = trimmed.replace(/\/\d+$/, "").trim();
+  if (!bare) return "";
+  const normalized = normalizeClientKey(bare);
+  return normalized && normalized !== "unknown" ? normalized : "";
+}
+
 export class TgAccessStore {
   private readonly sql: SqlStorageLike | null;
   private readonly memUsers = new Map<string, TgUserRecord>();
@@ -251,6 +264,7 @@ export class TgAccessStore {
   private readonly memOwners = new Map<string, TgAccountOwnerRecord>();
   private readonly memQuota = new Map<string, TgDailyUsage>();
   private readonly memIpQuota = new Map<string, IpDailyUsage>();
+  private readonly memBans = new Map<string, IpBanRecord>();
 
   constructor(sql: SqlStorageLike | null = null) {
     this.sql = sql;
@@ -322,6 +336,21 @@ export class TgAccessStore {
       this.sql.exec(`
         CREATE INDEX IF NOT EXISTS idx_ip_quota_daily_day
         ON ip_quota_daily(utc_day)
+      `);
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS ip_bans (
+          client_key TEXT PRIMARY KEY,
+          source TEXT NOT NULL DEFAULT 'manual',
+          reason TEXT NOT NULL DEFAULT '',
+          strike_count INTEGER NOT NULL DEFAULT 1,
+          banned_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL
+        )
+      `);
+      this.sql.exec(`
+        CREATE INDEX IF NOT EXISTS idx_ip_bans_expires
+        ON ip_bans(expires_at)
       `);
     }
   }
@@ -1202,6 +1231,151 @@ export class TgAccessStore {
       }
     }
     return { utcDay: day, subjects: out };
+  }
+
+  private rowToBan(row: Record<string, unknown>): IpBanRecord {
+    return {
+      clientKey: String(row.client_key || ""),
+      source: String(row.source || "") === "auto" ? "auto" : "manual",
+      reason: String(row.reason || ""),
+      strikeCount: Math.max(1, Number(row.strike_count) || 1),
+      bannedAt: Number(row.banned_at) || 0,
+      expiresAt: Number(row.expires_at) || 0,
+      updatedAt: Number(row.updated_at) || 0,
+    };
+  }
+
+  getBan(rawKey: string): IpBanRecord | null {
+    const key = normalizeBanClientKey(rawKey);
+    if (!key) return null;
+    if (!this.sql) {
+      const hit = this.memBans.get(key);
+      return hit ? { ...hit } : null;
+    }
+    for (const row of this.sql.exec("SELECT * FROM ip_bans WHERE client_key = ?", key)) {
+      return this.rowToBan(row);
+    }
+    return null;
+  }
+
+  private writeBan(rec: IpBanRecord): void {
+    if (!this.sql) {
+      this.memBans.set(rec.clientKey, { ...rec });
+      return;
+    }
+    this.sql.exec(
+      `INSERT OR REPLACE INTO ip_bans (
+        client_key, source, reason, strike_count, banned_at, expires_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      rec.clientKey,
+      rec.source,
+      rec.reason,
+      rec.strikeCount,
+      rec.bannedAt,
+      rec.expiresAt,
+      rec.updatedAt,
+    );
+  }
+
+  banClient(
+    rawKey: string,
+    opts: { durationSec?: number | null; reason?: string; source?: "auto" | "manual" } = {},
+    nowMs = Date.now(),
+  ): IpBanRecord | null {
+    const key = normalizeBanClientKey(rawKey);
+    if (!key) return null;
+    const existing = this.getBan(key);
+    const dur =
+      typeof opts.durationSec === "number" && Number.isFinite(opts.durationSec) && opts.durationSec > 0
+        ? Math.floor(opts.durationSec) * 1000
+        : 0;
+    const rec: IpBanRecord = {
+      clientKey: key,
+      source: opts.source === "auto" ? "auto" : "manual",
+      reason: String(opts.reason || "").trim().slice(0, 200),
+      strikeCount: existing ? existing.strikeCount : 1,
+      bannedAt: nowMs,
+      expiresAt: dur > 0 ? nowMs + dur : 0,
+      updatedAt: nowMs,
+    };
+    this.writeBan(rec);
+    return rec;
+  }
+
+  recordAutoBanStrike(rawKey: string, reason: string, nowMs = Date.now()): IpBanRecord | null {
+    const key = normalizeBanClientKey(rawKey);
+    if (!key) return null;
+    const existing = this.getBan(key);
+    // Preserve an existing permanent manual ban instead of downgrading it.
+    if (existing && existing.source === "manual" && existing.expiresAt === 0) {
+      return existing;
+    }
+    const isRepeat = Boolean(existing && nowMs - existing.bannedAt <= AUTO_BAN_REPEAT_WINDOW_MS);
+    const strikeCount = isRepeat ? (existing!.strikeCount + 1) : 1;
+    const durationMs = strikeCount >= 2 ? AUTO_BAN_REPEAT_MS : AUTO_BAN_FIRST_MS;
+    const nextExpires = nowMs + durationMs;
+    const rec: IpBanRecord = {
+      clientKey: key,
+      source: "auto",
+      reason: String(reason || "Repeated 429 burst").trim().slice(0, 200),
+      strikeCount,
+      bannedAt: nowMs,
+      expiresAt: existing && existing.expiresAt > nextExpires ? existing.expiresAt : nextExpires,
+      updatedAt: nowMs,
+    };
+    this.writeBan(rec);
+    return rec;
+  }
+
+  unbanClient(rawKey: string): boolean {
+    const key = normalizeBanClientKey(rawKey);
+    if (!key) return false;
+    const existing = this.getBan(key);
+    if (!existing) return false;
+    if (!this.sql) {
+      return this.memBans.delete(key);
+    }
+    this.sql.exec("DELETE FROM ip_bans WHERE client_key = ?", key);
+    return true;
+  }
+
+  listActiveBans(nowMs = Date.now(), maxItems = 500): IpBanRecord[] {
+    const pruneBefore = nowMs - 14 * 24 * 60 * 60 * 1000;
+    if (!this.sql) {
+      const out: IpBanRecord[] = [];
+      for (const [k, rec] of this.memBans) {
+        if (rec.expiresAt > 0 && rec.expiresAt < pruneBefore) {
+          this.memBans.delete(k);
+          continue;
+        }
+        if (rec.expiresAt === 0 || rec.expiresAt > nowMs) {
+          out.push({ ...rec });
+        }
+      }
+      out.sort((a, b) => b.bannedAt - a.bannedAt);
+      return out.slice(0, maxItems);
+    }
+    try {
+      this.sql.exec("DELETE FROM ip_bans WHERE expires_at > 0 AND expires_at < ?", pruneBefore);
+    } catch {
+      // Best-effort cleanup.
+    }
+    const out: IpBanRecord[] = [];
+    for (const row of this.sql.exec(
+      "SELECT * FROM ip_bans WHERE expires_at = 0 OR expires_at > ? ORDER BY banned_at DESC LIMIT ?",
+      nowMs,
+      maxItems,
+    )) {
+      out.push(this.rowToBan(row));
+    }
+    return out;
+  }
+
+  listActiveBanKeys(nowMs = Date.now(), maxItems = 2000): Array<{ key: string; expiresAt: number }> {
+    return this.listActiveBans(nowMs, maxItems).map((b) => ({
+      key: b.clientKey,
+      expiresAt: b.expiresAt,
+    }));
   }
 
   listUsersForAdmin(

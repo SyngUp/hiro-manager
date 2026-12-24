@@ -2494,6 +2494,29 @@ export function renderAdminHtml({
       <section class="section-block">
         <div class="section-header">
           <div class="section-header-left">
+            <h2 class="section-title" data-i18n="banTitle">IP / Subnet Bans</h2>
+            <span id="banStatus" class="inline-status"></span>
+          </div>
+        </div>
+        <div class="surface-card slab-pad">
+          <div class="setting-desc" style="margin-bottom:12px" data-i18n="banDesc">Auto-ban triggers on sustained 429 bursts (30/min → 24h, repeat within 7d → 7d). Banned IPs / IPv6 /48 subnets are rejected with 403 at Edge.</div>
+          <form id="banAddForm" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px;">
+            <input id="banKeyInput" class="mono-input" style="flex:1.4;min-width:210px;" type="text" data-i18n-placeholder="banKeyPh" placeholder="IPv4 or IPv6 /48 (e.g. 2a00:1d35:3d4d::/48)" required />
+            <select id="banDurationSelect" style="width:auto;min-width:118px;height:44px;" data-i18n-aria="banDurAria" aria-label="Ban duration">
+              <option value="24" data-i18n="banDur24h">24 hours</option>
+              <option value="168" data-i18n="banDur7d">7 days</option>
+              <option value="0" data-i18n="banDurPerm">Permanent</option>
+            </select>
+            <input id="banReasonInput" style="flex:1;min-width:150px;" type="text" data-i18n-placeholder="banReasonPh" placeholder="Reason (optional)" />
+            <button id="banAddBtn" class="btn btn-danger-tonal" style="height:44px;padding:0 18px;" type="submit" data-i18n="banAddBtn">Ban</button>
+          </form>
+          <div id="bansList" class="m3-group"></div>
+        </div>
+      </section>
+
+      <section class="section-block">
+        <div class="section-header">
+          <div class="section-header-left">
             <h2 class="section-title" data-i18n="cacheTitle">Cache Maintenance</h2>
             <span id="cacheStatus" class="inline-status"></span>
           </div>
@@ -2890,6 +2913,28 @@ const I18N = {
     filterTg: "TG Users",
     poolGroupAdmin: "Admin-Managed Pool ({n})",
     poolGroupTg: "Telegram User Contributions ({n})",
+    banTitle: "IP / Subnet Bans",
+    banDesc: "Auto-ban triggers on sustained 429 bursts (30/min → 24h, repeat within 7d → 7d). Banned IPs / IPv6 /48 subnets are rejected with 403 at Edge.",
+    banKeyPh: "IPv4 or IPv6 /48 (e.g. 2a00:1d35:3d4d::/48)",
+    banDurAria: "Ban duration",
+    banDur24h: "24 hours",
+    banDur7d: "7 days",
+    banDurPerm: "Permanent",
+    banReasonPh: "Reason (optional)",
+    banAddBtn: "Ban",
+    banEmpty: "No active IP or subnet bans.",
+    banAutoTag: "Auto · #{n}",
+    banManualTag: "Manual",
+    banPermLabel: "Permanent",
+    banExpiresIn: "{rem} left",
+    banUnbanBtn: "Unban",
+    banAddedMsg: "Banned {key}",
+    banRemovedMsg: "Unbanned {key}",
+    banFailMsg: "Ban update failed",
+    logBan24h: "Ban 24h",
+    logBan7d: "Ban 7d",
+    logBanPerm: "Ban perm",
+    logBannedDone: "Banned",
     logsTraceTitle: "EAFP Attempt Chain ({n})",
     logsCatalogStep: "Catalog Probe",
     logsRawDetail: "Full Event Payload",
@@ -3275,6 +3320,28 @@ const I18N = {
     filterTg: "TG 贡献",
     poolGroupAdmin: "管理员自建源池 ({n})",
     poolGroupTg: "TG 用户贡献账号 ({n})",
+    banTitle: "IP / 网段封禁名单",
+    banDesc: "持续触发 429 轰炸（60 秒 ≥ 30 次）自动封禁 24 小时，7 天内再犯升级 7 天；封禁主体直接在边缘返回 403（零 DO 唤醒）。",
+    banKeyPh: "输入 IPv4 或 IPv6 /48（如 2a00:1d35:3d4d::/48）",
+    banDurAria: "封禁时长",
+    banDur24h: "24 小时",
+    banDur7d: "7 天",
+    banDurPerm: "永久",
+    banReasonPh: "封禁备注（可选）",
+    banAddBtn: "封禁",
+    banEmpty: "当前无生效的 IP 或网段封禁。",
+    banAutoTag: "自动 · 第 {n} 次",
+    banManualTag: "手动",
+    banPermLabel: "永久封禁",
+    banExpiresIn: "剩余 {rem}",
+    banUnbanBtn: "解除封禁",
+    banAddedMsg: "已封禁 {key}",
+    banRemovedMsg: "已解封 {key}",
+    banFailMsg: "封禁操作失败",
+    logBan24h: "封禁 24h",
+    logBan7d: "封禁 7 天",
+    logBanPerm: "永久封禁",
+    logBannedDone: "已封禁",
     logsTraceTitle: "EAFP 调度尝试链 ({n} 次)",
     logsCatalogStep: "曲库探测",
     logsRawDetail: "完整明细载荷",
@@ -4136,6 +4203,68 @@ function renderOverview(ov, opts = {}) {
 
   renderAnalytics(ov);
   renderSources(sources);
+  renderBans(ov.bans || []);
+}
+
+function fmtBanRemaining(expiresAt) {
+  if (!expiresAt) return t("banPermLabel");
+  const diffSec = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+  if (diffSec <= 0) return "0m";
+  const d = Math.floor(diffSec / 86400);
+  const h = Math.floor((diffSec % 86400) / 3600);
+  const m = Math.max(1, Math.floor((diffSec % 3600) / 60));
+  const rem = d > 0 ? d + "d " + h + "h" : h > 0 ? h + "h " + m + "m" : m + "m";
+  return t("banExpiresIn", { rem });
+}
+
+function renderBans(bans) {
+  const listEl = $("bansList");
+  if (!listEl) return;
+  if (!bans || !bans.length) {
+    listEl.innerHTML = '<div class="m3-item slab-pad"><div class="setting-desc" style="margin:0">' + escapeHtml(t("banEmpty")) + "</div></div>";
+    return;
+  }
+  listEl.innerHTML = bans.map((b) => {
+    const srcTag = b.source === "auto"
+      ? '<span class="src-tag-warn">' + escapeHtml(t("banAutoTag", { n: b.strikeCount || 1 })) + "</span>"
+      : '<span class="src-tag-relay">' + escapeHtml(t("banManualTag")) + "</span>";
+    const metaParts = [fmtBanRemaining(b.expiresAt)];
+    if (b.reason) metaParts.push(b.reason);
+    return '<div class="m3-item source-item">' +
+      '<div class="source-row">' +
+        '<div class="source-identity">' +
+          '<div class="src-text">' +
+            '<div class="src-title-line">' +
+              '<span class="src-name" style="font-family:var(--mono);font-size:13.5px">' + escapeHtml(b.clientKey) + "</span>" +
+              srcTag +
+            "</div>" +
+            '<div class="src-meta">' + escapeHtml(metaParts.join(" · ")) + "</div>" +
+          "</div>" +
+        "</div>" +
+        '<div class="source-controls">' +
+          '<button class="btn btn-ghost btn-xs" type="button" data-unban-key="' + escapeHtml(b.clientKey) + '">' + escapeHtml(t("banUnbanBtn")) + "</button>" +
+        "</div>" +
+      "</div>" +
+    "</div>";
+  }).join("");
+  listEl.querySelectorAll("[data-unban-key]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const key = btn.dataset.unbanKey;
+      btn.disabled = true;
+      const res = await api("/_admin/bans/remove", {
+        method: "POST",
+        body: JSON.stringify({ clientKey: key }),
+      });
+      if (res.ok && res.data?.ok) {
+        if (res.data.overview) renderOverview(res.data.overview, { skipPolicyInputs: true });
+        else renderBans(res.data.bans || []);
+        setStatus("banStatus", t("banRemovedMsg", { key }), "ok", 2800);
+      } else {
+        btn.disabled = false;
+        setStatus("banStatus", res.data?.msg || t("banFailMsg"), "err", 3500);
+      }
+    });
+  });
 }
 
 function buildSourceMetaText(s) {
@@ -5217,6 +5346,16 @@ function renderLogDetailHtml(rec) {
       "</div>";
   }
 
+  const banTargetKey = String(d.clientKey || rec.clientIp || "").trim();
+  const canBanFromLog = Boolean(banTargetKey && banTargetKey !== "unknown");
+  const logBanActionsHtml = canBanFromLog
+    ? '<span class="btn-row" style="gap:4px;">' +
+        '<button class="btn btn-danger-ghost btn-xs" type="button" data-ban-key="' + escapeHtml(banTargetKey) + '" data-ban-hours="24">' + escapeHtml(t("logBan24h")) + "</button>" +
+        '<button class="btn btn-danger-ghost btn-xs" type="button" data-ban-key="' + escapeHtml(banTargetKey) + '" data-ban-hours="168">' + escapeHtml(t("logBan7d")) + "</button>" +
+        '<button class="btn btn-danger-ghost btn-xs" type="button" data-ban-key="' + escapeHtml(banTargetKey) + '" data-ban-hours="0">' + escapeHtml(t("logBanPerm")) + "</button>" +
+      "</span>"
+    : "";
+
   return (
     '<div class="log-detail-body">' +
       '<div class="log-meta-grid">' +
@@ -5228,7 +5367,10 @@ function renderLogDetailHtml(rec) {
       '<div class="log-json-box">' +
         '<div class="log-json-head">' +
           '<span class="trace-title">' + escapeHtml(t("logsRawDetail")) + "</span>" +
-          '<button class="btn btn-ghost btn-xs" type="button" data-copy-log="' + escapeHtml(rec.id) + '">' + escapeHtml(t("logsCopyDetail")) + "</button>" +
+          '<div class="btn-row" style="gap:6px;">' +
+            logBanActionsHtml +
+            '<button class="btn btn-ghost btn-xs" type="button" data-copy-log="' + escapeHtml(rec.id) + '">' + escapeHtml(t("logsCopyDetail")) + "</button>" +
+          "</div>" +
         "</div>" +
         '<pre class="log-json-pre">' + highlightJson(d) + "</pre>" +
       "</div>" +
@@ -5338,6 +5480,31 @@ function wireCopyLogButtons(root) {
         btn.textContent = t("logsCopiedDetail");
         setTimeout(() => { btn.textContent = t("logsCopyDetail"); }, 1400);
       } catch {}
+    });
+  });
+  root.querySelectorAll("[data-ban-key]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const key = btn.dataset.banKey;
+      const hours = Number(btn.dataset.banHours || "24");
+      btn.disabled = true;
+      const res = await api("/_admin/bans", {
+        method: "POST",
+        body: JSON.stringify({
+          clientKey: key,
+          durationHours: hours,
+          permanent: hours === 0,
+          reason: "Banned from Event Logs",
+        }),
+      });
+      if (res.ok && res.data?.ok) {
+        btn.textContent = t("logBannedDone");
+        if (res.data.overview) renderOverview(res.data.overview, { skipPolicyInputs: true });
+        setStatus("logsStatsStatus", t("banAddedMsg", { key: res.data.ban?.clientKey || key }), "ok", 2800);
+      } else {
+        btn.disabled = false;
+        setStatus("logsStatsStatus", res.data?.msg || t("banFailMsg"), "err", 3200);
+      }
     });
   });
 }
@@ -6049,6 +6216,41 @@ function wireEvents() {
       btn.disabled = false;
     }
   });
+  $("banAddForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const keyInput = $("banKeyInput");
+    const durSel = $("banDurationSelect");
+    const reasonInput = $("banReasonInput");
+    const btn = $("banAddBtn");
+    const key = (keyInput?.value || "").trim();
+    if (!key) return;
+    const hours = Number(durSel?.value || "24");
+    const reason = (reasonInput?.value || "").trim();
+    btn.disabled = true;
+    try {
+      const res = await api("/_admin/bans", {
+        method: "POST",
+        body: JSON.stringify({
+          clientKey: key,
+          durationHours: hours,
+          permanent: hours === 0,
+          reason,
+        }),
+      });
+      if (res.ok && res.data?.ok) {
+        keyInput.value = "";
+        if (reasonInput) reasonInput.value = "";
+        if (res.data.overview) renderOverview(res.data.overview, { skipPolicyInputs: true });
+        else renderBans(res.data.bans || []);
+        setStatus("banStatus", t("banAddedMsg", { key: res.data.ban?.clientKey || key }), "ok", 2800);
+      } else {
+        setStatus("banStatus", res.data?.msg || t("banFailMsg"), "err", 3500);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   $("logsLiveBtn").addEventListener("click", () => {
     state.logs.live = !state.logs.live;
     updateLogsLiveButton();

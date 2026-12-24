@@ -1517,3 +1517,141 @@ test("daily-miss-exhausted clients are blocked at Edge with zero DO /relay calls
   );
   assert.equal(unblocked.status, 200);
 });
+
+test("auto-ban escalates 24h -> 7d on sustained 429 bursts, rejects with 403 at Edge, and supports /_admin/bans IPv6 /48 management", async () => {
+  let fakeNow = Date.parse("2026-12-25T03:00:00Z");
+  const sharedSql = makeSql();
+  const h = makeHarness({
+    sql: sharedSql,
+    now: () => fakeNow,
+    envOverrides: {
+      IP_EDGE_QPS: "1",
+      AUTO_BAN_429_THRESHOLD: "3",
+    },
+  });
+  const adminHeaders = { authorization: "Bearer super-admin-password", "content-type": "application/json" };
+  const abuserHeaders = {
+    origin: "https://demo.amdl.dev",
+    "cf-connecting-ip": "203.0.113.99",
+  };
+  const pendingWaitUntil: Promise<unknown>[] = [];
+  const ctx = {
+    waitUntil(p: Promise<unknown>) {
+      pendingWaitUntil.push(p);
+    },
+  };
+
+  // 1. 1st request succeeds and warms L1; next 3 within same second trigger 429 edge-qps and cross threshold (3).
+  const ok1 = await handleFetch(
+    new Request("https://demo.amdl.dev/m3u8?adamId=99101", { headers: abuserHeaders }),
+    h.env,
+    ctx,
+    { cache: h.cache },
+  );
+  assert.equal(ok1.status, 200);
+  for (let i = 0; i < 3; i++) {
+    const rl = await handleFetch(
+      new Request("https://demo.amdl.dev/m3u8?adamId=99101", { headers: abuserHeaders }),
+      h.env,
+      ctx,
+      { cache: h.cache },
+    );
+    assert.equal(rl.status, 429);
+  }
+  await Promise.all(pendingWaitUntil);
+
+  // 2. Subsequent requests (even cached L1 track 99101 and /status) are immediately rejected with 403 ip-banned at Edge (0 DO /relay calls).
+  h.doFetches.length = 0;
+  const bannedL1 = await handleFetch(
+    new Request("https://demo.amdl.dev/m3u8?adamId=99101", { headers: abuserHeaders }),
+    h.env,
+    ctx,
+    { cache: h.cache },
+  );
+  const bannedStatus = await handleFetch(
+    new Request("https://demo.amdl.dev/status", { headers: abuserHeaders }),
+    h.env,
+    ctx,
+    { cache: h.cache },
+  );
+  assert.equal(bannedL1.status, 403);
+  assert.equal(bannedL1.headers.get("x-relay-limit-kind"), "ip-banned");
+  assert.equal(bannedStatus.status, 403);
+  assert.equal(bannedStatus.headers.get("x-relay-limit-kind"), "ip-banned");
+  assert.equal(h.doFetches.filter((p) => p === "/relay").length, 0);
+
+  // 3. Verify 1st auto-ban is 24h, and repeat strike within 7d escalates to 7d.
+  const ban1 = h.coord.tgStore.getBan("203.0.113.99");
+  assert.ok(ban1);
+  assert.equal(ban1.source, "auto");
+  assert.equal(ban1.strikeCount, 1);
+  assert.equal(ban1.expiresAt - ban1.bannedAt, 24 * 60 * 60 * 1000);
+
+  fakeNow += 25 * 60 * 60 * 1000;
+  const ban2 = h.coord.tgStore.recordAutoBanStrike("203.0.113.99", "Repeat 429 burst", fakeNow);
+  assert.ok(ban2);
+  assert.equal(ban2.strikeCount, 2);
+  assert.equal(ban2.expiresAt - ban2.bannedAt, 7 * 24 * 60 * 60 * 1000);
+
+  // 4. Manual /_admin/bans normalizes IPv6 to /48 and blocks sibling IPv6 addresses at Edge; /_admin/bans/remove unbans immediately.
+  const banAdd = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/bans", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        clientKey: "2a00:1d35:3d4d:7b00:aaaa:bbbb:cccc:dddd",
+        durationHours: 0,
+        permanent: true,
+        reason: "Abusive scraper subnet",
+      }),
+    }),
+    h.env,
+  );
+  assert.equal(banAdd.status, 200);
+  const banAddJson = (await banAdd.json()) as { ok: boolean; ban: { clientKey: string; expiresAt: number } };
+  assert.equal(banAddJson.ban.clientKey, "2a00:1d35:3d4d::/48");
+  assert.equal(banAddJson.ban.expiresAt, 0);
+
+  const siblingBlocked = await handleFetch(
+    new Request("https://demo.amdl.dev/status", {
+      headers: {
+        origin: "https://demo.amdl.dev",
+        "cf-connecting-ip": "2a00:1d35:3d4d:9999:1111:2222:3333:4444",
+      },
+    }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(siblingBlocked.status, 403);
+  assert.equal(siblingBlocked.headers.get("x-relay-limit-kind"), "ip-banned");
+
+  const unbanRes = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/bans/remove", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ clientKey: "2a00:1d35:3d4d::/48" }),
+    }),
+    h.env,
+  );
+  assert.equal(unbanRes.status, 200);
+
+  const siblingAllowed = await handleFetch(
+    new Request("https://demo.amdl.dev/status", {
+      headers: {
+        origin: "https://demo.amdl.dev",
+        "cf-connecting-ip": "2a00:1d35:3d4d:9999:1111:2222:3333:4444",
+      },
+    }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(siblingAllowed.status, 200);
+
+  // 5. Admin UI embeds ban management form and quick-ban log actions.
+  const uiRes = await handleFetch(new Request("https://demo.amdl.dev/admin"), h.env);
+  const uiHtml = await uiRes.text();
+  assert.match(uiHtml, /banAddForm/);
+  assert.match(uiHtml, /data-ban-key/);
+});

@@ -83,10 +83,18 @@ const localDailyTotalBlockedByBinding = new WeakMap<
   DurableObjectNamespaceLike,
   { utcDay: string; subjects: Set<string> }
 >();
+const localBannedClientsByBinding = new WeakMap<
+  DurableObjectNamespaceLike,
+  Map<string, number>
+>();
+const strike429WindowByBinding = new WeakMap<object, Map<string, number[]>>();
 const edgeRateLimitLogThrottleByBinding = new WeakMap<
   object,
   Map<string, { lastLoggedAt: number; suppressed: number }>
 >();
+const DEFAULT_AUTO_BAN_429_THRESHOLD = 30;
+const AUTO_BAN_429_WINDOW_MS = 60_000;
+const AUTO_BAN_LOCAL_FALLBACK_MS = 24 * 60 * 60 * 1000;
 const edgeQpsByBinding = new WeakMap<object, Map<string, number[]>>();
 const invalidKeyQpsByBinding = new WeakMap<object, Map<string, number[]>>();
 const fallbackQpsScope = {};
@@ -409,6 +417,109 @@ function invalidateEdgeMeta(env: WorkerEnv): void {
     apiKeyAuthByBinding.delete(ns);
     localDailyMissBlockedByBinding.delete(ns);
     localDailyTotalBlockedByBinding.delete(ns);
+    localBannedClientsByBinding.delete(ns);
+  }
+}
+
+function getEdgeBanExpiresAt(
+  env: WorkerEnv,
+  edgeMeta: EdgeMeta | null,
+  clientKey: string,
+  nowMs: number,
+): number | null {
+  if (!clientKey || clientKey === "unknown") return null;
+  const ns = env.HIRO_MANAGER;
+  if (ns) {
+    const local = localBannedClientsByBinding.get(ns);
+    if (local && local.has(clientKey)) {
+      const exp = local.get(clientKey)!;
+      if (exp === 0 || exp > nowMs) return exp;
+      local.delete(clientKey);
+    }
+  }
+  const metaList = edgeMeta?.bannedClients;
+  if (Array.isArray(metaList)) {
+    for (const item of metaList) {
+      if (item && item.key === clientKey) {
+        if (item.expiresAt === 0 || item.expiresAt > nowMs) return item.expiresAt;
+      }
+    }
+  }
+  return null;
+}
+
+function record429StrikeAndMaybeAutoBan(
+  env: WorkerEnv,
+  meta: EdgeRequestMeta,
+  limitKind: string,
+  ctx?: ExecutionContextLike | null,
+  nowMs = Date.now(),
+): void {
+  const clientKey = meta.clientKey;
+  if (!clientKey || clientKey === "unknown") return;
+  const threshold = parseEnvPositiveInt(env.AUTO_BAN_429_THRESHOLD, DEFAULT_AUTO_BAN_429_THRESHOLD);
+  const scope: object = env.HIRO_MANAGER ?? fallbackQpsScope;
+  let map = strike429WindowByBinding.get(scope);
+  if (!map) {
+    map = new Map();
+    strike429WindowByBinding.set(scope, map);
+  }
+  const cutoff = nowMs - AUTO_BAN_429_WINDOW_MS;
+  let list = map.get(clientKey);
+  if (!list) {
+    if (map.size >= EDGE_QPS_MAX_BUCKETS) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    list = [];
+    map.set(clientKey, list);
+  } else {
+    while (list.length > 0 && list[0]! <= cutoff) list.shift();
+  }
+  list.push(nowMs);
+  if (list.length < threshold) return;
+
+  const burstCount = list.length;
+  list.length = 0;
+
+  const ns = env.HIRO_MANAGER;
+  if (ns) {
+    let local = localBannedClientsByBinding.get(ns);
+    if (!local) {
+      local = new Map();
+      localBannedClientsByBinding.set(ns, local);
+    }
+    if (local.size >= 4096) {
+      const oldest = local.keys().next().value;
+      if (oldest !== undefined) local.delete(oldest);
+    }
+    local.set(clientKey, nowMs + AUTO_BAN_LOCAL_FALLBACK_MS);
+
+    const stub = getDoStub(env);
+    const persist = stub
+      .fetch("https://hiro-manager.internal/bans/auto", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          clientKey,
+          clientIp: meta.clientIp,
+          limitKind,
+          burstCount,
+          reason: `Sustained 429 burst (${burstCount} in 60s, ${limitKind})`,
+        }),
+      })
+      .then(async (res) => {
+        if (res.ok) {
+          const parsed = (await res.json().catch(() => null)) as { ban?: { expiresAt?: number } } | null;
+          if (parsed?.ban && typeof parsed.ban.expiresAt === "number") {
+            const curLocal = localBannedClientsByBinding.get(ns);
+            if (curLocal) curLocal.set(clientKey, parsed.ban.expiresAt);
+          }
+        }
+      })
+      .catch(() => {});
+    if (ctx?.waitUntil) ctx.waitUntil(persist);
+    else void persist;
   }
 }
 
@@ -858,6 +969,7 @@ async function loadEdgeMeta(env: WorkerEnv, nowMs = Date.now()): Promise<EdgeMet
             // admin quota increases or sponsor upgrades take effect within one /meta TTL.
             localDailyMissBlockedByBinding.delete(ns);
             localDailyTotalBlockedByBinding.delete(ns);
+            localBannedClientsByBinding.delete(ns);
           }
           return data;
         }
@@ -1131,7 +1243,9 @@ async function handleAdminRoutes(
       doPath.startsWith("/admin/accounts/") ||
       doPath.startsWith("/admin/sources/") ||
       doPath.startsWith("/admin/relays/") ||
-      doPath.startsWith("/admin/tg/"))
+      doPath.startsWith("/admin/tg/") ||
+      doPath === "/admin/bans" ||
+      doPath.startsWith("/admin/bans/"))
   ) {
     invalidateEdgeMeta(env);
   }
@@ -1315,6 +1429,65 @@ export async function handleFetch(
   }
 
   const meta = extractRequestMeta(request, url);
+  const banExpiresAt = getEdgeBanExpiresAt(env, edgeMeta, meta.clientKey, startedAt);
+  if (banExpiresAt !== null) {
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    const retryAfterSec = banExpiresAt > 0 ? Math.max(1, Math.ceil((banExpiresAt - startedAt) / 1000)) : 0;
+    writeHiroAnalytics(env, meta, {
+      routeKind: "reject",
+      cacheState: "NONE",
+      outcome: "ip-banned",
+      limitKind: "ip-banned",
+      accessProfile,
+      authTier: "banned",
+      status: 403,
+      latencyMs: elapsedMs,
+    });
+    recordThrottledEdgeRateLimitLog(
+      env,
+      `ip:${meta.clientKey}|ip-banned`,
+      (suppressed) => ({
+        category: "edge",
+        level: "warn",
+        action: "ip-ban-reject",
+        method,
+        path: meta.requestPath,
+        status: 403,
+        cacheState: "NONE",
+        clientIp: meta.clientIp,
+        durationMs: elapsedMs,
+        summary: `403 Banned client rejected at edge (${meta.clientKey})${suppressed > 0 ? ` (+${suppressed} suppressed)` : ""}`,
+        detail: {
+          limitKind: "ip-banned",
+          edgeBlocked: true,
+          expiresAt: banExpiresAt,
+          ...(retryAfterSec > 0 ? { retryAfterSec } : {}),
+          ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
+          accessProfile,
+          ...meta,
+        },
+      }),
+      ctx,
+      startedAt,
+      600_000,
+    );
+    return jsonResponse(
+      403,
+      {
+        code: 403,
+        msg:
+          banExpiresAt > 0
+            ? "Access temporarily suspended due to abusive traffic"
+            : "Access denied",
+      },
+      "",
+      {
+        "x-relay-limit-kind": "ip-banned",
+        ...(retryAfterSec > 0 ? { "retry-after": String(retryAfterSec) } : {}),
+      },
+    );
+  }
+
   const globalCaches = (globalThis as { caches?: { default?: CacheLike } }).caches;
   const cache: CacheLike | null = deps.cache !== undefined ? deps.cache : (globalCaches?.default ?? null);
 
@@ -1367,6 +1540,7 @@ export async function handleFetch(
     const invalidKeyQps =
       edgeMeta?.publicLimits?.invalidKeyQps ?? parseEnvPositiveInt(env.PUBLIC_INVALID_KEY_QPS, 5);
     if (isInvalidKeyQpsExceeded(env, meta.clientKey, invalidKeyQps, startedAt)) {
+      record429StrikeAndMaybeAutoBan(env, meta, "invalid-key-qps", ctx, startedAt);
       const elapsedMs = Math.max(0, Date.now() - startedAt);
       recordEdgeHitInIsolate(env, "status", ctx, {
         kind: "rate-limited",
@@ -1655,6 +1829,7 @@ export async function handleFetch(
 
   const edgeQpsAllowed = await checkAndRecordEdgeQps(env, quotaSubject, edgeQpsLimit, startedAt);
   if (!edgeQpsAllowed) {
+    record429StrikeAndMaybeAutoBan(env, meta, "edge-qps", ctx, startedAt);
     const elapsedMs = Math.max(0, Date.now() - startedAt);
     recordEdgeHitInIsolate(env, route.kind, ctx, {
       kind: "rate-limited",
@@ -1723,6 +1898,7 @@ export async function handleFetch(
         edgeMeta.dailyTotalBlocked.subjects.includes(quotaSubject),
     );
   if (blockedAtEdge) {
+    record429StrikeAndMaybeAutoBan(env, meta, "daily-total", ctx, startedAt);
     const retryAfterSec = secondsUntilNextUtcDay(startedAt);
     const elapsedMs = Math.max(0, Date.now() - startedAt);
     recordEdgeHitInIsolate(env, route.kind, ctx, {
@@ -1888,6 +2064,7 @@ export async function handleFetch(
       ));
   if (missBlockedAtEdge) {
     const limitKind = isPublicProfile ? "user-per-day" : "ip-quota";
+    record429StrikeAndMaybeAutoBan(env, meta, limitKind, ctx, startedAt);
     const retryAfterSec = secondsUntilNextUtcDay(startedAt);
     const elapsedMs = Math.max(0, Date.now() - startedAt);
     recordEdgeHitInIsolate(env, route.kind, ctx, {
@@ -2016,6 +2193,7 @@ export async function handleFetch(
   if (limitKindHdr) extraHeaders["x-relay-limit-kind"] = limitKindHdr;
 
   if (doResponse.status === 429) {
+    record429StrikeAndMaybeAutoBan(env, meta, limitKindHdr || "do-429", ctx, startedAt);
     if (doResponse.headers.get("x-relay-daily-miss-exhausted") === "1") {
       markLocalEdgeBlocked(localDailyMissBlockedByBinding, env, todayUtc, quotaSubject);
     }

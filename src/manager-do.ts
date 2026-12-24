@@ -786,6 +786,7 @@ export class HiroManagerCoordinator {
       },
       telemetry,
       sources,
+      bans: this.tgStore.listActiveBans(now),
     };
   }
 
@@ -797,6 +798,7 @@ export class HiroManagerCoordinator {
     if (path === "/meta") return this.handleEdgeMeta();
     if (path === "/auth/verify") return this.handleAuthVerify(request);
     if (path === "/tg/webhook") return this.handleTgWebhook(request);
+    if (path === "/bans/auto") return this.handleAutoBan(request);
     if (path === "/quota/edge") return this.handleEdgeQuotaBatch(request);
     if (path === "/metrics/edge") return this.handleEdgeMetricsBatch(request);
     if (path === "/logs/edge") return this.handleEdgeLogsBatch(request);
@@ -900,6 +902,53 @@ export class HiroManagerCoordinator {
     return { shouldLog: true, suppressed };
   }
 
+  private async handleAutoBan(request: Request): Promise<Response> {
+    if (request.method.toUpperCase() !== "POST") {
+      return jsonReply(405, { ok: false, msg: "Method not allowed" });
+    }
+    try {
+      const body = (await request.json()) as {
+        clientKey?: unknown;
+        clientIp?: unknown;
+        reason?: unknown;
+        limitKind?: unknown;
+        burstCount?: unknown;
+      };
+      const rawKey = String(body?.clientKey || body?.clientIp || "").trim();
+      if (!rawKey) return jsonReply(400, { ok: false, msg: "Missing clientKey" });
+      const now = this.now();
+      const reason = String(body?.reason || "").trim() || "Repeated 429 burst";
+      const ban = this.tgStore.recordAutoBanStrike(rawKey, reason, now);
+      if (!ban) return jsonReply(400, { ok: false, msg: "Invalid clientKey" });
+      const durationHours = ban.expiresAt > 0 ? Math.max(1, Math.round((ban.expiresAt - now) / 3_600_000)) : 0;
+      this.eventLogs.append(
+        {
+          ts: now,
+          category: "admin",
+          level: "warn",
+          action: "auto.ip.ban",
+          status: 403,
+          clientIp: String(body?.clientIp || ban.clientKey),
+          summary: `Auto-banned ${ban.clientKey} (${durationHours > 0 ? `${durationHours}h` : "permanent"}, strike #${ban.strikeCount}): ${reason}`,
+          detail: {
+            clientKey: ban.clientKey,
+            source: ban.source,
+            strikeCount: ban.strikeCount,
+            expiresAt: ban.expiresAt,
+            reason,
+            limitKind: body?.limitKind ? String(body.limitKind) : undefined,
+            burstCount: typeof body?.burstCount === "number" ? body.burstCount : undefined,
+          },
+        },
+        now,
+      );
+      this.noteLogsWritten(1);
+      return jsonReply(200, { ok: true, ban });
+    } catch {
+      return jsonReply(400, { ok: false, msg: "Invalid JSON body" });
+    }
+  }
+
   private async handleEdgeMeta(): Promise<Response> {
     await this.ensureSourceSamples();
     const eff = this.effectiveConfig();
@@ -916,6 +965,7 @@ export class HiroManagerCoordinator {
       eff.publicLimits,
       eff.limits.globalConcurrency,
     );
+    const bannedClients = this.tgStore.listActiveBanKeys(now);
     return jsonReply(200, {
       cacheEpoch: eff.cacheEpoch,
       authEpoch: eff.authEpoch,
@@ -939,6 +989,7 @@ export class HiroManagerCoordinator {
       },
       dailyTotalBlocked,
       dailyMissBlocked,
+      bannedClients,
     });
   }
 
@@ -3606,6 +3657,53 @@ export class HiroManagerCoordinator {
       } catch (err) {
         return jsonReply(400, { ok: false, msg: err instanceof Error ? err.message : String(err) });
       }
+    }
+
+    if (path === "/admin/bans" && method === "GET") {
+      return jsonReply(200, { ok: true, bans: this.tgStore.listActiveBans(this.now()) });
+    }
+
+    if (path === "/admin/bans" && method === "POST") {
+      const body = await readJson();
+      const rawKey = String(body.clientKey || body.ip || "").trim();
+      if (!rawKey) return jsonReply(400, { ok: false, msg: "Missing IP or IPv6 /48 subnet" });
+      const permanent = body.permanent === true || body.durationHours === 0 || body.durationHours === "0";
+      const rawHours = Number(body.durationHours);
+      const durationSec = permanent
+        ? 0
+        : Number.isFinite(rawHours) && rawHours > 0
+          ? Math.round(rawHours * 3600)
+          : 24 * 3600;
+      const reason = String(body.reason || "").trim() || "Manual admin ban";
+      const nowMs = this.now();
+      const ban = this.tgStore.banClient(rawKey, { durationSec, reason, source: "manual" }, nowMs);
+      if (!ban) return jsonReply(400, { ok: false, msg: "Invalid IP address or subnet" });
+      logAdmin({
+        action: "admin.ip.ban",
+        status: 200,
+        summary: `Banned ${ban.clientKey} (${durationSec > 0 ? `${Math.round(durationSec / 3600)}h` : "permanent"}): ${reason}`,
+        detail: { clientKey: ban.clientKey, expiresAt: ban.expiresAt, reason },
+      });
+      const bans = this.tgStore.listActiveBans(nowMs);
+      const overview = await this.buildOverviewPayload();
+      return jsonReply(200, { ok: true, ban, bans, overview });
+    }
+
+    if (path === "/admin/bans/remove" && method === "POST") {
+      const body = await readJson();
+      const rawKey = String(body.clientKey || body.ip || "").trim();
+      if (!rawKey) return jsonReply(400, { ok: false, msg: "Missing clientKey" });
+      const removed = this.tgStore.unbanClient(rawKey);
+      if (!removed) return jsonReply(404, { ok: false, msg: "Ban entry not found" });
+      logAdmin({
+        action: "admin.ip.unban",
+        status: 200,
+        summary: `Unbanned ${rawKey}`,
+        detail: { clientKey: rawKey },
+      });
+      const bans = this.tgStore.listActiveBans(this.now());
+      const overview = await this.buildOverviewPayload();
+      return jsonReply(200, { ok: true, removed: true, bans, overview });
     }
 
     if (path === "/admin/tg/users" && method === "GET") {

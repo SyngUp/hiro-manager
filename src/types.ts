@@ -145,6 +145,7 @@ export interface WorkerEnv {
   PUBLIC_SPONSOR_MULTIPLIER?: string;
   PUBLIC_SPONSOR_RATE_MULTIPLIER?: string;
   PUBLIC_MAX_ACCOUNTS_PER_USER?: string;
+  AUTO_BAN_429_THRESHOLD?: string;
 }
 
 export interface UpstreamConfig {
@@ -313,6 +314,16 @@ export interface RelayResult {
   extraHeaders: Record<string, string>;
 }
 
+export interface IpBanRecord {
+  clientKey: string;
+  source: "auto" | "manual";
+  reason: string;
+  strikeCount: number;
+  bannedAt: number;
+  expiresAt: number;
+  updatedAt: number;
+}
+
 export interface EdgeMeta {
   cacheEpoch: number;
   authEpoch?: number;
@@ -342,4 +353,8 @@ export interface EdgeMeta {
     utcDay: string;
     subjects: string[];
   };
+  bannedClients?: Array<{
+    key: string;
+    expiresAt: number;
+  }>;
 }
