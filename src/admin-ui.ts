@@ -625,14 +625,30 @@ export function renderAdminHtml({
   .ep-bar-fill.key { background: var(--emerald-tick); }
   .ep-bar-fill.m3u8 { background: var(--primary); }
   .ep-bar-fill.lyrics { background: var(--warn); }
+  .ep-bar-fill.webplayback { background: #6d6af5; }
+  .ep-bar-fill.license { background: var(--err); }
+  .ep-bar-fill.classic { background: #0d9488; }
   .ep-bar-fill.status { background: var(--fg-muted); }
 
   .pulse-foot {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px 14px;
     padding-top: 12px;
     border-top: 1px solid var(--outline-soft);
+  }
+  .pool-group-block + .pool-group-block { margin-top: 18px; }
+  .pool-group-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin: 0 4px 8px;
+  }
+  .pool-group-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fg-muted);
+    letter-spacing: 0.02em;
   }
   .mini-kv-k { font-size: 11.5px; color: var(--fg-muted); }
   .mini-kv-v {
@@ -951,6 +967,7 @@ export function renderAdminHtml({
   input[type="text"],
   input[type="password"],
   input[type="email"],
+  input[type="url"],
   input[type="number"],
   select,
   textarea {
@@ -1767,8 +1784,12 @@ export function renderAdminHtml({
               <div id="ovCache" class="mini-kv-v">0</div>
             </div>
             <div>
-              <div class="mini-kv-k" data-i18n="ovFormatsK">Key Output</div>
-              <div id="ovFormats" class="mini-kv-v">aes128cbc</div>
+              <div class="mini-kv-k" data-i18n="ovProfileMixK">Demo / Public API</div>
+              <div id="ovProfileMix" class="mini-kv-v">0 / 0</div>
+            </div>
+            <div>
+              <div class="mini-kv-k" data-i18n="ovTgUsersK">TG Users</div>
+              <div id="ovTgUsers" class="mini-kv-v">0</div>
             </div>
           </div>
         </div>
@@ -1824,6 +1845,8 @@ export function renderAdminHtml({
             <h2 class="section-title" data-i18n="poolTitle">Source Pool</h2>
             <div id="poolFilterPills" class="range-pills">
               <button class="range-btn active" data-filter="all" type="button" data-i18n="filterAll">All</button>
+              <button class="range-btn" data-filter="admin" type="button" data-i18n="filterAdmin">Admin</button>
+              <button class="range-btn" data-filter="tg" type="button" data-i18n="filterTg">TG Users</button>
               <button class="range-btn" data-filter="native" type="button" data-i18n="filterNative">Native TS</button>
               <button class="range-btn" data-filter="relay" type="button" data-i18n="filterRelay">Bridges</button>
             </div>
@@ -1969,7 +1992,7 @@ export function renderAdminHtml({
           </div>
         </div>
 
-        <div id="sourcesList" class="m3-group"></div>
+        <div id="sourcesList"></div>
       </section>
     </div>
 
@@ -2502,7 +2525,7 @@ export function renderAdminHtml({
           <div id="tgWebhookMeta" class="setting-desc" style="margin-bottom:12px"></div>
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
             <input id="tgWebhookUrl" class="mono-input" style="flex:1;min-width:240px;" type="url" placeholder="https://hm.amdl.dev/_tg/webhook" />
-            <button id="tgWebhookSetBtn" class="btn btn-primary btn-sm" type="button" data-i18n="tgWebhookSet">Register Webhook</button>
+            <button id="tgWebhookSetBtn" class="btn btn-primary" style="height:44px;padding:0 20px;" type="button" data-i18n="tgWebhookSet">Register Webhook</button>
           </div>
         </div>
       </section>
@@ -2597,7 +2620,7 @@ const I18N = {
     topSourceShare: "{pct}% share",
     topSourceUnit: "reqs",
     routingTitle: "Multi-Source Routing",
-    routingDescRR: "Dispatches directly with EAFP failover, passive cooldowns, and least-in-flight balancing",
+    routingDescRR: "Native accounts share traffic evenly via EAFP; remote bridges act strictly as fallback",
     routingDescFO: "Prefers the default primary source and fails over to healthy backups on 404 or 5xx",
     stratRR: "EAFP Load Balance",
     stratFO: "Primary Failover",
@@ -2653,6 +2676,8 @@ const I18N = {
     tagDefault: "Default",
     weightSpec: "W{w}",
     weightSpecShare: "W{w} · {pct}%",
+    weightPrimaryShare: "Primary · {pct}%",
+    relayFallbackTag: "Fallback",
     limitSpecRpm: "{used}/{max}/m",
     limitSpecConc: "{max} conc",
     healthDegraded: "Degraded",
@@ -2836,7 +2861,7 @@ const I18N = {
     logsLevelWarn: "Warn+",
     logsLevelErr: "Error",
     logsWindowAria: "Log window",
-    logsSearchPh: "Search adamId, IP, path, source, error",
+    logsSearchPh: "Search adamId, TG user, IP, path, source, error",
     logsCacheAria: "Cache state",
     logsCacheAll: "All cache",
     logsStatusAria: "Status filter",
@@ -2857,6 +2882,14 @@ const I18N = {
     logsMetaTrace: "Trace & Cache",
     logsMetaPath: "Request",
     logsMetaActor: "Admin Actor",
+    logsMetaSource: "Source & Identity",
+    ovProfileMixK: "Demo / Public API",
+    ovTgUsersK: "TG Users",
+    ovTgUsersVal: "{total} · {sponsors} sponsor",
+    filterAdmin: "Admin",
+    filterTg: "TG Users",
+    poolGroupAdmin: "Admin-Managed Pool ({n})",
+    poolGroupTg: "Telegram User Contributions ({n})",
     logsTraceTitle: "EAFP Attempt Chain ({n})",
     logsCatalogStep: "Catalog Probe",
     logsRawDetail: "Full Event Payload",
@@ -2972,7 +3005,7 @@ const I18N = {
     topSourceShare: "{pct}% 调度占比",
     topSourceUnit: "次",
     routingTitle: "多源调度策略",
-    routingDescRR: "直接派发并按真实响应自动避障与跨区熔断，按健康度与最低并发轮询分摊",
+    routingDescRR: "原生账号 EAFP 均分流量与自动避障，远程桥接仅在原生全部不可用时兜底",
     routingDescFO: "始终优先命中默认主源，仅主源不可用或返回 404 时按健康度顺延切备",
     stratRR: "EAFP 负载均衡",
     stratFO: "主备故障转移",
@@ -3028,6 +3061,8 @@ const I18N = {
     tagDefault: "默认",
     weightSpec: "权重 {w}",
     weightSpecShare: "权重 {w} · {pct}%",
+    weightPrimaryShare: "主力 · {pct}%",
+    relayFallbackTag: "兜底",
     limitSpecRpm: "{used}/{max} 分",
     limitSpecConc: "{max} 并发",
     healthDegraded: "降级",
@@ -3211,7 +3246,7 @@ const I18N = {
     logsLevelWarn: "警告+",
     logsLevelErr: "错误",
     logsWindowAria: "时间窗口",
-    logsSearchPh: "搜索 adamId、IP、路径、源或报错",
+    logsSearchPh: "搜索 adamId、TG 用户名、IP、路径、源或报错",
     logsCacheAria: "缓存状态",
     logsCacheAll: "全部缓存",
     logsStatusAria: "状态筛选",
@@ -3232,6 +3267,14 @@ const I18N = {
     logsMetaTrace: "链路与缓存",
     logsMetaPath: "请求路径",
     logsMetaActor: "操作者",
+    logsMetaSource: "来源与身份",
+    ovProfileMixK: "Demo / 独立 API",
+    ovTgUsersK: "TG 用户",
+    ovTgUsersVal: "{total} 人 · {sponsors} 贡献",
+    filterAdmin: "自建源",
+    filterTg: "TG 贡献",
+    poolGroupAdmin: "管理员自建源池 ({n})",
+    poolGroupTg: "TG 用户贡献账号 ({n})",
     logsTraceTitle: "EAFP 调度尝试链 ({n} 次)",
     logsCatalogStep: "曲库探测",
     logsRawDetail: "完整明细载荷",
@@ -3782,13 +3825,20 @@ function renderAnalytics(ov) {
       ? t("heroFailovers429", { n: fmtNum(tel.failovers), rl: fmtNum(tel.rateLimited) })
       : t("heroFailovers", { n: fmtNum(tel.failovers) });
 
-  // Endpoint Distribution Bars
+  // Endpoint Distribution Bars (always show core 4; include extended endpoints when active)
   const eps = [
     { key: "key", label: "/key", count: tel.endpoints?.key || 0 },
     { key: "m3u8", label: "/m3u8", count: tel.endpoints?.m3u8 || 0 },
     { key: "lyrics", label: "/lyrics", count: tel.endpoints?.lyrics || 0 },
     { key: "status", label: "/status", count: tel.endpoints?.status || 0 },
   ];
+  for (const ext of [
+    { key: "webplayback", label: "/webplayback", count: tel.endpoints?.webplayback || 0 },
+    { key: "license", label: "/license", count: tel.endpoints?.license || 0 },
+    { key: "classic", label: "/classic", count: tel.endpoints?.classic || 0 },
+  ]) {
+    if (ext.count > 0) eps.push(ext);
+  }
   const epTotal = eps.reduce((a, b) => a + b.count, 0);
   $("endpointBars").innerHTML = eps.map((e) => {
     const pct = epTotal > 0 ? Math.round((e.count / epTotal) * 100) : 0;
@@ -3810,7 +3860,17 @@ function renderAnalytics(ov) {
   });
   $("ovSources").textContent = enabledSources.length + " / " + sources.length;
   $("ovCache").textContent = t("ovCacheV", { n: fmtNum(cacheCount), bytes: fmtBytes(c.sqliteBytes) });
-  $("ovFormats").textContent = (ov.output?.keyFormats || ["aes128cbc"]).join(" + ");
+  if ($("ovProfileMix")) {
+    const pDemo = tel.profiles?.demo || 0;
+    const pPub = tel.profiles?.public || 0;
+    $("ovProfileMix").textContent = fmtNum(pDemo) + " / " + fmtNum(pPub);
+  }
+  if ($("ovTgUsers")) {
+    $("ovTgUsers").textContent = t("ovTgUsersVal", {
+      total: fmtNum(ov.tg?.userCount || 0),
+      sponsors: fmtNum(ov.tg?.sponsorCount || 0),
+    });
+  }
 
   renderTrendChart(tel);
   renderTopSources(sources, tel.sources || []);
@@ -4094,15 +4154,24 @@ function buildSourceMetaText(s) {
 function buildLimitTagHtml(s, allSources) {
   const lim = s.limits;
   const parts = [];
-  const hasCustomWeights = allSources.some((x) => (x.weight ?? 1) !== 1);
-  if (hasCustomWeights) {
+  const enabledNatives = allSources.filter((x) => x.enabled && x.kind === "native");
+  const hasEnabledNatives = enabledNatives.length > 0;
+  if (s.kind === "relay" && hasEnabledNatives) {
+    if (s.enabled) {
+      parts.push(t("relayFallbackTag"));
+    }
+  } else {
+    const sharePool = hasEnabledNatives ? enabledNatives : allSources.filter((x) => x.enabled);
+    const hasCustomWeights = sharePool.some((x) => (x.weight ?? 1) !== 1);
     const w = s.weight ?? 1;
-    const totalEnabledWeight = allSources
-      .filter((x) => x.enabled)
-      .reduce((acc, x) => acc + (x.weight ?? 1), 0);
-    if (s.enabled && totalEnabledWeight > 0) {
-      const pct = Math.round((w / totalEnabledWeight) * 100);
-      parts.push(t("weightSpecShare", { w, pct }));
+    const totalPoolWeight = sharePool.reduce((acc, x) => acc + (x.weight ?? 1), 0);
+    if (s.enabled && totalPoolWeight > 0) {
+      const pct = Math.round((w / totalPoolWeight) * 100);
+      if (hasCustomWeights) {
+        parts.push(t("weightSpecShare", { w, pct }));
+      } else if (hasEnabledNatives && s.kind === "native") {
+        parts.push(t("weightPrimaryShare", { pct }));
+      }
     } else if (w !== 1) {
       parts.push(t("weightSpec", { w }));
     }
@@ -4137,18 +4206,28 @@ function healthDotClass(s) {
 
 function renderSources(allSources) {
   const container = $("sourcesList");
-  const sources = state.poolFilter === "all"
-    ? allSources
-    : allSources.filter((s) => s.kind === state.poolFilter);
-  const nextIds = state.poolFilter + "::" + sources.map((s) => s.id + ":" + s.kind).join("|");
+  const sources =
+    state.poolFilter === "all"
+      ? allSources
+      : state.poolFilter === "admin"
+        ? allSources.filter((s) => !s.ownerTgUserId)
+        : state.poolFilter === "tg"
+          ? allSources.filter((s) => Boolean(s.ownerTgUserId))
+          : allSources.filter((s) => s.kind === state.poolFilter);
+  const nextIds =
+    state.poolFilter +
+    "::" +
+    sources
+      .map((s) => s.id + ":" + s.kind + ":" + (s.ownerTgUserId || "") + ":" + (s.ownerStatus || ""))
+      .join("|");
 
   if (!sources.length) {
     state.renderedSourceIds = "";
     container.innerHTML =
-      '<div class="empty-state">' +
+      '<div class="m3-group"><div class="empty-state">' +
         '<p class="empty-title">' + escapeHtml(allSources.length ? t("emptyFilteredTitle") : t("emptyPoolTitle")) + "</p>" +
         '<p class="empty-desc">' + escapeHtml(allSources.length ? t("emptyFilteredDesc") : t("emptyPoolDesc")) + "</p>" +
-      "</div>";
+      "</div></div>";
     return;
   }
 
@@ -4190,7 +4269,7 @@ function renderSources(allSources) {
   }
 
   state.renderedSourceIds = nextIds;
-  container.innerHTML = sources.map((s) => {
+  const renderCard = (s) => {
     const isDef = Boolean(s.isDefault && s.enabled);
     const kindHtml = s.kind === "native"
       ? '<span class="src-tag-native">' + escapeHtml(t("kindNative")) + "</span>"
@@ -4254,7 +4333,30 @@ function renderSources(allSources) {
         "</div>" +
       "</div>" +
     "</div>";
-  }).join("");
+  };
+
+  const adminGroup = sources
+    .filter((s) => !s.ownerTgUserId)
+    .sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "native" ? -1 : 1));
+  const tgGroup = sources.filter((s) => Boolean(s.ownerTgUserId));
+  const groups = [];
+  if (adminGroup.length > 0) {
+    groups.push(
+      '<div class="pool-group-block">' +
+        '<div class="pool-group-head"><span class="pool-group-title">' + escapeHtml(t("poolGroupAdmin", { n: adminGroup.length })) + "</span></div>" +
+        '<div class="m3-group">' + adminGroup.map(renderCard).join("") + "</div>" +
+      "</div>",
+    );
+  }
+  if (tgGroup.length > 0) {
+    groups.push(
+      '<div class="pool-group-block">' +
+        '<div class="pool-group-head"><span class="pool-group-title">' + escapeHtml(t("poolGroupTg", { n: tgGroup.length })) + "</span></div>" +
+        '<div class="m3-group">' + tgGroup.map(renderCard).join("") + "</div>" +
+      "</div>",
+    );
+  }
+  container.innerHTML = groups.join("");
 
   wireSourceListEvents(container);
 }
@@ -4997,6 +5099,43 @@ function statusClassForLog(rec) {
   return "muted";
 }
 
+function formatLogCallerShort(rec) {
+  const d = rec.detail || {};
+  const label = d.userLabel || (d.tgUsername ? "@" + d.tgUsername : (d.tgDisplayName ? d.tgDisplayName : (d.tgUserId ? "tg:" + d.tgUserId : (d.userId || ""))));
+  if (label) {
+    return "TG " + label + (d.tier === "sponsor" ? " (sponsor)" : "");
+  }
+  if (d.accessProfile === "public") {
+    return d.host ? "Public (" + d.host + ")" : "Public API";
+  }
+  if (d.accessProfile === "demo") {
+    return "Demo";
+  }
+  return "";
+}
+
+function formatLogCallerDetail(rec) {
+  const d = rec.detail || {};
+  const parts = [];
+  if (d.accessProfile === "public") {
+    parts.push("Public API" + (d.host ? " (" + d.host + ")" : ""));
+  } else if (d.accessProfile === "demo") {
+    parts.push("Demo" + (d.host ? " (" + d.host + ")" : ""));
+  } else if (d.host) {
+    parts.push(String(d.host));
+  }
+  const label = d.userLabel || (d.tgUsername ? "@" + d.tgUsername : (d.tgDisplayName || ""));
+  if (label) {
+    const extra = [d.tgUserId ? "ID " + d.tgUserId : "", d.tier || ""].filter(Boolean).join(" · ");
+    parts.push("TG " + label + (extra ? " (" + extra + ")" : ""));
+  } else if (d.tgUserId || d.userId) {
+    parts.push(String(d.userId || "tg:" + d.tgUserId) + (d.tier ? " (" + d.tier + ")" : ""));
+  } else if (d.authKind) {
+    parts.push(String(d.authKind));
+  }
+  return parts.join(" · ");
+}
+
 function renderLogDetailHtml(rec) {
   const d = rec.detail || {};
   const metaItems = [];
@@ -5004,6 +5143,9 @@ function renderLogDetailHtml(rec) {
 
   const reqLine = [rec.method, rec.path].filter(Boolean).join(" ");
   if (reqLine) metaItems.push({ k: t("logsMetaPath"), v: reqLine });
+
+  const callerLine = formatLogCallerDetail(rec);
+  if (callerLine) metaItems.push({ k: t("logsMetaSource"), v: callerLine });
 
   const geo = [d.country, d.colo, d.asn ? "AS" + d.asn : ""].filter(Boolean).join(" / ");
   const ipLine = [rec.clientIp || d.clientIp, d.clientKey && d.clientKey !== rec.clientIp ? "(" + d.clientKey + ")" : "", geo]
@@ -5127,7 +5269,9 @@ function renderLogsList() {
       ? "FAILOVER×" + (rec.detail?.attemptsCount || 2)
       : (rec.cacheState || (rec.region ? rec.region.toUpperCase() : ""));
     const durText = rec.durationMs !== null && rec.durationMs !== undefined ? rec.durationMs + " ms" : "—";
-    const subText = rec.path && rec.path !== rec.summary ? rec.path : (rec.clientIp && rec.clientIp !== "unknown" ? rec.clientIp : "");
+    const callerShort = formatLogCallerShort(rec);
+    const pathOrIp = rec.path && rec.path !== rec.summary ? rec.path : (rec.clientIp && rec.clientIp !== "unknown" ? rec.clientIp : "");
+    const subText = [callerShort, pathOrIp].filter(Boolean).join(" · ");
     const displayAction = rec.category === "admin" && rec.action.startsWith("admin.")
       ? rec.action.slice(6)
       : rec.action;

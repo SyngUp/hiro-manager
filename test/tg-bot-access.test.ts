@@ -1257,3 +1257,130 @@ test("TG Bot /issue builds prefilled GitHub issue link with inline button and re
   assert.match(body, /Account group: `user`/);
   assert.doesNotMatch(summaryUrl.toString(), /hm_superSecretKey123456|alice@example\.com/);
 });
+
+test("telemetry, WAE, logs, landing link, and admin UI capture caller identity, profile split, extended endpoints, and pool grouping", async () => {
+  const waePoints: Array<{ indexes?: Array<string | ArrayBuffer | null>; blobs?: Array<string | ArrayBuffer | null>; doubles?: number[] }> = [];
+  const h = makeHarness({
+    envOverrides: {
+      TG_BOT_USERNAME: "amdl_app",
+      IP_EDGE_QPS: "100",
+      PUBLIC_USER_EDGE_QPS: "100",
+      HIRO_AE: {
+        writeDataPoint(point) {
+          if (point) waePoints.push(point);
+        },
+      },
+    },
+  });
+
+  // 1. Public API landing page links directly to https://t.me/amdl_app in both HTML and JSON.
+  const htmlLanding = await handleFetch(
+    new Request("https://hm.amdl.dev/", { headers: { accept: "text/html" } }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(htmlLanding.status, 200);
+  const htmlBody = await htmlLanding.text();
+  assert.match(htmlBody, /https:\/\/t\.me\/amdl_app/);
+
+  const jsonLanding = await handleFetch(
+    new Request("https://hm.amdl.dev/", { headers: { accept: "application/json" } }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  const jsonBody = (await jsonLanding.json()) as { auth: { telegramBot?: string } };
+  assert.equal(jsonBody.auth.telegramBot, "https://t.me/amdl_app");
+
+  // 2. Issue TG API key for @alice, make both DO origin hit and L1 EDGE-HIT, plus a Demo request.
+  await h.sendTgCommand("/newkey");
+  const key = /hm_[A-Za-z0-9_-]+/.exec(String(h.tgCalls.at(-1)?.body.text || ""))![0]!;
+
+  const demoRes = await handleFetch(
+    new Request("https://demo.amdl.dev/m3u8?adamId=77001", {
+      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.77" },
+    }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(demoRes.status, 200);
+
+  const pubWp = await handleFetch(
+    new Request("https://hm.amdl.dev/webplayback?adamId=77002", {
+      headers: { authorization: `Bearer ${key}` },
+    }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(pubWp.status, 200);
+
+  // Second identical /webplayback request hits L1 edge cache with @alice identity.
+  const pubWpEdge = await handleFetch(
+    new Request("https://hm.amdl.dev/webplayback?adamId=77002", {
+      headers: { authorization: `Bearer ${key}` },
+    }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(pubWpEdge.status, 200);
+  assert.equal(pubWpEdge.headers.get("x-relay-cache"), "EDGE-HIT");
+
+  // 3. Verify WAE blobs[9..12] preserve backward compatibility and include accessProfile, host, authTier, userLabel.
+  const edgeWae = waePoints.find((p) => p.blobs?.[1] === "EDGE-HIT");
+  assert.ok(edgeWae, "expected EDGE-HIT WAE data point");
+  assert.equal(edgeWae.blobs?.[9], "public");
+  assert.equal(edgeWae.blobs?.[10], "hm.amdl.dev");
+  assert.equal(edgeWae.blobs?.[11], "user");
+  assert.equal(edgeWae.blobs?.[12], "@alice");
+
+  // 4. Verify metrics flush captures Demo vs Public profile split and extended endpoints (/webplayback).
+  const adminHeaders = { authorization: "Bearer super-admin-password" };
+  const metricsRes = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/metrics?range=24h", { headers: adminHeaders }),
+    h.env,
+  );
+  assert.equal(metricsRes.status, 200);
+  const metricsJson = (await metricsRes.json()) as {
+    ok: boolean;
+    telemetry: {
+      edgeHits: number;
+      endpoints: { m3u8: number; webplayback: number };
+      profiles: { demo: number; public: number };
+      uniqueClients: number;
+    };
+  };
+  assert.equal(metricsJson.telemetry.endpoints.m3u8, 1);
+  assert.equal(metricsJson.telemetry.endpoints.webplayback, 2);
+  assert.equal(metricsJson.telemetry.edgeHits, 1);
+  assert.equal(metricsJson.telemetry.profiles.demo, 1);
+  assert.equal(metricsJson.telemetry.profiles.public, 2);
+  assert.ok(metricsJson.telemetry.uniqueClients >= 2);
+
+  // 5. Verify Event Logs expose caller TG identity and are searchable by "@alice".
+  const logsRes = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/logs?q=@alice", { headers: adminHeaders }),
+    h.env,
+  );
+  assert.equal(logsRes.status, 200);
+  const logsJson = (await logsRes.json()) as {
+    items: Array<{ cacheState: string; detail: { userLabel?: string; tgUsername?: string; accessProfile?: string; host?: string } }>;
+  };
+  assert.ok(logsJson.items.length >= 2, `expected both relay and edge logs for @alice, got ${logsJson.items.length}`);
+  assert.ok(logsJson.items.some((i) => i.cacheState === "EDGE-HIT" && i.detail.userLabel === "@alice"));
+  assert.ok(logsJson.items.some((i) => i.cacheState === "MISS" && i.detail.userLabel === "@alice" && i.detail.host === "hm.amdl.dev"));
+
+  // 6. Verify Admin UI HTML renders styled URL input, pool grouping, fallback badge, and log source labels.
+  const uiRes = await handleFetch(new Request("https://demo.amdl.dev/admin"), h.env);
+  assert.equal(uiRes.status, 200);
+  const uiHtml = await uiRes.text();
+  assert.match(uiHtml, /input\[type="url"\]/);
+  assert.match(uiHtml, /poolGroupAdmin/);
+  assert.match(uiHtml, /poolGroupTg/);
+  assert.match(uiHtml, /relayFallbackTag/);
+  assert.match(uiHtml, /weightPrimaryShare/);
+  assert.match(uiHtml, /logsMetaSource/);
+});

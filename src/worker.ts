@@ -59,7 +59,18 @@ const apiKeyAuthByBinding = new WeakMap<
   DurableObjectNamespaceLike,
   {
     authEpoch: number;
-    entries: Map<string, { tgUserId: string; tier: TgUserTier; dailyTotalExceeded: boolean; expiresAt: number }>;
+    entries: Map<
+      string,
+      {
+        tgUserId: string;
+        tgUsername: string;
+        tgDisplayName: string;
+        userLabel: string;
+        tier: TgUserTier;
+        dailyTotalExceeded: boolean;
+        expiresAt: number;
+      }
+    >;
   }
 >();
 const edgeQpsByBinding = new WeakMap<object, Map<string, number[]>>();
@@ -72,7 +83,18 @@ const edgeQuotaTotalsByBinding = new WeakMap<
 const edgeHitsByBinding = new WeakMap<
   DurableObjectNamespaceLike,
   {
-    counts: Map<string, { routeKind: WrapperRouteKind; region: string; keyFormat: string; count: number }>;
+    counts: Map<
+      string,
+      {
+        routeKind: WrapperRouteKind;
+        kind: "edge-hit" | "rate-limited";
+        region: string;
+        keyFormat: string;
+        accessProfile: AccessProfile;
+        clientKeys: Set<string>;
+        count: number;
+      }
+    >;
     total: number;
     lastFlushAt: number;
   }
@@ -85,6 +107,7 @@ const edgeLogsByBinding = new WeakMap<
 interface EdgeRequestMeta {
   clientIp: string;
   clientKey: string;
+  host: string;
   country: string;
   colo: string;
   asn: number | null;
@@ -114,6 +137,7 @@ function extractRequestMeta(request: Request, url: URL): EdgeRequestMeta {
   return {
     clientIp: rawIp || "unknown",
     clientKey: normalizeClientKey(rawIp),
+    host: url.host.slice(0, 128),
     country,
     colo,
     asn: asnNum,
@@ -217,6 +241,9 @@ function writeHiroAnalytics(
     region?: string;
     keyFormat?: string;
     limitKind?: string;
+    accessProfile?: AccessProfile;
+    authTier?: string;
+    userLabel?: string;
     status: number;
     latencyMs: number;
     attempts?: number;
@@ -240,6 +267,10 @@ function writeHiroAnalytics(
         clean(meta.colo),
         clean(meta.country),
         clean(info.limitKind),
+        clean(info.accessProfile || "demo"),
+        clean(meta.host),
+        clean(info.authTier),
+        clean(info.userLabel),
       ],
       doubles: [
         Math.max(0, Math.round(info.status)),
@@ -258,7 +289,14 @@ function recordEdgeHitInIsolate(
   env: WorkerEnv,
   routeKind: WrapperRouteKind,
   ctx?: ExecutionContextLike | null,
-  dims?: { region?: string; keyFormat?: string },
+  dims?: {
+    kind?: "edge-hit" | "rate-limited";
+    region?: string;
+    keyFormat?: string;
+    accessProfile?: AccessProfile;
+    clientKey?: string;
+    immediate?: boolean;
+  },
 ): void {
   const ns = env.HIRO_MANAGER;
   if (!ns) return;
@@ -267,16 +305,28 @@ function recordEdgeHitInIsolate(
     buf = { counts: new Map(), total: 0, lastFlushAt: Date.now() };
     edgeHitsByBinding.set(ns, buf);
   }
+  const kind = dims?.kind === "rate-limited" ? "rate-limited" : "edge-hit";
   const region = String(dims?.region || "").trim().toLowerCase();
   const keyFormat = String(dims?.keyFormat || "").trim().toLowerCase();
-  const key = `${routeKind}|${region}|${keyFormat}`;
-  const prev = buf.counts.get(key);
-  if (prev) prev.count += 1;
-  else buf.counts.set(key, { routeKind, region, keyFormat, count: 1 });
+  const accessProfile: AccessProfile = dims?.accessProfile === "public" ? "public" : "demo";
+  const key = `${kind}|${routeKind}|${accessProfile}|${region}|${keyFormat}`;
+  let entry = buf.counts.get(key);
+  if (!entry) {
+    entry = { routeKind, kind, region, keyFormat, accessProfile, clientKeys: new Set(), count: 0 };
+    buf.counts.set(key, entry);
+  }
+  entry.count += 1;
+  if (dims?.clientKey && entry.clientKeys.size < 64) {
+    entry.clientKeys.add(dims.clientKey);
+  }
   buf.total += 1;
 
   const now = Date.now();
-  if (buf.total >= EDGE_HIT_FLUSH_THRESHOLD || now - buf.lastFlushAt >= EDGE_HIT_FLUSH_INTERVAL_MS) {
+  if (
+    dims?.immediate ||
+    buf.total >= EDGE_HIT_FLUSH_THRESHOLD ||
+    now - buf.lastFlushAt >= EDGE_HIT_FLUSH_INTERVAL_MS
+  ) {
     const flush = flushEdgeHitsToDo(env);
     if (ctx?.waitUntil) ctx.waitUntil(flush);
     else void flush;
@@ -289,14 +339,25 @@ async function flushEdgeHitsToDo(env: WorkerEnv): Promise<void> {
   const buf = edgeHitsByBinding.get(ns);
   if (!buf || buf.total === 0) return;
 
-  const items: Array<{ routeKind: WrapperRouteKind; count: number; region?: string; keyFormat?: string }> = [];
+  const items: Array<{
+    routeKind: WrapperRouteKind;
+    kind: "edge-hit" | "rate-limited";
+    count: number;
+    region?: string;
+    keyFormat?: string;
+    accessProfile: AccessProfile;
+    clientKeys?: string[];
+  }> = [];
   for (const entry of buf.counts.values()) {
     if (entry.count > 0) {
       items.push({
         routeKind: entry.routeKind,
+        kind: entry.kind,
         count: entry.count,
+        accessProfile: entry.accessProfile,
         ...(entry.region ? { region: entry.region } : {}),
         ...(entry.keyFormat ? { keyFormat: entry.keyFormat } : {}),
+        ...(entry.clientKeys.size > 0 ? { clientKeys: [...entry.clientKeys] } : {}),
       });
     }
   }
@@ -479,7 +540,16 @@ async function verifyPublicApiKey(
   rawKey: string,
   authEpoch: number,
 ): Promise<
-  | { ok: true; tgUserId: string; tier: TgUserTier; dailyTotalExceeded: boolean; cached: boolean }
+  | {
+      ok: true;
+      tgUserId: string;
+      tgUsername: string;
+      tgDisplayName: string;
+      userLabel: string;
+      tier: TgUserTier;
+      dailyTotalExceeded: boolean;
+      cached: boolean;
+    }
   | { ok: false; status: number; msg: string }
 > {
   if (!rawKey) return { ok: false, status: 401, msg: "API key required" };
@@ -498,6 +568,9 @@ async function verifyPublicApiKey(
     return {
       ok: true,
       tgUserId: hit.tgUserId,
+      tgUsername: hit.tgUsername,
+      tgDisplayName: hit.tgDisplayName,
+      userLabel: hit.userLabel,
       tier: hit.tier,
       dailyTotalExceeded: hit.dailyTotalExceeded,
       cached: true,
@@ -514,6 +587,9 @@ async function verifyPublicApiKey(
     | {
         ok?: boolean;
         tgUserId?: string;
+        tgUsername?: string;
+        tgDisplayName?: string;
+        userLabel?: string;
         tier?: TgUserTier;
         authEpoch?: number;
         dailyTotalExceeded?: boolean;
@@ -534,14 +610,29 @@ async function verifyPublicApiKey(
     if (oldestKey) bucket.entries.delete(oldestKey);
   }
   const tier: TgUserTier = data.tier === "sponsor" ? "sponsor" : "user";
+  const tgUsername = String(data.tgUsername || "").trim();
+  const tgDisplayName = String(data.tgDisplayName || "").trim();
+  const userLabel = String(data.userLabel || "").trim() || (tgUsername ? `@${tgUsername}` : `tg:${data.tgUserId}`);
   const dailyTotalExceeded = Boolean(data.dailyTotalExceeded);
   bucket.entries.set(keyHash, {
     tgUserId: data.tgUserId,
+    tgUsername,
+    tgDisplayName,
+    userLabel,
     tier,
     dailyTotalExceeded,
     expiresAt: Date.now() + API_KEY_CACHE_TTL_MS,
   });
-  return { ok: true, tgUserId: data.tgUserId, tier, dailyTotalExceeded, cached: false };
+  return {
+    ok: true,
+    tgUserId: data.tgUserId,
+    tgUsername,
+    tgDisplayName,
+    userLabel,
+    tier,
+    dailyTotalExceeded,
+    cached: false,
+  };
 }
 
 function escapeHtmlBasic(str: string): string {
@@ -1143,6 +1234,9 @@ export async function handleFetch(
 
   let accessOrigin = "";
   let authUserId = "";
+  let authUsername = "";
+  let authDisplayName = "";
+  let authUserLabel = "";
   let authTier: TgUserTier | "" = "";
   let verifiedDailyTotalExceeded = false;
 
@@ -1161,11 +1255,18 @@ export async function handleFetch(
       edgeMeta?.publicLimits?.invalidKeyQps ?? parseEnvPositiveInt(env.PUBLIC_INVALID_KEY_QPS, 5);
     if (isInvalidKeyQpsExceeded(env, meta.clientKey, invalidKeyQps, startedAt)) {
       const elapsedMs = Math.max(0, Date.now() - startedAt);
+      recordEdgeHitInIsolate(env, "status", ctx, {
+        kind: "rate-limited",
+        accessProfile,
+        clientKey: `ip:${meta.clientKey}`,
+      });
       writeHiroAnalytics(env, meta, {
         routeKind: "reject",
         cacheState: "NONE",
         outcome: "rate-limited",
         limitKind: "invalid-key-qps",
+        accessProfile,
+        authTier: "invalid-key",
         status: 429,
         latencyMs: elapsedMs,
       });
@@ -1281,6 +1382,9 @@ export async function handleFetch(
       );
     }
     authUserId = verified.tgUserId;
+    authUsername = verified.tgUsername;
+    authDisplayName = verified.tgDisplayName;
+    authUserLabel = verified.userLabel;
     authTier = verified.tier;
     verifiedDailyTotalExceeded = verified.dailyTotalExceeded;
   } else {
@@ -1436,11 +1540,21 @@ export async function handleFetch(
   const edgeQpsAllowed = await checkAndRecordEdgeQps(env, quotaSubject, edgeQpsLimit, startedAt);
   if (!edgeQpsAllowed) {
     const elapsedMs = Math.max(0, Date.now() - startedAt);
+    recordEdgeHitInIsolate(env, route.kind, ctx, {
+      kind: "rate-limited",
+      region: route.region,
+      keyFormat: route.targetKeyFormat || "",
+      accessProfile,
+      clientKey: quotaSubject,
+    });
     writeHiroAnalytics(env, meta, {
       routeKind: route.kind,
       cacheState: "NONE",
       outcome: "rate-limited",
       limitKind: "edge-qps",
+      accessProfile,
+      authTier: isPublicProfile ? (authTier || "user") : "origin",
+      userLabel: authUserLabel || (authUserId ? `tg:${authUserId}` : ""),
       status: 429,
       latencyMs: elapsedMs,
     });
@@ -1455,13 +1569,17 @@ export async function handleFetch(
         status: 429,
         clientIp: meta.clientIp,
         durationMs: elapsedMs,
-        summary: `429 Edge QPS limit exceeded (${quotaSubject}, ${edgeQpsLimit}/s)`,
+        summary: `429 Edge QPS limit exceeded (${authUserLabel || quotaSubject}, ${edgeQpsLimit}/s)`,
         detail: {
           routeKind: route.kind,
           limitKind: "edge-qps",
           edgeQpsLimit,
           accessProfile,
-          ...(authUserId ? { userId: `tg:${authUserId}`, tier: authTier || undefined } : {}),
+          authKind: isPublicProfile ? "api-key" : "origin",
+          ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId, tier: authTier || undefined } : {}),
+          ...(authUsername ? { tgUsername: authUsername } : {}),
+          ...(authDisplayName ? { tgDisplayName: authDisplayName } : {}),
+          ...(authUserLabel ? { userLabel: authUserLabel } : {}),
           ...meta,
         },
       },
@@ -1488,11 +1606,21 @@ export async function handleFetch(
   if (blockedAtEdge) {
     const retryAfterSec = secondsUntilNextUtcDay(startedAt);
     const elapsedMs = Math.max(0, Date.now() - startedAt);
+    recordEdgeHitInIsolate(env, route.kind, ctx, {
+      kind: "rate-limited",
+      region: route.region,
+      keyFormat: route.targetKeyFormat || "",
+      accessProfile,
+      clientKey: quotaSubject,
+    });
     writeHiroAnalytics(env, meta, {
       routeKind: route.kind,
       cacheState: "NONE",
       outcome: "rate-limited",
       limitKind: "daily-total",
+      accessProfile,
+      authTier: isPublicProfile ? (authTier || "user") : "origin",
+      userLabel: authUserLabel || (authUserId ? `tg:${authUserId}` : ""),
       status: 429,
       latencyMs: elapsedMs,
     });
@@ -1507,13 +1635,17 @@ export async function handleFetch(
         status: 429,
         clientIp: meta.clientIp,
         durationMs: elapsedMs,
-        summary: `429 Daily total request limit exceeded (${quotaSubject})`,
+        summary: `429 Daily total request limit exceeded (${authUserLabel || quotaSubject})`,
         detail: {
           routeKind: route.kind,
           limitKind: "daily-total",
           retryAfterSec,
           accessProfile,
-          ...(authUserId ? { userId: `tg:${authUserId}`, tier: authTier || undefined } : {}),
+          authKind: isPublicProfile ? "api-key" : "origin",
+          ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId, tier: authTier || undefined } : {}),
+          ...(authUsername ? { tgUsername: authUsername } : {}),
+          ...(authDisplayName ? { tgDisplayName: authDisplayName } : {}),
+          ...(authUserLabel ? { userLabel: authUserLabel } : {}),
           ...meta,
         },
       },
@@ -1537,8 +1669,11 @@ export async function handleFetch(
     if (cached) {
       const keyFmt = cached.headers.get("x-relay-key-format");
       recordEdgeHitInIsolate(env, route.kind, ctx, {
+        kind: "edge-hit",
         region: route.region,
         keyFormat: keyFmt || route.targetKeyFormat || "",
+        accessProfile,
+        clientKey: quotaSubject,
       });
       recordEdgeQuotaTotalInIsolate(env, quotaSubject, ctx);
       const bodyText = method === "HEAD" ? null : await cached.text();
@@ -1556,6 +1691,9 @@ export async function handleFetch(
         sourceId: sourceIdOnly,
         region: route.region,
         keyFormat: keyFmt || route.targetKeyFormat || "",
+        accessProfile,
+        authTier: isPublicProfile ? (authTier || "user") : "origin",
+        userLabel: authUserLabel || (authUserId ? `tg:${authUserId}` : ""),
         status: cached.status,
         latencyMs: elapsedMs,
         responseBytes: bodyText ? bodyText.length : 0,
@@ -1587,7 +1725,10 @@ export async function handleFetch(
             routeKind: route.kind,
             accessProfile,
             authKind: isPublicProfile ? "api-key" : "origin",
-            ...(authUserId ? { userId: `tg:${authUserId}`, tier: authTier || undefined } : {}),
+            ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId, tier: authTier || undefined } : {}),
+            ...(authUsername ? { tgUsername: authUsername } : {}),
+            ...(authDisplayName ? { tgDisplayName: authDisplayName } : {}),
+            ...(authUserLabel ? { userLabel: authUserLabel } : {}),
             adamId: adamId || undefined,
             region: route.region || undefined,
             instance: route.instance || undefined,
@@ -1643,6 +1784,7 @@ export async function handleFetch(
       requestMeta: {
         clientIp: meta.clientIp,
         clientKey: meta.clientKey,
+        host: meta.host,
         country: meta.country,
         colo: meta.colo,
         asn: meta.asn,
@@ -1688,6 +1830,9 @@ export async function handleFetch(
     region: route.region,
     keyFormat: keyFmt || route.targetKeyFormat || "",
     limitKind: limitKindHdr,
+    accessProfile,
+    authTier: isPublicProfile ? (authTier || "user") : "origin",
+    userLabel: authUserLabel || (authUserId ? `tg:${authUserId}` : ""),
     status: doResponse.status,
     latencyMs: Math.max(0, Date.now() - startedAt),
     attempts: Number(attemptsHdr) || 0,

@@ -238,6 +238,12 @@ function parseByEndpoint(raw: unknown): Record<string, number> {
   }
 }
 
+export function formatTgUserLabel(user: Pick<TgUserRecord, "tgUserId" | "tgUsername" | "tgDisplayName">): string {
+  if (user.tgUsername) return `@${user.tgUsername}`;
+  if (user.tgDisplayName) return `${user.tgDisplayName} (${user.tgUserId})`;
+  return `tg:${user.tgUserId}`;
+}
+
 export class TgAccessStore {
   private readonly sql: SqlStorageLike | null;
   private readonly memUsers = new Map<string, TgUserRecord>();
@@ -1027,6 +1033,21 @@ export class TgAccessStore {
       return count;
     }
     for (const row of this.sql.exec("SELECT COUNT(*) AS cnt FROM ip_quota_daily WHERE utc_day = ?", day)) {
+      return Number(row.cnt) || 0;
+    }
+    return 0;
+  }
+
+  countActiveTgUsersToday(nowMs = Date.now()): number {
+    const day = utcDayKey(nowMs);
+    if (!this.sql) {
+      let count = 0;
+      for (const k of this.memQuota.keys()) {
+        if (k.endsWith(`|${day}`)) count += 1;
+      }
+      return count;
+    }
+    for (const row of this.sql.exec("SELECT COUNT(*) AS cnt FROM tg_quota_daily WHERE utc_day = ?", day)) {
       return Number(row.cnt) || 0;
     }
     return 0;

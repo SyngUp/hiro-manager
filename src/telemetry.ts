@@ -1,5 +1,5 @@
 import type { WrapperRouteKind } from "./policy.ts";
-import type { SqlStorageLike } from "./types.ts";
+import type { AccessProfile, SqlStorageLike } from "./types.ts";
 
 export type TelemetryRange = "1h" | "24h" | "7d";
 
@@ -23,6 +23,14 @@ export interface EndpointBreakdown {
   m3u8: number;
   lyrics: number;
   status: number;
+  webplayback: number;
+  license: number;
+  classic: number;
+}
+
+export interface ProfileBreakdown {
+  demo: number;
+  public: number;
 }
 
 export interface KeyFormatBreakdown {
@@ -64,6 +72,7 @@ export interface TelemetrySummary {
   p99LatencyMs: number | null;
   uniqueClients: number;
   endpoints: EndpointBreakdown;
+  profiles: ProfileBreakdown;
   keyFormats: KeyFormatBreakdown;
   regions: RegionTrafficStat[];
   series: TelemetryBucketPoint[];
@@ -72,9 +81,12 @@ export interface TelemetrySummary {
 
 export interface EdgeHitBatchItem {
   routeKind: WrapperRouteKind;
+  kind?: "edge-hit" | "rate-limited";
   count: number;
   region?: string;
   keyFormat?: string;
+  accessProfile?: AccessProfile;
+  clientKeys?: string[];
 }
 
 const MINUTE_MS = 60_000;
@@ -105,6 +117,11 @@ type BucketRow = {
   epM3u8: number;
   epLyrics: number;
   epStatus: number;
+  epWebplayback: number;
+  epLicense: number;
+  epClassic: number;
+  profDemo: number;
+  profPublic: number;
   fmtAes: number;
   fmtX86: number;
 };
@@ -141,6 +158,11 @@ function emptyBucket(bucketTs: number): BucketRow {
     epM3u8: 0,
     epLyrics: 0,
     epStatus: 0,
+    epWebplayback: 0,
+    epLicense: 0,
+    epClassic: 0,
+    profDemo: 0,
+    profPublic: 0,
     fmtAes: 0,
     fmtX86: 0,
   };
@@ -158,17 +180,22 @@ function formatBucketLabel(ts: number, range: TelemetryRange): string {
   return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 }
 
-function routeEndpointKey(kind: WrapperRouteKind): "epKey" | "epM3u8" | "epLyrics" | "epStatus" {
+function routeEndpointKey(
+  kind: WrapperRouteKind,
+): "epKey" | "epM3u8" | "epLyrics" | "epStatus" | "epWebplayback" | "epLicense" | "epClassic" {
   switch (kind) {
     case "key":
     case "prefetch-key":
     case "mv-key":
-    case "license":
       return "epKey";
     case "m3u8":
-    case "webplayback":
-    case "classic":
       return "epM3u8";
+    case "webplayback":
+      return "epWebplayback";
+    case "license":
+      return "epLicense";
+    case "classic":
+      return "epClassic";
     case "lyrics":
       return "epLyrics";
     case "status":
@@ -247,6 +274,11 @@ const MIGRATION_BUCKET_COLUMNS = [
   "lat_b7",
   "fmt_aes",
   "fmt_x86",
+  "ep_webplayback",
+  "ep_license",
+  "ep_classic",
+  "prof_demo",
+  "prof_public",
 ] as const;
 
 export class TelemetryStore {
@@ -286,6 +318,11 @@ export class TelemetryStore {
           ep_m3u8 INTEGER NOT NULL DEFAULT 0,
           ep_lyrics INTEGER NOT NULL DEFAULT 0,
           ep_status INTEGER NOT NULL DEFAULT 0,
+          ep_webplayback INTEGER NOT NULL DEFAULT 0,
+          ep_license INTEGER NOT NULL DEFAULT 0,
+          ep_classic INTEGER NOT NULL DEFAULT 0,
+          prof_demo INTEGER NOT NULL DEFAULT 0,
+          prof_public INTEGER NOT NULL DEFAULT 0,
           fmt_aes INTEGER NOT NULL DEFAULT 0,
           fmt_x86 INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (granularity, bucket_ts)
@@ -350,8 +387,10 @@ export class TelemetryStore {
     failover?: boolean;
     latencyMs?: number;
     clientKey?: string;
+    clientKeys?: string[];
     region?: string;
     keyFormat?: string;
+    accessProfile?: AccessProfile;
   }): void {
     const n = Math.max(1, Math.floor(opts.count ?? 1));
     const minTs = Math.floor(opts.nowMs / MINUTE_MS) * MINUTE_MS;
@@ -363,6 +402,7 @@ export class TelemetryStore {
       lat[latencyBucketIndex(latMs)] = 1;
     }
     const fmt = normalizeKeyFormat(opts.keyFormat);
+    const isPublic = opts.accessProfile === "public";
     const delta: Omit<BucketRow, "bucketTs"> = {
       total: n,
       edgeHits: opts.kind === "edge-hit" ? n : 0,
@@ -379,6 +419,11 @@ export class TelemetryStore {
       epM3u8: 0,
       epLyrics: 0,
       epStatus: 0,
+      epWebplayback: 0,
+      epLicense: 0,
+      epClassic: 0,
+      profDemo: isPublic ? 0 : n,
+      profPublic: isPublic ? n : 0,
       fmtAes: fmt === "aes128cbc" ? n : 0,
       fmtX86: fmt === "x86" ? n : 0,
     };
@@ -389,6 +434,11 @@ export class TelemetryStore {
 
     if (opts.clientKey) {
       this.recordClientActivity(hourTs, opts.clientKey);
+    }
+    if (Array.isArray(opts.clientKeys)) {
+      for (const ck of opts.clientKeys) {
+        if (ck) this.recordClientActivity(hourTs, ck);
+      }
     }
     const region = normalizeRegionTag(opts.region);
     if (region) {
@@ -402,10 +452,12 @@ export class TelemetryStore {
       this.recordEvent({
         nowMs,
         routeKind: item.routeKind,
-        kind: "edge-hit",
+        kind: item.kind === "rate-limited" ? "rate-limited" : "edge-hit",
         count: item.count,
         region: item.region,
         keyFormat: item.keyFormat,
+        accessProfile: item.accessProfile,
+        clientKeys: item.clientKeys,
       });
     }
   }
@@ -554,6 +606,11 @@ export class TelemetryStore {
       target.epM3u8 += r.epM3u8;
       target.epLyrics += r.epLyrics;
       target.epStatus += r.epStatus;
+      target.epWebplayback += r.epWebplayback;
+      target.epLicense += r.epLicense;
+      target.epClassic += r.epClassic;
+      target.profDemo += r.profDemo;
+      target.profPublic += r.profPublic;
       target.fmtAes += r.fmtAes;
       target.fmtX86 += r.fmtX86;
     }
@@ -569,7 +626,16 @@ export class TelemetryStore {
     let latencySum = 0;
     let latencyCount = 0;
     const totalHist = emptyHistogram();
-    const endpoints: EndpointBreakdown = { key: 0, m3u8: 0, lyrics: 0, status: 0 };
+    const endpoints: EndpointBreakdown = {
+      key: 0,
+      m3u8: 0,
+      lyrics: 0,
+      status: 0,
+      webplayback: 0,
+      license: 0,
+      classic: 0,
+    };
+    const profiles: ProfileBreakdown = { demo: 0, public: 0 };
     const keyFormats: KeyFormatBreakdown = { aes128cbc: 0, x86: 0 };
 
     const series: TelemetryBucketPoint[] = [];
@@ -591,6 +657,11 @@ export class TelemetryStore {
       endpoints.m3u8 += b.epM3u8;
       endpoints.lyrics += b.epLyrics;
       endpoints.status += b.epStatus;
+      endpoints.webplayback += b.epWebplayback;
+      endpoints.license += b.epLicense;
+      endpoints.classic += b.epClassic;
+      profiles.demo += b.profDemo;
+      profiles.public += b.profPublic;
       keyFormats.aes128cbc += b.fmtAes;
       keyFormats.x86 += b.fmtX86;
 
@@ -657,6 +728,7 @@ export class TelemetryStore {
       p99LatencyMs,
       uniqueClients,
       endpoints,
+      profiles,
       keyFormats,
       regions,
       series,
@@ -802,6 +874,11 @@ export class TelemetryStore {
       cur.epM3u8 += d.epM3u8;
       cur.epLyrics += d.epLyrics;
       cur.epStatus += d.epStatus;
+      cur.epWebplayback += d.epWebplayback;
+      cur.epLicense += d.epLicense;
+      cur.epClassic += d.epClassic;
+      cur.profDemo += d.profDemo;
+      cur.profPublic += d.profPublic;
       cur.fmtAes += d.fmtAes;
       cur.fmtX86 += d.fmtX86;
       return;
@@ -813,8 +890,9 @@ export class TelemetryStore {
           granularity, bucket_ts, total, edge_hits, do_hits, coalesced,
           origin_ok, origin_err, rate_limited, failovers, latency_sum_ms, latency_count,
           lat_b0, lat_b1, lat_b2, lat_b3, lat_b4, lat_b5, lat_b6, lat_b7,
-          ep_key, ep_m3u8, ep_lyrics, ep_status, fmt_aes, fmt_x86
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ep_key, ep_m3u8, ep_lyrics, ep_status, ep_webplayback, ep_license, ep_classic,
+          prof_demo, prof_public, fmt_aes, fmt_x86
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(granularity, bucket_ts) DO UPDATE SET
           total = total + excluded.total,
           edge_hits = edge_hits + excluded.edge_hits,
@@ -838,6 +916,11 @@ export class TelemetryStore {
           ep_m3u8 = ep_m3u8 + excluded.ep_m3u8,
           ep_lyrics = ep_lyrics + excluded.ep_lyrics,
           ep_status = ep_status + excluded.ep_status,
+          ep_webplayback = ep_webplayback + excluded.ep_webplayback,
+          ep_license = ep_license + excluded.ep_license,
+          ep_classic = ep_classic + excluded.ep_classic,
+          prof_demo = prof_demo + excluded.prof_demo,
+          prof_public = prof_public + excluded.prof_public,
           fmt_aes = fmt_aes + excluded.fmt_aes,
           fmt_x86 = fmt_x86 + excluded.fmt_x86`,
         granularity,
@@ -864,6 +947,11 @@ export class TelemetryStore {
         d.epM3u8,
         d.epLyrics,
         d.epStatus,
+        d.epWebplayback,
+        d.epLicense,
+        d.epClassic,
+        d.profDemo,
+        d.profPublic,
         d.fmtAes,
         d.fmtX86,
       );
@@ -887,7 +975,8 @@ export class TelemetryStore {
         `SELECT bucket_ts, total, edge_hits, do_hits, coalesced, origin_ok, origin_err,
                 rate_limited, failovers, latency_sum_ms, latency_count,
                 lat_b0, lat_b1, lat_b2, lat_b3, lat_b4, lat_b5, lat_b6, lat_b7,
-                ep_key, ep_m3u8, ep_lyrics, ep_status, fmt_aes, fmt_x86
+                ep_key, ep_m3u8, ep_lyrics, ep_status, ep_webplayback, ep_license, ep_classic,
+                prof_demo, prof_public, fmt_aes, fmt_x86
          FROM metrics_buckets
          WHERE granularity = ? AND bucket_ts >= ?
          ORDER BY bucket_ts ASC`,
@@ -920,6 +1009,11 @@ export class TelemetryStore {
           epM3u8: Number(r.ep_m3u8) || 0,
           epLyrics: Number(r.ep_lyrics) || 0,
           epStatus: Number(r.ep_status) || 0,
+          epWebplayback: Number(r.ep_webplayback) || 0,
+          epLicense: Number(r.ep_license) || 0,
+          epClassic: Number(r.ep_classic) || 0,
+          profDemo: Number(r.prof_demo) || 0,
+          profPublic: Number(r.prof_public) || 0,
           fmtAes: Number(r.fmt_aes) || 0,
           fmtX86: Number(r.fmt_x86) || 0,
         });
