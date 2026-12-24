@@ -83,6 +83,7 @@ export default defineConfig({
       PUBLIC_API_HOSTS: bindings.text(process.env.PUBLIC_API_HOSTS || ""),
       PUBLIC_API_BASE_URL: bindings.text(process.env.PUBLIC_API_BASE_URL || ""),
       TG_BOT_USERNAME: bindings.text(process.env.TG_BOT_USERNAME || ""),
+      TG_ISSUE_REPO_URL: bindings.text(process.env.TG_ISSUE_REPO_URL || ""),
       PUBLIC_USER_EDGE_QPS: bindings.text(process.env.PUBLIC_USER_EDGE_QPS || "20"),
       PUBLIC_USER_ORIGIN_QPS: bindings.text(process.env.PUBLIC_USER_ORIGIN_QPS || "10"),
       PUBLIC_USER_PER_MINUTE: bindings.text(process.env.PUBLIC_USER_PER_MINUTE || "120"),

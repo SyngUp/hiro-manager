@@ -405,7 +405,7 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 - **独立域名 API Key 与内置 Telegram Bot（双入口模式）**：
   - 单 Worker + 单 DO 可同时服务 **Demo 同源入口**（如 `demo.amdl.dev/wrapper/*`，Origin/同源免 Key + 按 IP 限流）与 **独立公开 API 入口**（通过 `PUBLIC_API_HOSTS=hm.amdl.dev` 启用，强制 `Authorization: Bearer <key>` 或 `https://<key>@hm.amdl.dev` Basic 认证，隐藏 `/admin` 并在 `/` 展示精简 API 指引）。
   - 两个入口在 `/admin` 拥有**完全独立的能力开关**（例如 Demo 仅开 `aes128cbc`、关 `x86` 与 `POST /license`，独立域默认全开），`/status` 缓存按入口隔离，媒体内容缓存全站跨入口共享。
-  - 内置 `POST /_tg/webhook`（支持 `/status`、`/newkey`、`/mykey`、`/revoke`、`/quota`、`/accounts` / `/accounts check`、`/login`、`/code`、`/cancel`、`/logout`）：`/status` 展示在线地区（区分原生全协议区与中继区）与拓展协议能力；私聊 `/login`、`/code` 立即撤回消息，2FA 状态仅存 DO 内存不落盘且可随时 `/cancel` 中止，入池前强制校验有效 Apple Music 订阅与 DSID 唯一性并升级 `sponsor`（默认 `3x` 回源配额）；`/logout` 仅解绑本人账号且保留确定性 Apple 设备槽位，会话/订阅失效自动降回 1x。
+  - 内置 `POST /_tg/webhook`（支持 `/status`、`/newkey`、`/mykey`、`/revoke`、`/quota`、`/accounts` / `/accounts check`、`/login`、`/code`、`/cancel`、`/logout`、`/issue`）：`/status` 展示在线地区（区分原生全协议区与中继区）与拓展协议能力；私聊 `/login`、`/code` 立即撤回消息，2FA 状态仅存 DO 内存不落盘且可随时 `/cancel` 中止，入池前强制校验有效 Apple Music 订阅与 DSID 唯一性并升级 `sponsor`（默认 `3x` 回源配额）；`/logout` 仅解绑本人账号且保留确定性 Apple 设备槽位，会话/订阅失效自动降回 1x；`/issue` 一键生成预填 GitHub 反馈链接并自动脱敏。
 
 ---
 

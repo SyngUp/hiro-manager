@@ -67,6 +67,7 @@ export const DEFAULT_RUNTIME_CONFIG: Readonly<StoredRuntimeConfig> = Object.free
   publicApiHosts: "",
   publicApiBaseUrl: "",
   tgBotUsername: "",
+  tgIssueRepoUrl: "",
   allowedOrigins: "",
   enforceOrigin: null,
   ipEdgeQps: null,
@@ -91,6 +92,23 @@ export const DEFAULT_RUNTIME_CONFIG: Readonly<StoredRuntimeConfig> = Object.free
   cacheEpoch: 1,
   authEpoch: 1,
 });
+
+function normalizeGitHubRepoUrl(raw: string): string {
+  const trimmed = String(raw || "").trim().replace(/\/+$/, "").replace(/\.git$/i, "");
+  if (!trimmed) return "";
+  if (/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(trimmed)) {
+    return `https://github.com/${trimmed}`;
+  }
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "https:" || u.hostname.toLowerCase() !== "github.com") return "";
+    const parts = u.pathname.split("/").filter(Boolean);
+    if (parts.length < 2) return "";
+    return `https://github.com/${parts[0]}/${parts[1]}`;
+  } catch {
+    return "";
+  }
+}
 
 function parseOptionalPosInt(value: unknown): number | null {
   if (value === null || value === undefined || value === "") return null;
@@ -199,6 +217,10 @@ export function sanitizeRuntimeConfig(
     typeof input.tgBotUsername === "string"
       ? input.tgBotUsername.trim().replace(/^@+/, "")
       : (base.tgBotUsername || "");
+  const tgIssueRepoUrl =
+    typeof input.tgIssueRepoUrl === "string"
+      ? normalizeGitHubRepoUrl(input.tgIssueRepoUrl)
+      : normalizeGitHubRepoUrl(base.tgIssueRepoUrl || "");
 
   const stratRaw =
     typeof input.routingStrategy === "string"
@@ -309,6 +331,7 @@ export function sanitizeRuntimeConfig(
     publicApiHosts,
     publicApiBaseUrl,
     tgBotUsername,
+    tgIssueRepoUrl,
     allowedOrigins,
     enforceOrigin,
     ipEdgeQps,
@@ -420,6 +443,10 @@ export function resolveEffectiveConfig(
   const tgBotUsername =
     cfg.tgBotUsername ||
     String(env?.TG_BOT_USERNAME || "").trim().replace(/^@+/, "");
+  const tgIssueRepoUrl =
+    normalizeGitHubRepoUrl(cfg.tgIssueRepoUrl) ||
+    normalizeGitHubRepoUrl(String(env?.TG_ISSUE_REPO_URL || "")) ||
+    "https://github.com/SyngUp/hiro-manager";
 
   return {
     routingStrategy: cfg.routingStrategy,
@@ -457,6 +484,7 @@ export function resolveEffectiveConfig(
     publicApiHosts,
     publicApiBaseUrl,
     tgBotUsername,
+    tgIssueRepoUrl,
     limits: {
       ipEdgeQps: cfg.ipEdgeQps ?? envInt("IP_EDGE_QPS", 20),
       ipOriginQps: cfg.ipOriginQps ?? envInt("IP_ORIGIN_QPS", 10),

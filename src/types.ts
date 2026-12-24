@@ -132,6 +132,7 @@ export interface WorkerEnv {
   TG_BOT_TOKEN?: string;
   TG_WEBHOOK_SECRET?: string;
   TG_BOT_USERNAME?: string;
+  TG_ISSUE_REPO_URL?: string;
   TG_KEY_SECRET?: string;
   PUBLIC_USER_EDGE_QPS?: string;
   PUBLIC_USER_ORIGIN_QPS?: string;
@@ -214,6 +215,7 @@ export interface StoredRuntimeConfig {
   publicApiHosts: string;
   publicApiBaseUrl: string;
   tgBotUsername: string;
+  tgIssueRepoUrl: string;
   allowedOrigins: string;
   enforceOrigin: boolean | null;
   ipEdgeQps: number | null;
@@ -251,6 +253,7 @@ export interface EffectiveConfig {
   publicApiHosts: string;
   publicApiBaseUrl: string;
   tgBotUsername: string;
+  tgIssueRepoUrl: string;
   limits: RateLimitsConfig;
   publicLimits: PublicRateLimitsConfig;
   stored: StoredRuntimeConfig;

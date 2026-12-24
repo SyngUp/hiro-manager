@@ -1221,3 +1221,39 @@ test("TG Bot /status, /accounts (+ check & cooldown), and /cancel 2FA flow", asy
   assert.match(checkFailText, /Current group: <code>user<\/code>/);
   assert.match(checkFailText, /restored to the default 1x group/);
 });
+
+test("TG Bot /issue builds prefilled GitHub issue link with inline button and redacts secrets", async () => {
+  const h = makeHarness({
+    now: () => Date.parse("2026-12-25T00:10:00Z"),
+    envOverrides: {
+      TG_ISSUE_REPO_URL: "https://github.com/AMDL-Web/apple-music-downloader",
+    },
+  });
+
+  // 1. Bare /issue command
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/issue");
+  const bareCall = h.tgCalls.at(-1)!;
+  const bareMarkup = bareCall.body.reply_markup as { inline_keyboard: Array<Array<{ text: string; url: string }>> };
+  assert.equal(bareMarkup.inline_keyboard[0]![0]!.text, "Open GitHub Issue");
+  const bareUrl = new URL(bareMarkup.inline_keyboard[0]![0]!.url);
+  assert.equal(bareUrl.origin, "https://github.com");
+  assert.equal(bareUrl.pathname, "/AMDL-Web/apple-music-downloader/issues/new");
+  assert.equal(bareUrl.searchParams.get("title"), "[hm.amdl.dev] ");
+  assert.match(bareUrl.searchParams.get("body") || "", /Service: `hm\.amdl\.dev`/);
+  assert.match(bareUrl.searchParams.get("body") || "", /2026-12-25T00:10:00Z/);
+  assert.match(bareUrl.searchParams.get("body") || "", /do NOT paste your API key/i);
+
+  // 2. /issue with summary containing accidental API key + email -> redacted before URL
+  await h.sendTgCommand("/newkey");
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/issue 502 error using hm_superSecretKey123456 on alice@example.com");
+  const summaryCall = h.tgCalls.at(-1)!;
+  const summaryMarkup = summaryCall.body.reply_markup as { inline_keyboard: Array<Array<{ text: string; url: string }>> };
+  const summaryUrl = new URL(summaryMarkup.inline_keyboard[0]![0]!.url);
+  const title = summaryUrl.searchParams.get("title") || "";
+  const body = summaryUrl.searchParams.get("body") || "";
+  assert.match(title, /^\[hm\.amdl\.dev\] 502 error using \[redacted-api-key\] on \[redacted-email\]$/);
+  assert.match(body, /Account group: `user`/);
+  assert.doesNotMatch(summaryUrl.toString(), /hm_superSecretKey123456|alice@example\.com/);
+});

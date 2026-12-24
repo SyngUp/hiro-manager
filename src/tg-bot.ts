@@ -26,6 +26,7 @@ export const TG_BOT_COMMANDS: ReadonlyArray<{ command: string; description: stri
   { command: "code", description: "Submit 2FA verification code (auto-deleted)" },
   { command: "cancel", description: "Cancel a pending 2FA login and clear credentials" },
   { command: "logout", description: "Unlink your contributed Apple Music account" },
+  { command: "issue", description: "Open a prefilled GitHub issue to report a bug or question" },
 ]);
 
 export interface TgPoolStatusSnapshot {
@@ -252,12 +253,17 @@ export class TelegramApiClient {
     }
   }
 
-  async sendMessage(chatId: number | string, htmlText: string): Promise<boolean> {
+  async sendMessage(
+    chatId: number | string,
+    htmlText: string,
+    opts?: { replyMarkup?: Record<string, unknown> },
+  ): Promise<boolean> {
     const res = await this.call("sendMessage", {
       chat_id: chatId,
       text: htmlText,
       parse_mode: "HTML",
       disable_web_page_preview: true,
+      ...(opts?.replyMarkup ? { reply_markup: opts.replyMarkup } : {}),
     });
     return res.ok;
   }
@@ -384,6 +390,7 @@ export class TgBotController {
       "/quota — your quota and today's usage",
       "/accounts — view or check your linked Apple Music accounts",
       "/cancel — cancel a pending 2FA login",
+      "/issue [summary] — open a prefilled GitHub issue",
       "/help — this help",
       "",
       "<b>Get more quota</b>",
@@ -491,6 +498,14 @@ export class TgBotController {
     }
     if (parsed.cmd === "cancel") {
       return this.handleCancelCommand({ chatId, tgUserId });
+    }
+    if (parsed.cmd === "issue") {
+      return this.handleIssueCommand({
+        chatId,
+        tgUserId,
+        rawArgs: parsed.rawArgs,
+        eff,
+      });
     }
     if (parsed.cmd === "newkey") {
       return this.handleNewKeyCommand({ chatId, tgUserId, tgUsername, tgDisplayName, eff });
@@ -983,6 +998,79 @@ export class TgBotController {
       `Cancelled pending 2FA login for <code>${escapeHtml(pending.email)}</code> and cleared temporary credentials from memory.`,
     );
     return { ok: true, action: "tg.cancel", invalidateMeta: false };
+  }
+
+  private sanitizeIssueInput(raw: string): string {
+    return String(raw || "")
+      .replace(/\bhm_[A-Za-z0-9_-]{8,}\b/g, "[redacted-api-key]")
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+      .replace(/(https?:\/\/)[^@\s/]+@/gi, "$1[redacted]@")
+      .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[redacted-email]")
+      .trim();
+  }
+
+  private async handleIssueCommand(ctx: {
+    chatId: number;
+    tgUserId: string;
+    rawArgs: string;
+    eff: EffectiveConfig;
+  }): Promise<TgWebhookHandleResult> {
+    const repoUrl = (ctx.eff.tgIssueRepoUrl || "https://github.com/SyngUp/hiro-manager").replace(/\/+$/, "");
+    const host = this.formatPublicHostDisplay(ctx.eff);
+    const user = this.tgStore.getUser(ctx.tgUserId);
+    const tier = user ? this.tgStore.getEffectiveTier(user) : "unregistered";
+    const utcNow = new Date(this.now()).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+    const cleaned = this.sanitizeIssueInput(ctx.rawArgs);
+    const firstLine = cleaned.split(/\r?\n/)[0]?.trim() || "";
+    const summaryTitle =
+      firstLine.length > 96 ? `${firstLine.slice(0, 93)}...` : firstLine;
+    const title = summaryTitle ? `[${host}] ${summaryTitle}` : `[${host}] `;
+
+    const descBlock = cleaned
+      ? cleaned.slice(0, 480)
+      : "<!-- Describe the bug, unexpected behavior, or question here -->";
+
+    const body = [
+      "### Environment",
+      `- Service: \`${host}\``,
+      `- Account group: \`${tier}\``,
+      `- Timestamp (UTC): \`${utcNow}\``,
+      "",
+      "### Description",
+      descBlock,
+      "",
+      "### Details / Steps to Reproduce",
+      "1. Client / endpoint (e.g. `/m3u8`, `/key`, `/license`):",
+      "2. HTTP status / error message (and `X-Relay-Limit-Kind` if 429):",
+      "",
+      "> Please do NOT paste your API key, Apple ID, or password.",
+    ].join("\n");
+
+    const params = new URLSearchParams();
+    params.set("title", title);
+    params.set("body", body);
+    const issueUrl = `${repoUrl}/issues/new?${params.toString()}`;
+    const repoLabel = repoUrl.replace(/^https?:\/\/github\.com\//i, "");
+
+    const text = [
+      "<b>Report an Issue</b>",
+      "",
+      `Tap the button below to open a prefilled GitHub issue on <code>${escapeHtml(repoLabel)}</code>.`,
+      summaryTitle
+        ? `Prefilled title: <code>${escapeHtml(title)}</code>`
+        : "Tip: you can also pass a summary directly, e.g. <code>/issue 429 on /key?region=jp</code>.",
+      "",
+      `<a href="${escapeHtml(issueUrl)}">Open prefilled GitHub issue</a>`,
+      "<i>Please do not include your API key, Apple ID, or password in public issues.</i>",
+    ].join("\n");
+
+    await this.api.sendMessage(ctx.chatId, text, {
+      replyMarkup: {
+        inline_keyboard: [[{ text: "Open GitHub Issue", url: issueUrl }]],
+      },
+    });
+    return { ok: true, action: "tg.issue", invalidateMeta: false };
   }
 
   private async handleLoginCommand(ctx: {
