@@ -12,20 +12,28 @@ import {
   cacheTTLsForKind,
   checkRequestAccess,
   corsHeaders,
+  DEFAULT_PUBLIC_OUTPUT_FLAGS,
+  extractApiKeyFromRequest,
   jsonResponse,
   MAX_LICENSE_BODY_BYTES,
   normalizeClientKey,
   parseWrapperRoute,
+  resolveAccessProfile,
   validateLicenseBody,
   type ParsedWrapperRoute,
   type WrapperRouteKind,
 } from "./policy.ts";
+import { verifyTelegramWebhookSecret } from "./tg-bot.ts";
+import { sha256Hex } from "./tg-store.ts";
 import type {
+  AccessProfile,
   CacheLike,
   DurableObjectNamespaceLike,
   DurableObjectStubLike,
   EdgeMeta,
   ExecutionContextLike,
+  OutputCapabilitiesConfig,
+  TgUserTier,
   WorkerEnv,
 } from "./types.ts";
 
@@ -33,6 +41,8 @@ export { HiroManager };
 
 const DEFAULT_DO_NAME = "hiro-manager";
 const EDGE_META_TTL_MS = 10_000;
+const API_KEY_CACHE_TTL_MS = 30_000;
+const API_KEY_CACHE_MAX = 1_000;
 const EDGE_HIT_FLUSH_INTERVAL_MS = 30_000;
 const EDGE_HIT_FLUSH_THRESHOLD = 20;
 const EDGE_LOG_FLUSH_INTERVAL_MS = 15_000;
@@ -42,6 +52,10 @@ const EDGE_LOG_MAX_BUFFER = 200;
 const edgeMetaByBinding = new WeakMap<DurableObjectNamespaceLike, { value: EdgeMeta; expiresAt: number }>();
 const edgeMetaFlightByBinding = new WeakMap<DurableObjectNamespaceLike, Promise<EdgeMeta | null>>();
 const edgeMetaGenByBinding = new WeakMap<DurableObjectNamespaceLike, number>();
+const apiKeyAuthByBinding = new WeakMap<
+  DurableObjectNamespaceLike,
+  { authEpoch: number; entries: Map<string, { tgUserId: string; tier: TgUserTier; expiresAt: number }> }
+>();
 const edgeHitsByBinding = new WeakMap<
   DurableObjectNamespaceLike,
   {
@@ -304,7 +318,164 @@ function invalidateEdgeMeta(env: WorkerEnv): void {
     edgeMetaGenByBinding.set(ns, (edgeMetaGenByBinding.get(ns) ?? 0) + 1);
     edgeMetaByBinding.delete(ns);
     edgeMetaFlightByBinding.delete(ns);
+    apiKeyAuthByBinding.delete(ns);
   }
+}
+
+async function verifyPublicApiKey(
+  env: WorkerEnv,
+  rawKey: string,
+  authEpoch: number,
+): Promise<
+  | { ok: true; tgUserId: string; tier: TgUserTier; cached: boolean }
+  | { ok: false; status: number; msg: string }
+> {
+  if (!rawKey) return { ok: false, status: 401, msg: "API key required" };
+  const ns = env.HIRO_MANAGER;
+  if (!ns) return { ok: false, status: 503, msg: "HiroManager DO binding missing" };
+
+  const keyHash = await sha256Hex(rawKey);
+  const now = Date.now();
+  let bucket = apiKeyAuthByBinding.get(ns);
+  if (bucket && bucket.authEpoch !== authEpoch) {
+    bucket.entries.clear();
+    bucket.authEpoch = authEpoch;
+  }
+  const hit = bucket?.entries.get(keyHash);
+  if (hit && hit.expiresAt > now) {
+    return { ok: true, tgUserId: hit.tgUserId, tier: hit.tier, cached: true };
+  }
+
+  const stub = getDoStub(env);
+  const res = await stub.fetch("https://hiro-manager.internal/auth/verify", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ apiKey: rawKey }),
+  });
+  const data = (await res.json().catch(() => null)) as
+    | { ok?: boolean; tgUserId?: string; tier?: TgUserTier; authEpoch?: number; msg?: string }
+    | null;
+  if (!res.ok || !data?.ok || !data.tgUserId) {
+    return { ok: false, status: res.status || 401, msg: data?.msg || "Invalid API key" };
+  }
+
+  const verifiedEpoch = typeof data.authEpoch === "number" ? data.authEpoch : authEpoch;
+  if (!bucket || bucket.authEpoch !== verifiedEpoch) {
+    bucket = { authEpoch: verifiedEpoch, entries: new Map() };
+    apiKeyAuthByBinding.set(ns, bucket);
+  }
+  if (bucket.entries.size >= API_KEY_CACHE_MAX) {
+    const oldestKey = bucket.entries.keys().next().value;
+    if (oldestKey) bucket.entries.delete(oldestKey);
+  }
+  const tier: TgUserTier = data.tier === "sponsor" ? "sponsor" : "user";
+  bucket.entries.set(keyHash, {
+    tgUserId: data.tgUserId,
+    tier,
+    expiresAt: Date.now() + API_KEY_CACHE_TTL_MS,
+  });
+  return { ok: true, tgUserId: data.tgUserId, tier, cached: false };
+}
+
+function escapeHtmlBasic(str: string): string {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function buildPublicLandingResponse(
+  request: Request,
+  url: URL,
+  opts: { tgBotUsername: string; publicOutput: OutputCapabilitiesConfig },
+): Response {
+  const method = request.method.toUpperCase();
+  const host = url.host;
+  const botUser = opts.tgBotUsername.replace(/^@+/, "");
+  const botUrl = botUser ? `https://t.me/${botUser}` : "";
+  const endpoints = ["/status", "/m3u8", "/key", "/lyrics"];
+  if (opts.publicOutput.webPlayback !== false) endpoints.push("/webplayback");
+  if (opts.publicOutput.license !== false) endpoints.push("/license");
+  if (opts.publicOutput.classic !== false) endpoints.push("/classic");
+
+  const accept = (request.headers.get("accept") || "").toLowerCase();
+  if (!accept.includes("text/html")) {
+    const payload = {
+      service: "hiro-manager",
+      auth: {
+        required: true,
+        header: "Authorization: Bearer <key>",
+        url: `https://<key>@${host}`,
+        ...(botUrl ? { telegramBot: botUrl } : {}),
+      },
+      endpoints,
+      keyFormats: opts.publicOutput.keyFormats,
+    };
+    return new Response(method === "HEAD" ? null : JSON.stringify(payload, null, 2), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "public, max-age=60",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  }
+
+  const botCta = botUrl
+    ? `<p class="cta"><a href="${escapeHtmlBasic(botUrl)}" target="_blank" rel="noopener noreferrer">Open @${escapeHtmlBasic(botUser)} on Telegram to get an API key</a></p>`
+    : `<p class="muted">Request an API key from the Telegram Authorization Bot to access this endpoint.</p>`;
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Hiro Manager API</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f8fc; --fg: #181a1f; --muted: #5f6573; --code-bg: #e9eef6; --accent: #0b57d0; --border: rgba(15,23,42,.1); }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f131a; --fg: #e8ebf2; --muted: #939cad; --code-bg: #1c2330; --accent: #8ab4f8; --border: rgba(255,255,255,.1); }
+  }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--fg); line-height: 1.6; }
+  main { max-width: 640px; margin: 12vh auto 0; padding: 0 24px 48px; }
+  h1 { font-size: 24px; font-weight: 650; margin: 0 0 8px; letter-spacing: -0.02em; }
+  p { margin: 0 0 16px; }
+  .muted { color: var(--muted); }
+  .cta a { display: inline-block; padding: 10px 18px; border-radius: 999px; background: var(--accent); color: #fff; text-decoration: none; font-weight: 600; font-size: 14px; }
+  @media (prefers-color-scheme: dark) { .cta a { color: #062e6f; } }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 28px 0 8px; }
+  pre { margin: 0 0 12px; padding: 12px 14px; border-radius: 12px; background: var(--code-bg); border: 1px solid var(--border); overflow-x: auto; font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  .eps { display: flex; flex-wrap: wrap; gap: 8px; }
+  .ep { padding: 4px 10px; border-radius: 999px; background: var(--code-bg); border: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+</style>
+</head>
+<body>
+  <main>
+    <h1>Hiro Manager Relay API</h1>
+    <p class="muted">Authenticated Apple Music wrapper endpoint. All API calls require a personal API key.</p>
+    ${botCta}
+    <h2>Authentication</h2>
+    <pre>Authorization: Bearer &lt;key&gt;
+# Or embedded in URL for clients without custom headers:
+https://&lt;key&gt;@${escapeHtmlBasic(host)}/status</pre>
+    <h2>Available Endpoints</h2>
+    <div class="eps">${endpoints.map((ep) => `<span class="ep">${escapeHtmlBasic(ep)}</span>`).join("")}</div>
+  </main>
+</body>
+</html>`;
+
+  return new Response(method === "HEAD" ? null : html, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "public, max-age=60",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "referrer-policy": "no-referrer",
+    },
+  });
 }
 
 async function loadEdgeMeta(env: WorkerEnv, nowMs = Date.now()): Promise<EdgeMeta | null> {
@@ -369,6 +540,7 @@ function buildClientResponse(opts: {
   browserTTL: number;
   cacheState: string;
   extraHeaders?: Record<string, string>;
+  corsOpts?: { allowAuthorization?: boolean; allowAnyOrigin?: boolean };
 }): Response {
   return new Response(opts.bodyText, {
     status: opts.status,
@@ -376,7 +548,7 @@ function buildClientResponse(opts: {
       "content-type": opts.contentType || "application/json; charset=utf-8",
       "cache-control": opts.browserTTL > 0 ? `public, max-age=${opts.browserTTL}` : "no-store",
       "x-relay-cache": opts.cacheState,
-      ...corsHeaders(opts.origin),
+      ...corsHeaders(opts.origin, opts.corsOpts),
       ...(opts.extraHeaders || {}),
     },
   });
@@ -600,7 +772,8 @@ async function handleAdminRoutes(
       doPath === "/admin/cache/purge" ||
       doPath.startsWith("/admin/accounts/") ||
       doPath.startsWith("/admin/sources/") ||
-      doPath.startsWith("/admin/relays/"))
+      doPath.startsWith("/admin/relays/") ||
+      doPath.startsWith("/admin/tg/"))
   ) {
     invalidateEdgeMeta(env);
   }
@@ -644,8 +817,96 @@ export async function handleFetch(
   const innerUrl = basePath ? new URL(`${url.origin}${pathname}${url.search}`) : url;
   const method = request.method.toUpperCase();
 
+  // Telegram Bot Webhook endpoint (authenticated strictly via X-Telegram-Bot-Api-Secret-Token).
+  if (pathname === "/_tg/webhook") {
+    if (method !== "POST") {
+      return jsonResponse(405, { ok: false, msg: "Method not allowed" });
+    }
+    const meta = extractRequestMeta(request, url);
+    const verify = await verifyTelegramWebhookSecret(request, env);
+    if (!verify.ok) {
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "edge",
+          level: "warn",
+          action: "tg.webhook.auth-denied",
+          method,
+          path: pathname,
+          status: verify.status,
+          clientIp: meta.clientIp,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          summary: `${verify.status} ${verify.msg}`,
+          detail: { reason: verify.msg, clientIp: meta.clientIp, ray: meta.ray },
+        },
+        ctx,
+        true,
+      );
+      return jsonResponse(verify.status, { ok: false, msg: verify.msg });
+    }
+    if (!env.HIRO_MANAGER) {
+      return jsonResponse(503, { ok: false, msg: "HiroManager DO binding missing" });
+    }
+    const rawUpdate = await request.text();
+    const stub = getDoStub(env);
+    const doRes = await stub.fetch("https://hiro-manager.internal/tg/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: rawUpdate,
+    });
+    if (doRes.headers.get("x-tg-invalidate-meta") === "1") {
+      invalidateEdgeMeta(env);
+    }
+    const bodyText = await doRes.text();
+    return new Response(bodyText, {
+      status: doRes.status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  }
+
+  const edgeMeta = await loadEdgeMeta(env);
+  const effectiveEnv: WorkerEnv = edgeMeta
+    ? {
+        ...env,
+        ALLOWED_ORIGINS: edgeMeta.allowedOrigins,
+        ENFORCE_ORIGIN: edgeMeta.enforceOrigin ? "true" : "false",
+        PUBLIC_API_HOSTS: edgeMeta.publicApiHosts ?? env.PUBLIC_API_HOSTS,
+        PUBLIC_API_BASE_URL: edgeMeta.publicApiBaseUrl ?? env.PUBLIC_API_BASE_URL,
+        TG_BOT_USERNAME: edgeMeta.tgBotUsername ?? env.TG_BOT_USERNAME,
+      }
+    : env;
+
+  const accessProfile: AccessProfile = resolveAccessProfile(url, effectiveEnv);
+  const isPublicProfile = accessProfile === "public";
+
   if (pathname === "/" && (method === "GET" || method === "HEAD")) {
     const meta = extractRequestMeta(request, url);
+    if (isPublicProfile) {
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "edge",
+          level: "info",
+          action: "public-landing",
+          method,
+          path: meta.requestPath,
+          status: 200,
+          clientIp: meta.clientIp,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          summary: `Served public API landing (${url.host})`,
+          detail: { accessProfile, ...meta },
+        },
+        ctx,
+      );
+      return buildPublicLandingResponse(request, url, {
+        tgBotUsername: String(effectiveEnv.TG_BOT_USERNAME || "").trim(),
+        publicOutput: edgeMeta?.publicOutput ?? DEFAULT_PUBLIC_OUTPUT_FLAGS,
+      });
+    }
     const redirectTarget = `${basePath}/admin${url.search}`;
     recordEdgeLogInIsolate(
       env,
@@ -676,6 +937,9 @@ export async function handleFetch(
   }
 
   if (pathname === "/admin" || pathname.startsWith("/_admin/")) {
+    if (isPublicProfile) {
+      return jsonResponse(404, { code: 404, msg: "Not found" });
+    }
     return handleAdminRoutes(request, env, innerUrl, ctx, basePath);
   }
 
@@ -697,7 +961,7 @@ export async function handleFetch(
         clientIp: meta.clientIp,
         durationMs: Math.max(0, Date.now() - startedAt),
         summary: `Method ${method} not allowed`,
-        detail: { reason: "Method not allowed", ...meta },
+        detail: { reason: "Method not allowed", accessProfile, ...meta },
       },
       ctx,
       true,
@@ -705,61 +969,158 @@ export async function handleFetch(
     return jsonResponse(405, { code: 405, msg: "Method not allowed" });
   }
 
-  const edgeMeta = await loadEdgeMeta(env);
-  const effectiveEnv: WorkerEnv = edgeMeta
-    ? {
-        ...env,
-        ALLOWED_ORIGINS: edgeMeta.allowedOrigins,
-        ENFORCE_ORIGIN: edgeMeta.enforceOrigin ? "true" : "false",
-      }
-    : env;
+  const corsOpts = isPublicProfile
+    ? { allowAuthorization: true, allowAnyOrigin: true }
+    : undefined;
 
-  const access = checkRequestAccess(request, effectiveEnv);
-  if (!access.ok) {
-    const elapsedMs = Math.max(0, Date.now() - startedAt);
-    writeHiroAnalytics(env, meta, {
-      routeKind: "reject",
-      cacheState: "NONE",
-      outcome: "origin-reject",
-      status: access.status,
-      latencyMs: elapsedMs,
-    });
-    recordEdgeLogInIsolate(
-      env,
-      {
-        category: "edge",
-        level: "warn",
-        action: "origin-reject",
-        method,
-        path: meta.requestPath,
-        status: access.status,
-        clientIp: meta.clientIp,
-        durationMs: elapsedMs,
-        summary: `${access.status} ${access.msg}${meta.origin ? ` (${meta.origin})` : ""}`,
-        detail: {
-          reason: access.msg,
-          allowedOrigins: effectiveEnv.ALLOWED_ORIGINS,
-          enforceOrigin: effectiveEnv.ENFORCE_ORIGIN !== "false",
-          ...meta,
+  let accessOrigin = "";
+  let authUserId = "";
+  let authTier: TgUserTier | "" = "";
+
+  if (isPublicProfile) {
+    accessOrigin = (request.headers.get("origin") || "").trim();
+    if (method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "cache-control": "no-store",
+          ...corsHeaders(accessOrigin, corsOpts),
         },
-      },
-      ctx,
-      true,
-    );
-    return jsonResponse(access.status, { code: access.status, msg: access.msg }, access.origin);
+      });
+    }
+    const extracted = extractApiKeyFromRequest(request);
+    if (!extracted.key) {
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      writeHiroAnalytics(env, meta, {
+        routeKind: "reject",
+        cacheState: "NONE",
+        outcome: "auth-reject",
+        status: 401,
+        latencyMs: elapsedMs,
+      });
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "edge",
+          level: "warn",
+          action: "apikey-reject",
+          method,
+          path: meta.requestPath,
+          status: 401,
+          clientIp: meta.clientIp,
+          durationMs: elapsedMs,
+          summary: `401 API key required (${url.host})`,
+          detail: { reason: "API key required", accessProfile, authKind: "api-key", ...meta },
+        },
+        ctx,
+        true,
+      );
+      return jsonResponse(
+        401,
+        { code: 401, msg: "API key required" },
+        accessOrigin,
+        { "www-authenticate": 'Bearer realm="hiro-manager"' },
+        corsOpts,
+      );
+    }
+
+    const authEpoch = edgeMeta?.authEpoch ?? 1;
+    const verified = await verifyPublicApiKey(env, extracted.key, authEpoch);
+    if (!verified.ok) {
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      writeHiroAnalytics(env, meta, {
+        routeKind: "reject",
+        cacheState: "NONE",
+        outcome: "auth-reject",
+        status: verified.status,
+        latencyMs: elapsedMs,
+      });
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "edge",
+          level: "warn",
+          action: "apikey-reject",
+          method,
+          path: meta.requestPath,
+          status: verified.status,
+          clientIp: meta.clientIp,
+          durationMs: elapsedMs,
+          summary: `${verified.status} ${verified.msg}`,
+          detail: {
+            reason: verified.msg,
+            accessProfile,
+            authKind: "api-key",
+            scheme: extracted.scheme,
+            ...meta,
+          },
+        },
+        ctx,
+        true,
+      );
+      return jsonResponse(
+        verified.status,
+        { code: verified.status, msg: verified.msg },
+        accessOrigin,
+        verified.status === 401 ? { "www-authenticate": 'Bearer realm="hiro-manager"' } : {},
+        corsOpts,
+      );
+    }
+    authUserId = verified.tgUserId;
+    authTier = verified.tier;
+  } else {
+    const access = checkRequestAccess(request, effectiveEnv);
+    if (!access.ok) {
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      writeHiroAnalytics(env, meta, {
+        routeKind: "reject",
+        cacheState: "NONE",
+        outcome: "origin-reject",
+        status: access.status,
+        latencyMs: elapsedMs,
+      });
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "edge",
+          level: "warn",
+          action: "origin-reject",
+          method,
+          path: meta.requestPath,
+          status: access.status,
+          clientIp: meta.clientIp,
+          durationMs: elapsedMs,
+          summary: `${access.status} ${access.msg}${meta.origin ? ` (${meta.origin})` : ""}`,
+          detail: {
+            reason: access.msg,
+            accessProfile,
+            authKind: "origin",
+            allowedOrigins: effectiveEnv.ALLOWED_ORIGINS,
+            enforceOrigin: effectiveEnv.ENFORCE_ORIGIN !== "false",
+            ...meta,
+          },
+        },
+        ctx,
+        true,
+      );
+      return jsonResponse(access.status, { code: access.status, msg: access.msg }, access.origin);
+    }
+    accessOrigin = access.origin;
+    if (method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "cache-control": "no-store",
+          ...corsHeaders(accessOrigin),
+        },
+      });
+    }
   }
 
-  if (method === "OPTIONS") {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        "cache-control": "no-store",
-        ...corsHeaders(access.origin),
-      },
-    });
-  }
-
-  const route = parseWrapperRoute(innerUrl, edgeMeta?.output, method);
+  const profileOutput = isPublicProfile
+    ? (edgeMeta?.publicOutput ?? DEFAULT_PUBLIC_OUTPUT_FLAGS)
+    : edgeMeta?.output;
+  const route = parseWrapperRoute(innerUrl, profileOutput, method, accessProfile);
   if (!route.ok) {
     const elapsedMs = Math.max(0, Date.now() - startedAt);
     writeHiroAnalytics(env, meta, {
@@ -781,12 +1142,18 @@ export async function handleFetch(
         clientIp: meta.clientIp,
         durationMs: elapsedMs,
         summary: `${route.status} ${route.msg}`,
-        detail: { reason: route.msg, ...meta },
+        detail: {
+          reason: route.msg,
+          accessProfile,
+          authKind: isPublicProfile ? "api-key" : "origin",
+          ...(authUserId ? { userId: `tg:${authUserId}` } : {}),
+          ...meta,
+        },
       },
       ctx,
       true,
     );
-    return jsonResponse(route.status, { code: route.status, msg: route.msg }, access.origin);
+    return jsonResponse(route.status, { code: route.status, msg: route.msg }, accessOrigin, {}, corsOpts);
   }
 
   let validatedLicense: {
@@ -801,7 +1168,9 @@ export async function handleFetch(
       return jsonResponse(
         413,
         { code: 413, msg: `License request body exceeds ${MAX_LICENSE_BODY_BYTES} bytes` },
-        access.origin,
+        accessOrigin,
+        {},
+        corsOpts,
       );
     }
     const rawBody = await request.text();
@@ -820,12 +1189,17 @@ export async function handleFetch(
           clientIp: meta.clientIp,
           durationMs: elapsedMs,
           summary: `${check.status} ${check.msg}`,
-          detail: { reason: check.msg, ...meta },
+          detail: {
+            reason: check.msg,
+            accessProfile,
+            ...(authUserId ? { userId: `tg:${authUserId}` } : {}),
+            ...meta,
+          },
         },
         ctx,
         true,
       );
-      return jsonResponse(check.status, { code: check.status, msg: check.msg }, access.origin);
+      return jsonResponse(check.status, { code: check.status, msg: check.msg }, accessOrigin, {}, corsOpts);
     }
     validatedLicense = {
       adamId: check.value.adamId,
@@ -890,6 +1264,9 @@ export async function handleFetch(
             .join(" · "),
           detail: {
             routeKind: route.kind,
+            accessProfile,
+            authKind: isPublicProfile ? "api-key" : "origin",
+            ...(authUserId ? { userId: `tg:${authUserId}`, tier: authTier || undefined } : {}),
             adamId: adamId || undefined,
             region: route.region || undefined,
             instance: route.instance || undefined,
@@ -906,16 +1283,17 @@ export async function handleFetch(
         status: cached.status,
         contentType: cached.headers.get("content-type"),
         bodyText,
-        origin: access.origin,
+        origin: accessOrigin,
         browserTTL: route.browserTTL,
         cacheState: "EDGE-HIT",
         extraHeaders,
+        corsOpts,
       });
     }
   }
 
   if (!env.HIRO_MANAGER) {
-    return jsonResponse(503, { code: 503, msg: "HiroManager DO binding missing" }, access.origin);
+    return jsonResponse(503, { code: 503, msg: "HiroManager DO binding missing" }, accessOrigin, {}, corsOpts);
   }
 
   const stub = getDoStub(env);
@@ -930,6 +1308,8 @@ export async function handleFetch(
       region: route.region || "",
       instance: route.instance || "",
       clientKey: meta.clientKey,
+      accessProfile,
+      ...(authUserId ? { authUserId } : {}),
       quotaExempt: route.quotaExempt,
       ...(validatedLicense
         ? {
@@ -1019,10 +1399,11 @@ export async function handleFetch(
     status: doResponse.status,
     contentType,
     bodyText: method === "HEAD" ? null : bodyText,
-    origin: access.origin,
+    origin: accessOrigin,
     browserTTL: edgeTTL > 0 ? Math.min(route.browserTTL, edgeTTL) : 0,
     cacheState,
     extraHeaders,
+    corsOpts,
   });
 }
 
