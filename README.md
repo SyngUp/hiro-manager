@@ -398,6 +398,11 @@ Input sources and output key formats are completely independent:
   - CLI/automation supports `Authorization: Bearer <ADMIN_PASSWORD>`; optional Cloudflare Access via `ALLOW_CF_ACCESS=true`.
   - Strict public API allowlist (`GET` `/status`, `/m3u8`, `/key`, `/lyrics`, `/webplayback`, `/classic`, plus `POST /license` only); `/token` is always blocked (`404`) so native `mediaUserToken`s are never exposed publicly.
 
+- **Standalone API Key Domain & Built-in Telegram Bot (Dual-Profile Mode)**:
+  - A single Worker + DO can serve both the **same-origin Demo profile** (Origin allowlist, per-IP miss quotas) and **standalone API key hosts** (`PUBLIC_API_HOSTS=hm.amdl.dev`, accepting `Authorization: Bearer <key>` and `https://<key>@hm.amdl.dev` Basic auth, hiding `/admin`, and serving a minimal API landing page at `/`).
+  - Both profiles maintain **independent capability switches** in `/admin` (e.g. Demo can disable `x86` and `POST /license` while `hm.amdl.dev` keeps full compatibility), with per-profile `/status` caching and shared cross-profile L1/L2 media caches.
+  - Built-in `POST /_tg/webhook` (`/newkey`, `/mykey`, `/revoke`, `/quota`, `/login`, `/code`, `/logout`): deletes `/login` messages immediately, keeps 2FA passwords in DO memory only, verifies active Apple Music subscriptions & DSID uniqueness before granting `sponsor` (3x miss quotas), preserves deterministic Apple device slots on `/logout`, and auto-downgrades expired accounts.
+
 ---
 
 ## Configuration & Deployment
@@ -417,7 +422,13 @@ Only **one** Worker Secret (`ADMIN_PASSWORD`) is required to deploy; all native 
 | `IP_PER_MINUTE` / `IP_PER_DAY` / `IP_CONCURRENCY` | Text | `60` / `1000` / `4` | Default per-IP origin-miss limits (editable in `/admin`) |
 | `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` | Text | `12` / `600` | Default global origin-miss limits (editable in `/admin`) |
 | `HIRO_MANAGER_WORKER` | Build env | `hiro-manager` | Optional Worker name override in `cloudflare.config.ts` |
-| `HIRO_MANAGER_DOMAIN` | Build env | *(empty)* | Optional custom domain binding in `cloudflare.config.ts` |
+| `HIRO_MANAGER_DOMAIN` | Build env | *(empty)* | Optional comma-separated custom domain bindings in `cloudflare.config.ts` |
+| `HIRO_MANAGER_ENABLE_TG_BOT` | Build env | `false` | Set `true` to bind `TG_BOT_TOKEN` & `TG_WEBHOOK_SECRET` secrets in `cloudflare.config.ts` |
+| `TG_BOT_TOKEN` / `TG_WEBHOOK_SECRET` | Secret | *(required for TG Bot)* | Telegram Bot API token and `X-Telegram-Bot-Api-Secret-Token` webhook secret |
+| `PUBLIC_API_HOSTS` | Text | *(empty / off)* | Comma-separated standalone hosts requiring API keys (e.g. `hm.amdl.dev`); hides `/admin`, serves an API landing page at `/`, and uses an independent capability profile |
+| `PUBLIC_API_BASE_URL` / `TG_BOT_USERNAME` | Text | *(empty)* | Displayed in Telegram Bot help and linked from the public landing page (editable in `/admin`) |
+| `PUBLIC_USER_PER_MINUTE` / `PUBLIC_USER_PER_DAY` / `PUBLIC_USER_LICENSE_PER_DAY` / `PUBLIC_USER_CONCURRENCY` | Text | `60` / `1000` / `300` / `4` | Default (`user`, 1x) cache-miss quotas and daily `/license` cap for standalone API keys |
+| `PUBLIC_SPONSOR_MULTIPLIER` / `PUBLIC_MAX_ACCOUNTS_PER_USER` | Text | `3` / `3` | Quota multiplier (`sponsor`) and linked-account cap after contributing active Apple Music accounts via `/login` |
 | `HIRO_MANAGER_LOGS_R2_BUCKET` | Build env | *(empty / disabled)* | Optional R2 bucket name to enable daily (`00:05 UTC`) & pre-truncation `.ndjson.gz` log backups |
 | `HIRO_MANAGER_LOGS_R2_JURISDICTION` | Build env | *(empty)* | Optional R2 bucket jurisdiction (`eu` / `fedramp`) |
 | `LOG_BACKUP_PREFIX` | Text | `hiro-manager/logs` | Object key prefix inside the optional R2 log backup bucket |

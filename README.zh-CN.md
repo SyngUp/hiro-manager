@@ -398,6 +398,11 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
   - 自动化/CLI 可使用 `Authorization: Bearer <ADMIN_PASSWORD>`，也支持开启 `ALLOW_CF_ACCESS=true` 接入 Cloudflare Access。
   - 公网接口严格白名单（`GET` `/status`、`/m3u8`、`/key`、`/lyrics`、`/webplayback`、`/classic` 及仅限 `/license` 的 `POST`）；`/token` 永久拦截（`404`），杜绝原生 `mediaUserToken` 外泄。
 
+- **独立域名 API Key 与内置 Telegram Bot（双入口模式）**：
+  - 单 Worker + 单 DO 可同时服务 **Demo 同源入口**（如 `demo.amdl.dev/wrapper/*`，Origin/同源免 Key + 按 IP 限流）与 **独立公开 API 入口**（通过 `PUBLIC_API_HOSTS=hm.amdl.dev` 启用，强制 `Authorization: Bearer <key>` 或 `https://<key>@hm.amdl.dev` Basic 认证，隐藏 `/admin` 并在 `/` 展示精简 API 指引）。
+  - 两个入口在 `/admin` 拥有**完全独立的能力开关**（例如 Demo 仅开 `aes128cbc`、关 `x86` 与 `POST /license`，独立域默认全开），`/status` 缓存按入口隔离，媒体内容缓存全站跨入口共享。
+  - 内置 `POST /_tg/webhook`（支持 `/newkey`、`/mykey`、`/revoke`、`/quota`、`/login`、`/code`、`/logout`）：私聊 `/login` 立即撤回密码消息，2FA 状态仅存 DO 内存不落盘，入池前强制校验有效 Apple Music 订阅与 DSID 唯一性并升级 `sponsor`（默认 `3x` 回源配额）；`/logout` 仅解绑本人账号且保留确定性 Apple 设备槽位，会话/订阅失效自动降回 1x。
+
 ---
 
 ## 配置与部署
@@ -417,7 +422,13 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 | `IP_PER_MINUTE` / `IP_PER_DAY` / `IP_CONCURRENCY` | Text | `60` / `1000` / `4` | 单 IP 默认回源限流配额（可在 `/admin` 修改） |
 | `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` | Text | `12` / `600` | 全局默认回源限流配额（可在 `/admin` 修改） |
 | `HIRO_MANAGER_WORKER` | 构建变量 | `hiro-manager` | `cloudflare.config.ts` 中的可选 Worker 名称覆盖 |
-| `HIRO_MANAGER_DOMAIN` | 构建变量 | *（留空）* | `cloudflare.config.ts` 中的可选自定义域名绑定 |
+| `HIRO_MANAGER_DOMAIN` | 构建变量 | *（留空）* | `cloudflare.config.ts` 中的可选自定义域名绑定（支持逗号分隔多域名） |
+| `HIRO_MANAGER_ENABLE_TG_BOT` | 构建变量 | `false` | 设为 `true` 时在 `cloudflare.config.ts` 声明 `TG_BOT_TOKEN` 与 `TG_WEBHOOK_SECRET` Secrets |
+| `TG_BOT_TOKEN` / `TG_WEBHOOK_SECRET` | Secret | *（启用 TG Bot 必填）* | Telegram Bot API Token 与 `X-Telegram-Bot-Api-Secret-Token` Webhook 验签密钥 |
+| `PUBLIC_API_HOSTS` | Text | *（留空 / 关闭）* | 逗号分隔的独立 API Key 鉴权域名（如 `hm.amdl.dev`）；隐藏 `/admin`、根路径返回 API 说明，并与 Demo 入口拥有独立能力开关 |
+| `PUBLIC_API_BASE_URL` / `TG_BOT_USERNAME` | Text | *（留空）* | 用于 TG Bot 帮助文案与独立域首页引导链接（可在 `/admin` 实时编辑） |
+| `PUBLIC_USER_PER_MINUTE` / `PUBLIC_USER_PER_DAY` / `PUBLIC_USER_LICENSE_PER_DAY` / `PUBLIC_USER_CONCURRENCY` | Text | `60` / `1000` / `300` / `4` | 独立域默认组（`user` 1x）缓存未命中配额与 `/license` 专项日上限（可在 `/admin` 实时编辑） |
+| `PUBLIC_SPONSOR_MULTIPLIER` / `PUBLIC_MAX_ACCOUNTS_PER_USER` | Text | `3` / `3` | 通过 TG Bot `/login` 贡献有效 Apple Music 订阅账号后的配额倍率（`sponsor`）与单人绑号上限 |
 | `HIRO_MANAGER_LOGS_R2_BUCKET` | 构建变量 | *（留空 / 关闭）* | 可选 R2 存储桶名称，配置后启用每日（`00:05 UTC`）及截断前 `.ndjson.gz` 自动归档 |
 | `HIRO_MANAGER_LOGS_R2_JURISDICTION` | 构建变量 | *（留空）* | 可选 R2 区域管辖参数（如 `eu`） |
 | `LOG_BACKUP_PREFIX` | Text | `hiro-manager/logs` | 可选 R2 备份桶内的对象键前缀 |

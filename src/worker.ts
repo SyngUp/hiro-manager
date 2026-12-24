@@ -1350,6 +1350,7 @@ export async function handleFetch(
   const attemptsHdr = doResponse.headers.get("x-relay-attempts");
   if (attemptsHdr) extraHeaders["x-relay-attempts"] = attemptsHdr;
   const limitKindHdr = doResponse.headers.get("x-relay-limit-kind") || "";
+  if (limitKindHdr) extraHeaders["x-relay-limit-kind"] = limitKindHdr;
 
   writeHiroAnalytics(env, meta, {
     routeKind: route.kind,

@@ -2,19 +2,23 @@ import { bindings, defineConfig, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/worker.ts" with { type: "cf-worker" };
 
 const name = process.env.HIRO_MANAGER_WORKER || "hiro-manager";
-const domain = process.env.HIRO_MANAGER_DOMAIN || "";
+const domains = (process.env.HIRO_MANAGER_DOMAIN || "")
+  .split(/[,\s]+/)
+  .map((s) => s.trim())
+  .filter(Boolean);
 const routePattern = (process.env.HIRO_MANAGER_ROUTE || "").trim();
 const routeZone = (process.env.HIRO_MANAGER_ROUTE_ZONE || "").trim();
 const logsR2Bucket = (process.env.HIRO_MANAGER_LOGS_R2_BUCKET || "").trim();
 const logsR2Jurisdiction = (process.env.HIRO_MANAGER_LOGS_R2_JURISDICTION || "").trim();
 const analyticsDataset = (process.env.HIRO_MANAGER_ANALYTICS_DATASET || "").trim();
+const enableTgBot = String(process.env.HIRO_MANAGER_ENABLE_TG_BOT || "").trim().toLowerCase() === "true";
 
 export default defineConfig({
   worker: {
     name,
     entrypoint,
     compatibilityDate: "2026-11-04",
-    ...(domain ? { domains: [domain], workersDev: false, previewUrls: false } : {}),
+    ...(domains.length > 0 ? { domains, workersDev: false, previewUrls: false } : {}),
     ...(routePattern
       ? {
           triggers: [
@@ -70,6 +74,21 @@ export default defineConfig({
       IP_CONCURRENCY: bindings.text(process.env.IP_CONCURRENCY || "4"),
       GLOBAL_CONCURRENCY: bindings.text(process.env.GLOBAL_CONCURRENCY || "12"),
       GLOBAL_PER_MINUTE: bindings.text(process.env.GLOBAL_PER_MINUTE || "600"),
+      PUBLIC_API_HOSTS: bindings.text(process.env.PUBLIC_API_HOSTS || ""),
+      PUBLIC_API_BASE_URL: bindings.text(process.env.PUBLIC_API_BASE_URL || ""),
+      TG_BOT_USERNAME: bindings.text(process.env.TG_BOT_USERNAME || ""),
+      PUBLIC_USER_PER_MINUTE: bindings.text(process.env.PUBLIC_USER_PER_MINUTE || "60"),
+      PUBLIC_USER_PER_DAY: bindings.text(process.env.PUBLIC_USER_PER_DAY || "1000"),
+      PUBLIC_USER_LICENSE_PER_DAY: bindings.text(process.env.PUBLIC_USER_LICENSE_PER_DAY || "300"),
+      PUBLIC_USER_CONCURRENCY: bindings.text(process.env.PUBLIC_USER_CONCURRENCY || "4"),
+      PUBLIC_SPONSOR_MULTIPLIER: bindings.text(process.env.PUBLIC_SPONSOR_MULTIPLIER || "3"),
+      PUBLIC_MAX_ACCOUNTS_PER_USER: bindings.text(process.env.PUBLIC_MAX_ACCOUNTS_PER_USER || "3"),
+      ...(enableTgBot
+        ? {
+            TG_BOT_TOKEN: bindings.secret(),
+            TG_WEBHOOK_SECRET: bindings.secret(),
+          }
+        : {}),
     },
     exports: {
       HiroManager: exports.durableObject({ storage: "sqlite" }),

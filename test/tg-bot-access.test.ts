@@ -1,0 +1,807 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { renderAdminHtml } from "../src/admin-ui.ts";
+import { HiroManagerCoordinator } from "../src/manager-do.ts";
+import type { NativeEngineLike, NativeLoginInput, NativeLoginResult, NativeWrapperResponse } from "../src/native-engine.ts";
+import { extractApiKeyFromRequest, parsePublicApiHosts, resolveAccessProfile, type WrapperRouteKind } from "../src/policy.ts";
+import type { CacheLike, DurableObjectNamespaceLike, NativeAccountView, SqlStorageLike, WorkerEnv } from "../src/types.ts";
+import { handleFetch } from "../src/worker.ts";
+
+function makeSql(): SqlStorageLike {
+  const db = new DatabaseSync(":memory:");
+  return {
+    exec(query: string, ...bindings: unknown[]) {
+      const stmt = db.prepare(query);
+      const isRead = /^\s*(SELECT|PRAGMA|WITH)\b/i.test(query);
+      if (isRead) return stmt.all(...(bindings as never[])) as Array<Record<string, unknown>>;
+      stmt.run(...(bindings as never[]));
+      return [];
+    },
+  };
+}
+
+function makeMemoryCache(): CacheLike {
+  const store = new Map<string, Response>();
+  return {
+    async match(req: Request) {
+      const hit = store.get(req.url);
+      return hit ? hit.clone() : undefined;
+    },
+    async put(req: Request, res: Response) {
+      store.set(req.url, res.clone());
+    },
+  };
+}
+
+interface TgCall {
+  method: string;
+  body: Record<string, unknown>;
+}
+
+function makeFakeTelegramFetch(calls: TgCall[]): typeof globalThis.fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const match = /\/bot[^/]+\/([^/?]+)/.exec(url);
+    const method = match ? match[1]! : "unknown";
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    calls.push({ method, body });
+    if (method === "getWebhookInfo") {
+      return new Response(
+        JSON.stringify({ ok: true, result: { url: "https://hm.amdl.dev/_tg/webhook", pending_update_count: 0 } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "getMe") {
+      return new Response(
+        JSON.stringify({ ok: true, result: { id: 999, username: "hiro_auth_bot", first_name: "Hiro Bot" } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ ok: true, result: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof globalThis.fetch;
+}
+
+class MockNativeEngine implements NativeEngineLike {
+  accounts = new Map<string, NativeAccountView>();
+  removeSlotCalls: Array<{ selector: string; guid: string }> = [];
+  failSessionForIds = new Set<string>();
+  execCalls = 0;
+
+  constructor(initial: NativeAccountView[] = []) {
+    for (const a of initial) this.accounts.set(a.id, a);
+  }
+
+  async listAccounts(): Promise<NativeAccountView[]> {
+    return [...this.accounts.values()];
+  }
+
+  async loginAccount(input: NativeLoginInput): Promise<NativeLoginResult> {
+    const email = String(input.email || "").trim().toLowerCase();
+    const pass = String(input.password || "");
+    const code = String(input.twoFactorCode || "").trim();
+
+    if (email === "need2fa@example.com" && !code) {
+      return {
+        ok: false,
+        status: 202,
+        requiresTwoFactor: true,
+        pendingId: "pending-2fa-1",
+        deviceProvisioned: true,
+        msg: "2FA required",
+      };
+    }
+    if (email === "need2fa@example.com" && code !== "123456") {
+      return {
+        ok: false,
+        status: 202,
+        requiresTwoFactor: true,
+        pendingId: "pending-2fa-1",
+        msg: "Wrong 2FA code",
+      };
+    }
+    if (pass === "wrongpass") {
+      return { ok: false, status: 400, msg: "Invalid password" };
+    }
+    const isFree = email.startsWith("free");
+    const dsid =
+      email === "need2fa@example.com"
+        ? "200001"
+        : email === "admin@example.com"
+          ? "100001"
+          : isFree
+            ? "300001"
+            : `4${email.length}001`;
+    const id = `acc-${dsid}`;
+    const view: NativeAccountView = {
+      id,
+      username: email,
+      region: "jp",
+      dsid,
+      storefront: "143462-1,31",
+      isDefault: false,
+      hasAmpToken: true,
+      guid: `guid-${dsid}`,
+      subscription: isFree
+        ? { status: "Disabled", isSubscribed: false, isActive: false }
+        : { status: "Enabled", isSubscribed: true, isActive: true },
+    };
+    this.accounts.set(id, view);
+    return { ok: true, status: 200, account: view };
+  }
+
+  async importAccount() {
+    return { ok: false, status: 400, msg: "not implemented" };
+  }
+  async exportAccount(): Promise<never> {
+    throw new Error("not implemented");
+  }
+  async setDefaultAccount() {
+    return this.listAccounts();
+  }
+  async removeAccount(selector: string): Promise<NativeAccountView[]> {
+    this.accounts.delete(selector);
+    return this.listAccounts();
+  }
+  async checkAccount(selector: string): Promise<{ valid: boolean; subscription: unknown; reason?: string }> {
+    const acc = this.accounts.get(selector);
+    if (!acc) return { valid: false, subscription: null, reason: "Account not found" };
+    if (this.failSessionForIds.has(selector)) {
+      return { valid: false, subscription: { active: false, state: "expired" }, reason: "Session expired" };
+    }
+    return { valid: true, subscription: acc.subscription };
+  }
+  async listDeviceSlots() {
+    return { slots: [] } as never;
+  }
+  async removeDeviceSlot(selector: string, guid: string) {
+    this.removeSlotCalls.push({ selector, guid });
+    return { slots: [] } as never;
+  }
+
+  async executeWrapperRequest(
+    routeKind: WrapperRouteKind,
+    upstreamPath: string,
+    selector?: string,
+  ): Promise<NativeWrapperResponse> {
+    this.execCalls += 1;
+    if (selector && this.failSessionForIds.has(selector)) {
+      return {
+        status: 503,
+        contentType: "application/json; charset=utf-8",
+        bodyText: JSON.stringify({ code: 503, msg: "Session expired, please sign in again" }),
+        keyFormat: "",
+      };
+    }
+    if (routeKind === "key" || routeKind === "prefetch-key") {
+      // Valid 16-byte unpadded base64 key & iv
+      return {
+        status: 200,
+        contentType: "application/json; charset=utf-8",
+        bodyText: JSON.stringify({
+          code: 0,
+          msg: "SUCCESS",
+          data: {
+            arch: "aes128cbc",
+            key: "AAECAwQFBgcICQoLDA0ODw",
+            iv: "8vLy8vLy8vLy8vLy8vLy8g",
+          },
+        }),
+        keyFormat: "aes128cbc",
+      };
+    }
+    if (routeKind === "license") {
+      return {
+        status: 200,
+        contentType: "application/json; charset=utf-8",
+        bodyText: JSON.stringify({
+          code: 0,
+          msg: "SUCCESS",
+          data: { adamId: "1440857781", license: "bGljZW5zZS1ib2R5", renew: 0 },
+        }),
+        keyFormat: "",
+      };
+    }
+    return {
+      status: 200,
+      contentType: "application/json; charset=utf-8",
+      bodyText: JSON.stringify({
+        code: 0,
+        msg: "SUCCESS",
+        data: { adamId: "1720704575", m3u8: `https://aod.itunes.apple.com/${upstreamPath}` },
+      }),
+      keyFormat: "",
+    };
+  }
+}
+
+function makeHarness(opts: {
+  sql?: SqlStorageLike;
+  envOverrides?: Partial<WorkerEnv>;
+  initialAccounts?: NativeAccountView[];
+  now?: () => number;
+} = {}) {
+  const sql = opts.sql ?? makeSql();
+  const tgCalls: TgCall[] = [];
+  const doFetches: string[] = [];
+  const native = new MockNativeEngine(
+    opts.initialAccounts ?? [
+      {
+        id: "acc-100001",
+        username: "admin@example.com",
+        region: "us",
+        dsid: "100001",
+        storefront: "143441-1,31",
+        isDefault: true,
+        hasAmpToken: true,
+        guid: "guid-admin",
+        subscription: { status: "Enabled", isSubscribed: true, isActive: true },
+      },
+    ],
+  );
+
+  const baseEnv: WorkerEnv = {
+    ADMIN_PASSWORD: "super-admin-password",
+    ALLOWED_ORIGINS: "https://demo.amdl.dev",
+    ENFORCE_ORIGIN: "true",
+    PUBLIC_API_HOSTS: "hm.amdl.dev",
+    PUBLIC_API_BASE_URL: "https://hm.amdl.dev",
+    TG_BOT_TOKEN: "123456:TEST_BOT_TOKEN",
+    TG_WEBHOOK_SECRET: "tg-secret-token-xyz",
+    TG_BOT_USERNAME: "hiro_auth_bot",
+    PUBLIC_USER_PER_DAY: "3",
+    PUBLIC_USER_LICENSE_PER_DAY: "2",
+    PUBLIC_USER_PER_MINUTE: "20",
+    PUBLIC_USER_CONCURRENCY: "2",
+    PUBLIC_SPONSOR_MULTIPLIER: "3",
+    ...opts.envOverrides,
+  };
+
+  const coord = new HiroManagerCoordinator(baseEnv, {
+    sql,
+    nativeEngine: native,
+    fetchImpl: makeFakeTelegramFetch(tgCalls),
+    now: opts.now,
+  });
+
+  const ns: DurableObjectNamespaceLike = {
+    idFromName(name: string) {
+      return name;
+    },
+    get() {
+      return {
+        fetch(input: RequestInfo | URL, init?: RequestInit) {
+          const req = input instanceof Request ? input : new Request(String(input), init);
+          doFetches.push(new URL(req.url).pathname);
+          return coord.handle(req);
+        },
+      };
+    },
+  };
+  const env: WorkerEnv = { ...baseEnv, HIRO_MANAGER: ns };
+  const cache = makeMemoryCache();
+
+  async function sendTgCommand(
+    text: string,
+    user: { id: number; username?: string; first_name?: string } = { id: 42, username: "alice", first_name: "Alice" },
+    chatType: "private" | "group" = "private",
+    secret = baseEnv.TG_WEBHOOK_SECRET || "",
+  ): Promise<Response> {
+    const req = new Request("https://hm.amdl.dev/_tg/webhook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(secret ? { "x-telegram-bot-api-secret-token": secret } : {}),
+      },
+      body: JSON.stringify({
+        update_id: tgCalls.length + 1,
+        message: {
+          message_id: 100 + tgCalls.length,
+          from: user,
+          chat: { id: chatType === "private" ? user.id : -99999, type: chatType },
+          text,
+        },
+      }),
+    });
+    return handleFetch(req, env, null, { cache });
+  }
+
+  return { sql, coord, native, env, cache, tgCalls, doFetches, sendTgCommand };
+}
+
+test("policy helpers parse public API hosts and extract Bearer/Basic API keys", () => {
+  const hosts = parsePublicApiHosts("HM.AMDL.DEV, https://api.example.com/foo");
+  assert.equal(hosts.has("hm.amdl.dev"), true);
+  assert.equal(hosts.has("api.example.com"), true);
+
+  const env: Partial<WorkerEnv> = { PUBLIC_API_HOSTS: "hm.amdl.dev" };
+  assert.equal(resolveAccessProfile(new URL("https://hm.amdl.dev/status"), env), "public");
+  assert.equal(resolveAccessProfile(new URL("https://demo.amdl.dev/wrapper/status"), env), "demo");
+
+  const bearerReq = new Request("https://hm.amdl.dev/status", {
+    headers: { authorization: "Bearer hm_secret_123" },
+  });
+  assert.deepEqual(extractApiKeyFromRequest(bearerReq), { key: "hm_secret_123", scheme: "bearer" });
+
+  // Matches HTTP Basic emitted by clients for https://<key>@hm.amdl.dev
+  const basicReq = new Request("https://hm.amdl.dev/status", {
+    headers: { authorization: `Basic ${btoa("hm_basic_456:")}` },
+  });
+  assert.deepEqual(extractApiKeyFromRequest(basicReq), { key: "hm_basic_456", scheme: "basic" });
+});
+
+test("dual-profile access enforces independent capabilities, hides /admin on public host, and shares L2 media cache", async () => {
+  const { env, cache, native, sendTgCommand, tgCalls } = makeHarness();
+
+  // Configure Demo profile: disable x86 and POST /license; keep Public profile full-featured
+  const cfgRes = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/config", {
+      method: "PUT",
+      headers: {
+        authorization: "Bearer super-admin-password",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        outputAes128Cbc: true,
+        outputX86Whitebox: false,
+        enableLicense: false,
+        publicOutputAes128Cbc: true,
+        publicOutputX86Whitebox: true,
+        publicDefaultKeyFormat: "x86",
+        publicEnableLicense: true,
+      }),
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(cfgRes.status, 200);
+
+  // Public host landing page returns API guide (HTML & JSON) and hides /admin
+  const landingHtml = await handleFetch(
+    new Request("https://hm.amdl.dev/", { headers: { accept: "text/html" } }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(landingHtml.status, 200);
+  const htmlBody = await landingHtml.text();
+  assert.match(htmlBody, /t\.me\/hiro_auth_bot/);
+  assert.doesNotMatch(htmlBody, /\/admin/);
+
+  const landingJson = await handleFetch(
+    new Request("https://hm.amdl.dev/", { headers: { accept: "application/json" } }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(landingJson.status, 200);
+  const landingData = (await landingJson.json()) as { auth: { telegramBot: string }; endpoints: string[] };
+  assert.equal(landingData.auth.telegramBot, "https://t.me/hiro_auth_bot");
+  assert.ok(landingData.endpoints.includes("/license"));
+
+  const hiddenAdmin = await handleFetch(new Request("https://hm.amdl.dev/admin"), env, null, { cache });
+  assert.equal(hiddenAdmin.status, 404);
+  const hiddenAdminApi = await handleFetch(
+    new Request("https://hm.amdl.dev/_admin/overview", {
+      headers: { authorization: "Bearer super-admin-password" },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(hiddenAdminApi.status, 404);
+
+  // Demo host still redirects / to /admin
+  const demoRoot = await handleFetch(new Request("https://demo.amdl.dev/"), env, null, { cache });
+  assert.equal(demoRoot.status, 302);
+  assert.equal(demoRoot.headers.get("location"), "/admin");
+
+  // Public CORS preflight allows Authorization header
+  const preflight = await handleFetch(
+    new Request("https://hm.amdl.dev/key", {
+      method: "OPTIONS",
+      headers: { origin: "chrome-extension://abcdef" },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(preflight.status, 204);
+  assert.match(preflight.headers.get("access-control-allow-headers") || "", /Authorization/i);
+
+  // Missing API key on hm.amdl.dev returns 401
+  const noKeyRes = await handleFetch(new Request("https://hm.amdl.dev/status"), env, null, { cache });
+  assert.equal(noKeyRes.status, 401);
+
+  // Create TG user API key via /newkey
+  const newKeyRes = await sendTgCommand("/newkey");
+  assert.equal(newKeyRes.status, 200);
+  const replyText = String(tgCalls.find((c) => c.method === "sendMessage")?.body.text || "");
+  const keyMatch = /hm_[A-Za-z0-9_-]+/.exec(replyText);
+  assert.ok(keyMatch, "expected /newkey to return hm_ API key");
+  const apiKey = keyMatch[0]!;
+
+  // Demo /status shows license=false & keyFormats=["aes128cbc"]
+  const demoStatus = await handleFetch(
+    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev" } }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(demoStatus.status, 200);
+  const demoStatusJson = (await demoStatus.json()) as { data: { capabilities: { license: boolean; keyFormats: string[] } } };
+  assert.equal(demoStatusJson.data.capabilities.license, false);
+  assert.deepEqual(demoStatusJson.data.capabilities.keyFormats, ["aes128cbc"]);
+
+  // Public /status (via Basic auth URL style) has isolated cache & shows license=true + x86
+  const pubStatus = await handleFetch(
+    new Request("https://hm.amdl.dev/status", {
+      headers: { authorization: `Basic ${btoa(`${apiKey}:`)}` },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(pubStatus.status, 200);
+  const pubStatusJson = (await pubStatus.json()) as { data: { capabilities: { license: boolean; keyFormats: string[] } } };
+  assert.equal(pubStatusJson.data.capabilities.license, true);
+  assert.deepEqual(pubStatusJson.data.capabilities.keyFormats, ["aes128cbc", "x86"]);
+
+  // Demo rejects x86 key format (400) and POST /license (404)
+  const demoX86 = await handleFetch(
+    new Request("https://demo.amdl.dev/key?adamId=1001&uri=skd://itunes.apple.com/P1/s1/e1&format=x86", {
+      headers: { origin: "https://demo.amdl.dev" },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(demoX86.status, 400);
+
+  const demoLic = await handleFetch(
+    new Request("https://demo.amdl.dev/license", {
+      method: "POST",
+      headers: { origin: "https://demo.amdl.dev", "content-type": "application/json" },
+      body: JSON.stringify({
+        adamId: "1440857781",
+        challenge: Buffer.from("challenge-1").toString("base64"),
+        uri: "data:text/plain;base64,AAAA",
+      }),
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(demoLic.status, 404);
+
+  // Demo fetches /key (aes128cbc) -> origin miss (execCalls=1), populates shared L2 cache
+  const demoKey = await handleFetch(
+    new Request("https://demo.amdl.dev/key?adamId=1001&uri=skd://itunes.apple.com/P1/s1/e1", {
+      headers: { origin: "https://demo.amdl.dev" },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(demoKey.status, 200);
+  assert.equal(native.execCalls, 1);
+
+  // Public fetches same /key with default x86 -> hits shared L2 cache (DO-HIT), synthesizes x86, zero extra origin call, zero daily quota spent!
+  const pubKey = await handleFetch(
+    new Request("https://hm.amdl.dev/key?adamId=1001&uri=skd://itunes.apple.com/P1/s1/e1", {
+      headers: { authorization: `Bearer ${apiKey}` },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(pubKey.status, 200);
+  assert.equal(pubKey.headers.get("x-relay-cache"), "DO-HIT");
+  assert.equal(pubKey.headers.get("x-relay-key-format"), "x86");
+  assert.equal(native.execCalls, 1);
+
+  // Public POST /license works
+  const pubLic = await handleFetch(
+    new Request("https://hm.amdl.dev/license", {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        adamId: "1440857781",
+        challenge: Buffer.from("challenge-2").toString("base64"),
+        uri: "data:text/plain;base64,AAAA",
+      }),
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(pubLic.status, 200);
+});
+
+test("L1 cache hits verify API key in isolate without hitting DO, and /revoke immediately invalidates", async () => {
+  const { env, cache, doFetches, sendTgCommand, tgCalls } = makeHarness();
+
+  await sendTgCommand("/newkey");
+  const keyMatch = /hm_[A-Za-z0-9_-]+/.exec(String(tgCalls.at(-1)?.body.text || ""));
+  assert.ok(keyMatch);
+  const oldKey = keyMatch[0]!;
+
+  // First call misses L1, verifies key in DO and caches L1 response + isolate key entry
+  const r1 = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=1720704575", {
+      headers: { authorization: `Bearer ${oldKey}` },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-relay-cache"), "MISS");
+
+  // Second call hits L1 cache AND isolate key cache -> ZERO DO calls!
+  doFetches.length = 0;
+  const r2 = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=1720704575", {
+      headers: { authorization: `Bearer ${oldKey}` },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("x-relay-cache"), "EDGE-HIT");
+  assert.equal(doFetches.length, 0);
+
+  // Rotate key via /revoke -> old key immediately rejected even on L1 cached route
+  await sendTgCommand("/revoke");
+  const newKeyMatch = /hm_[A-Za-z0-9_-]+/.exec(String(tgCalls.at(-1)?.body.text || ""));
+  assert.ok(newKeyMatch);
+  const newKey = newKeyMatch[0]!;
+  assert.notEqual(newKey, oldKey);
+
+  const r3 = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=1720704575", {
+      headers: { authorization: `Bearer ${oldKey}` },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(r3.status, 401);
+
+  const r4 = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=1720704575", {
+      headers: { authorization: `Bearer ${newKey}` },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(r4.status, 200);
+  assert.equal(r4.headers.get("x-relay-cache"), "EDGE-HIT");
+});
+
+test("TG Bot webhook enforces secret, deletes /login passwords, completes 2FA + subscription check, upgrades 3x, and handles /logout & invalidation", async () => {
+  const { env, cache, coord, native, tgCalls, sendTgCommand } = makeHarness();
+
+  // Bad webhook secret rejected with 401
+  const badSecret = await sendTgCommand("/start", undefined, "private", "wrong-secret");
+  assert.equal(badSecret.status, 401);
+
+  // Group chat /login is deleted immediately and rejected
+  tgCalls.length = 0;
+  const grpRes = await sendTgCommand("/login need2fa@example.com secretPass", undefined, "group");
+  assert.equal(grpRes.status, 200);
+  assert.equal(tgCalls[0]?.method, "deleteMessage");
+  assert.match(String(tgCalls[1]?.body.text || ""), /private chat/i);
+
+  // Free (unsubscribed) Apple ID is rejected and removed from pool (anti-abuse)
+  tgCalls.length = 0;
+  await sendTgCommand("/login freeuser@example.com mySecretPwd!");
+  assert.equal(tgCalls[0]?.method, "deleteMessage");
+  assert.match(String(tgCalls.at(-1)?.body.text || ""), /not added|subscription/i);
+  assert.equal(native.accounts.has("acc-300001"), false);
+  assert.equal(coord.tgStore.countActiveUserAccounts("42"), 0);
+
+  // Admin-owned Apple ID cannot be claimed or deleted by a TG user
+  tgCalls.length = 0;
+  await sendTgCommand("/login admin@example.com anyPassword");
+  assert.match(String(tgCalls.at(-1)?.body.text || ""), /already managed/i);
+  assert.equal(native.accounts.has("acc-100001"), true);
+
+  // Valid 2FA flow: /login -> deleteMessage -> 2FA prompt -> /code 123456 -> sponsor (3x)
+  tgCalls.length = 0;
+  await sendTgCommand("/login need2fa@example.com myTopSecretPass");
+  assert.equal(tgCalls[0]?.method, "deleteMessage");
+  assert.match(String(tgCalls.at(-1)?.body.text || ""), /two-factor/i);
+
+  await sendTgCommand("/code 123456");
+  assert.match(String(tgCalls.at(-1)?.body.text || ""), /sponsor/i);
+  assert.equal(native.accounts.has("acc-200001"), true);
+  assert.equal(coord.tgStore.getEffectiveTier(coord.tgStore.getUser("42")!), "sponsor");
+
+  // Second TG user cannot claim the same DSID
+  tgCalls.length = 0;
+  await sendTgCommand(
+    "/login need2fa@example.com anotherPass",
+    { id: 99, username: "bob", first_name: "Bob" },
+  );
+  await sendTgCommand("/code 123456", { id: 99, username: "bob", first_name: "Bob" });
+  assert.match(String(tgCalls.at(-1)?.body.text || ""), /already linked to another user/i);
+  assert.equal(coord.tgStore.countActiveUserAccounts("99"), 0);
+  // Original owner's account must remain intact!
+  assert.equal(native.accounts.has("acc-200001"), true);
+
+  // Check /quota displays sponsor 3x limits (3 * 3 = 9 misses/day, 2 * 3 = 6 license/day)
+  tgCalls.length = 0;
+  await sendTgCommand("/quota");
+  const quotaMsg = String(tgCalls.at(-1)?.body.text || "");
+  assert.match(quotaMsg, /sponsor/i);
+  assert.match(quotaMsg, /\/ 9/);
+  assert.match(quotaMsg, /\/license: <b>0<\/b> \/ 6/);
+
+  // Verify daily quota enforcement: base user Bob (3/day, 2 license/day) hits 429 on 3rd license
+  const bobKey = await coord.tgStore.getDecryptedKey("99", "super-admin-password");
+  assert.ok(bobKey);
+  const licReq = () =>
+    new Request("https://hm.amdl.dev/license", {
+      method: "POST",
+      headers: { authorization: `Bearer ${bobKey}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        adamId: "1440857781",
+        challenge: Buffer.from("chal").toString("base64"),
+        uri: "data:text/plain;base64,AAAA",
+      }),
+    });
+  assert.equal((await handleFetch(licReq(), env, null, { cache })).status, 200);
+  assert.equal((await handleFetch(licReq(), env, null, { cache })).status, 200);
+  const lic3 = await handleFetch(licReq(), env, null, { cache });
+  assert.equal(lic3.status, 429);
+  assert.equal(lic3.headers.get("x-relay-limit-kind"), "user-license-per-day");
+
+  // Bob's 3rd cache-miss (/m3u8) succeeds (total 3/3), 4th hits user-per-day 429
+  const m1 = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=9001", { headers: { authorization: `Bearer ${bobKey}` } }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(m1.status, 200);
+  const m2 = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=9002", { headers: { authorization: `Bearer ${bobKey}` } }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(m2.status, 429);
+  assert.equal(m2.headers.get("x-relay-limit-kind"), "user-per-day");
+
+  // Runtime session expiration auto-downgrades Alice's account to invalid -> restores 1x + notifies TG
+  native.failSessionForIds.add("acc-200001");
+  tgCalls.length = 0;
+  const aliceKey = await coord.tgStore.getDecryptedKey("42", "super-admin-password");
+  assert.ok(aliceKey);
+  await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=9111&instance=acc-200001", {
+      headers: { authorization: `Bearer ${aliceKey}` },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  // Wait microtask for background notification
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(coord.tgStore.getEffectiveTier(coord.tgStore.getUser("42")!), "user");
+  assert.ok(tgCalls.some((c) => c.method === "sendMessage" && /inactive|restored to the default 1x/i.test(String(c.body.text || ""))));
+
+  // /logout unlinks Alice's account without removing Apple device slot, and cannot touch admin account
+  tgCalls.length = 0;
+  await sendTgCommand("/logout admin@example.com");
+  assert.match(String(tgCalls.at(-1)?.body.text || ""), /No linked account matching/i);
+  assert.equal(native.accounts.has("acc-100001"), true);
+
+  await sendTgCommand("/logout");
+  assert.equal(native.accounts.has("acc-200001"), false);
+  assert.equal(native.removeSlotCalls.length, 0);
+  assert.equal(coord.tgStore.listUserAccounts("42").length, 0);
+
+  // Ensure plaintext passwords and API keys never leaked into event logs
+  const logs = coord.eventLogs.query({ hours: 144, limit: 200 });
+  const serializedLogs = JSON.stringify(logs.items);
+  assert.equal(serializedLogs.includes("myTopSecretPass"), false);
+  assert.equal(serializedLogs.includes("mySecretPwd!"), false);
+  assert.equal(serializedLogs.includes(aliceKey), false);
+  assert.equal(serializedLogs.includes(bobKey), false);
+});
+
+test("admin TG user & webhook APIs work end-to-end and admin UI renders Users tab cleanly", async () => {
+  const { env, cache, sendTgCommand, tgCalls } = makeHarness();
+  await sendTgCommand("/newkey");
+  const keyMatch = /hm_[A-Za-z0-9_-]+/.exec(String(tgCalls.at(-1)?.body.text || ""));
+  assert.ok(keyMatch);
+  const apiKey = keyMatch[0]!;
+
+  // List TG users via admin API
+  const listRes = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/tg/users", {
+      headers: { authorization: "Bearer super-admin-password" },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(listRes.status, 200);
+  const listData = (await listRes.json()) as { users: Array<{ tgUserId: string; effectiveTier: string }> };
+  assert.equal(listData.users.length, 1);
+  assert.equal(listData.users[0]?.tgUserId, "42");
+  assert.equal(listData.users[0]?.effectiveTier, "user");
+
+  // Admin upgrades user to sponsor override, then bans user -> API immediately returns 403
+  const tierRes = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/tg/users/update", {
+      method: "POST",
+      headers: { authorization: "Bearer super-admin-password", "content-type": "application/json" },
+      body: JSON.stringify({ tgUserId: "42", action: "tier", tierOverride: "sponsor" }),
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(tierRes.status, 200);
+  const tierData = (await tierRes.json()) as { users: Array<{ effectiveTier: string }> };
+  assert.equal(tierData.users[0]?.effectiveTier, "sponsor");
+
+  const banRes = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/tg/users/update", {
+      method: "POST",
+      headers: { authorization: "Bearer super-admin-password", "content-type": "application/json" },
+      body: JSON.stringify({ tgUserId: "42", action: "ban", reason: "Abuse" }),
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(banRes.status, 200);
+
+  const bannedCall = await handleFetch(
+    new Request("https://hm.amdl.dev/status", {
+      headers: { authorization: `Bearer ${apiKey}` },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(bannedCall.status, 403);
+
+  // Admin webhook info & set
+  const whGet = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/tg/webhook", {
+      headers: { authorization: "Bearer super-admin-password" },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(whGet.status, 200);
+  const whSet = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/tg/webhook/set", {
+      method: "POST",
+      headers: { authorization: "Bearer super-admin-password", "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://hm.amdl.dev/_tg/webhook" }),
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(whSet.status, 200);
+
+  // Admin HTML includes Users tab & dual-profile switcher
+  const html = renderAdminHtml({ adminEnabled: true, authenticated: true, origin: "https://demo.amdl.dev" });
+  assert.match(html, /data-tab="users"/);
+  assert.match(html, /id="capProfileSeg"/);
+  assert.match(html, /id="tgWebhookUrl"/);
+});
