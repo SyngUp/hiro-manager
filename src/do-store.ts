@@ -3,14 +3,49 @@ import { parseBridgeUrl } from "./policy.ts";
 import type {
   EffectiveConfig,
   KeyFormat,
+  LimitScaleMode,
   OutputCapabilitiesConfig,
   RelaySourceRecord,
   RoutingStrategy,
+  SourceKind,
   SourceRateLimit,
   SqlStorageLike,
   StoredRuntimeConfig,
   WorkerEnv,
 } from "./types.ts";
+
+export interface SourceScalingSample {
+  kind: SourceKind;
+  enabled: boolean;
+  limits?: SourceRateLimit;
+}
+
+export interface AutoGlobalLimits {
+  globalConcurrency: number;
+  globalPerMinute: number;
+  enabledSourceCount: number;
+}
+
+export function computeAutoGlobalLimits(sources: ReadonlyArray<SourceScalingSample> = []): AutoGlobalLimits {
+  let concSum = 0;
+  let rpmSum = 0;
+  let enabledSourceCount = 0;
+  for (const s of sources) {
+    if (!s.enabled) continue;
+    enabledSourceCount += 1;
+    const baseConc = s.kind === "native" ? 4 : 2;
+    const baseRpm = s.kind === "native" ? 180 : 90;
+    const srcConc = s.limits?.maxConcurrency;
+    const srcRpm = s.limits?.maxPerMinute;
+    concSum += srcConc !== null && srcConc !== undefined && srcConc > 0 ? Math.min(baseConc, srcConc) : baseConc;
+    rpmSum += srcRpm !== null && srcRpm !== undefined && srcRpm > 0 ? Math.min(baseRpm, srcRpm) : baseRpm;
+  }
+  return {
+    globalConcurrency: Math.max(8, Math.min(48, concSum)),
+    globalPerMinute: Math.max(300, Math.min(2400, rpmSum)),
+    enabledSourceCount,
+  };
+}
 
 export const DEFAULT_RUNTIME_CONFIG: Readonly<StoredRuntimeConfig> = Object.freeze({
   routingStrategy: "round-robin",
@@ -34,16 +69,24 @@ export const DEFAULT_RUNTIME_CONFIG: Readonly<StoredRuntimeConfig> = Object.free
   tgBotUsername: "",
   allowedOrigins: "",
   enforceOrigin: null,
+  ipEdgeQps: null,
+  ipOriginQps: null,
   ipPerMinute: null,
   ipPerDay: null,
+  ipTotalPerDay: null,
   ipConcurrency: null,
   globalConcurrency: null,
   globalPerMinute: null,
+  publicUserEdgeQps: null,
+  publicUserOriginQps: null,
   publicUserPerMinute: null,
   publicUserPerDay: null,
   publicUserLicensePerDay: null,
+  publicUserTotalPerDay: null,
   publicUserConcurrency: null,
+  publicInvalidKeyQps: null,
   publicSponsorMultiplier: null,
+  publicSponsorRateMultiplier: null,
   publicMaxAccountsPerUser: null,
   cacheEpoch: 1,
   authEpoch: 1,
@@ -173,10 +216,16 @@ export function sanitizeRuntimeConfig(
   const enforceOrigin =
     "enforceOrigin" in input ? parseOptionalBool(input.enforceOrigin) : (base.enforceOrigin ?? null);
 
+  const ipEdgeQps =
+    "ipEdgeQps" in input ? parseOptionalPosInt(input.ipEdgeQps) : (base.ipEdgeQps ?? null);
+  const ipOriginQps =
+    "ipOriginQps" in input ? parseOptionalPosInt(input.ipOriginQps) : (base.ipOriginQps ?? null);
   const ipPerMinute =
     "ipPerMinute" in input ? parseOptionalPosInt(input.ipPerMinute) : (base.ipPerMinute ?? null);
   const ipPerDay =
     "ipPerDay" in input ? parseOptionalPosInt(input.ipPerDay) : (base.ipPerDay ?? null);
+  const ipTotalPerDay =
+    "ipTotalPerDay" in input ? parseOptionalPosInt(input.ipTotalPerDay) : (base.ipTotalPerDay ?? null);
   const ipConcurrency =
     "ipConcurrency" in input ? parseOptionalPosInt(input.ipConcurrency) : (base.ipConcurrency ?? null);
   const globalConcurrency =
@@ -184,6 +233,14 @@ export function sanitizeRuntimeConfig(
   const globalPerMinute =
     "globalPerMinute" in input ? parseOptionalPosInt(input.globalPerMinute) : (base.globalPerMinute ?? null);
 
+  const publicUserEdgeQps =
+    "publicUserEdgeQps" in input
+      ? parseOptionalPosInt(input.publicUserEdgeQps)
+      : (base.publicUserEdgeQps ?? null);
+  const publicUserOriginQps =
+    "publicUserOriginQps" in input
+      ? parseOptionalPosInt(input.publicUserOriginQps)
+      : (base.publicUserOriginQps ?? null);
   const publicUserPerMinute =
     "publicUserPerMinute" in input
       ? parseOptionalPosInt(input.publicUserPerMinute)
@@ -196,16 +253,30 @@ export function sanitizeRuntimeConfig(
     "publicUserLicensePerDay" in input
       ? parseOptionalPosInt(input.publicUserLicensePerDay)
       : (base.publicUserLicensePerDay ?? null);
+  const publicUserTotalPerDay =
+    "publicUserTotalPerDay" in input
+      ? parseOptionalPosInt(input.publicUserTotalPerDay)
+      : (base.publicUserTotalPerDay ?? null);
   const publicUserConcurrency =
     "publicUserConcurrency" in input
       ? parseOptionalPosInt(input.publicUserConcurrency)
       : (base.publicUserConcurrency ?? null);
+  const publicInvalidKeyQps =
+    "publicInvalidKeyQps" in input
+      ? parseOptionalPosInt(input.publicInvalidKeyQps)
+      : (base.publicInvalidKeyQps ?? null);
   const publicSponsorMultiplierRaw =
     "publicSponsorMultiplier" in input
       ? parseOptionalPosInt(input.publicSponsorMultiplier)
       : (base.publicSponsorMultiplier ?? null);
   const publicSponsorMultiplier =
     publicSponsorMultiplierRaw !== null ? Math.min(20, publicSponsorMultiplierRaw) : null;
+  const publicSponsorRateMultiplierRaw =
+    "publicSponsorRateMultiplier" in input
+      ? parseOptionalPosInt(input.publicSponsorRateMultiplier)
+      : (base.publicSponsorRateMultiplier ?? null);
+  const publicSponsorRateMultiplier =
+    publicSponsorRateMultiplierRaw !== null ? Math.min(20, publicSponsorRateMultiplierRaw) : null;
   const publicMaxAccountsRaw =
     "publicMaxAccountsPerUser" in input
       ? parseOptionalPosInt(input.publicMaxAccountsPerUser)
@@ -240,16 +311,24 @@ export function sanitizeRuntimeConfig(
     tgBotUsername,
     allowedOrigins,
     enforceOrigin,
+    ipEdgeQps,
+    ipOriginQps,
     ipPerMinute,
     ipPerDay,
+    ipTotalPerDay,
     ipConcurrency,
     globalConcurrency,
     globalPerMinute,
+    publicUserEdgeQps,
+    publicUserOriginQps,
     publicUserPerMinute,
     publicUserPerDay,
     publicUserLicensePerDay,
+    publicUserTotalPerDay,
     publicUserConcurrency,
+    publicInvalidKeyQps,
     publicSponsorMultiplier,
+    publicSponsorRateMultiplier,
     publicMaxAccountsPerUser,
     cacheEpoch,
     authEpoch,
@@ -306,13 +385,25 @@ export function resolveTargetKeyFormat(
 export function resolveEffectiveConfig(
   env: Partial<WorkerEnv> | undefined,
   stored: Partial<StoredRuntimeConfig> | undefined,
+  sources?: ReadonlyArray<SourceScalingSample>,
 ): EffectiveConfig {
   const cfg = sanitizeRuntimeConfig(stored || {}, DEFAULT_RUNTIME_CONFIG);
 
-  const envInt = (key: keyof WorkerEnv, fallback: number): number => {
-    const n = Number.parseInt(String(env?.[key] ?? ""), 10);
-    return Number.isFinite(n) && n > 0 ? n : fallback;
+  const envOptInt = (key: keyof WorkerEnv): number | null => {
+    const raw = env?.[key];
+    if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+    const n = Number.parseInt(String(raw).trim(), 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
   };
+  const envInt = (key: keyof WorkerEnv, fallback: number): number => envOptInt(key) ?? fallback;
+
+  const autoGlobal = computeAutoGlobalLimits(sources);
+  const envGlobalConc = envOptInt("GLOBAL_CONCURRENCY");
+  const envGlobalRpm = envOptInt("GLOBAL_PER_MINUTE");
+  const manualGlobalConc = cfg.globalConcurrency ?? envGlobalConc;
+  const manualGlobalRpm = cfg.globalPerMinute ?? envGlobalRpm;
+  const globalConcurrencyMode: LimitScaleMode = manualGlobalConc !== null ? "manual" : "auto";
+  const globalPerMinuteMode: LimitScaleMode = manualGlobalRpm !== null ? "manual" : "auto";
 
   const publicApiHosts = cfg.publicApiHosts || String(env?.PUBLIC_API_HOSTS || "").trim();
   const firstPublicHost = publicApiHosts
@@ -367,18 +458,31 @@ export function resolveEffectiveConfig(
     publicApiBaseUrl,
     tgBotUsername,
     limits: {
-      ipPerMinute: cfg.ipPerMinute ?? envInt("IP_PER_MINUTE", 60),
+      ipEdgeQps: cfg.ipEdgeQps ?? envInt("IP_EDGE_QPS", 20),
+      ipOriginQps: cfg.ipOriginQps ?? envInt("IP_ORIGIN_QPS", 10),
+      ipPerMinute: cfg.ipPerMinute ?? envInt("IP_PER_MINUTE", 120),
       ipPerDay: cfg.ipPerDay ?? envInt("IP_PER_DAY", 1000),
-      ipConcurrency: cfg.ipConcurrency ?? envInt("IP_CONCURRENCY", 4),
-      globalConcurrency: cfg.globalConcurrency ?? envInt("GLOBAL_CONCURRENCY", 12),
-      globalPerMinute: cfg.globalPerMinute ?? envInt("GLOBAL_PER_MINUTE", 600),
+      ipTotalPerDay: cfg.ipTotalPerDay ?? envInt("IP_TOTAL_PER_DAY", 10000),
+      ipConcurrency: cfg.ipConcurrency ?? envInt("IP_CONCURRENCY", 6),
+      globalConcurrency: manualGlobalConc ?? autoGlobal.globalConcurrency,
+      globalPerMinute: manualGlobalRpm ?? autoGlobal.globalPerMinute,
+      globalConcurrencyMode,
+      globalPerMinuteMode,
+      autoGlobalConcurrency: autoGlobal.globalConcurrency,
+      autoGlobalPerMinute: autoGlobal.globalPerMinute,
+      enabledSourceCount: autoGlobal.enabledSourceCount,
     },
     publicLimits: {
-      userPerMinute: cfg.publicUserPerMinute ?? envInt("PUBLIC_USER_PER_MINUTE", 60),
+      userEdgeQps: cfg.publicUserEdgeQps ?? envInt("PUBLIC_USER_EDGE_QPS", 20),
+      userOriginQps: cfg.publicUserOriginQps ?? envInt("PUBLIC_USER_ORIGIN_QPS", 10),
+      userPerMinute: cfg.publicUserPerMinute ?? envInt("PUBLIC_USER_PER_MINUTE", 120),
       userPerDay: cfg.publicUserPerDay ?? envInt("PUBLIC_USER_PER_DAY", 1000),
       userLicensePerDay: cfg.publicUserLicensePerDay ?? envInt("PUBLIC_USER_LICENSE_PER_DAY", 300),
-      userConcurrency: cfg.publicUserConcurrency ?? envInt("PUBLIC_USER_CONCURRENCY", 4),
+      userTotalPerDay: cfg.publicUserTotalPerDay ?? envInt("PUBLIC_USER_TOTAL_PER_DAY", 10000),
+      userConcurrency: cfg.publicUserConcurrency ?? envInt("PUBLIC_USER_CONCURRENCY", 6),
+      invalidKeyQps: cfg.publicInvalidKeyQps ?? envInt("PUBLIC_INVALID_KEY_QPS", 5),
       sponsorMultiplier: Math.min(20, cfg.publicSponsorMultiplier ?? envInt("PUBLIC_SPONSOR_MULTIPLIER", 3)),
+      sponsorRateMultiplier: Math.min(20, cfg.publicSponsorRateMultiplier ?? envInt("PUBLIC_SPONSOR_RATE_MULTIPLIER", 2)),
       maxAccountsPerUser: Math.min(20, cfg.publicMaxAccountsPerUser ?? envInt("PUBLIC_MAX_ACCOUNTS_PER_USER", 3)),
     },
     stored: cfg,

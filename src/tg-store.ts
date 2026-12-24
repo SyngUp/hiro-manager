@@ -37,15 +37,26 @@ export interface TgDailyUsage {
   utcDay: string;
   totalMiss: number;
   licenseCount: number;
+  totalRequests: number;
   byEndpoint: Record<string, number>;
+}
+
+export interface IpDailyUsage {
+  utcDay: string;
+  totalMiss: number;
+  totalRequests: number;
 }
 
 export interface EffectiveUserLimits {
   tier: TgUserTier;
   multiplier: number;
+  rateMultiplier: number;
+  edgeQps: number;
+  originQps: number;
   perMinute: number;
   perDay: number;
   licensePerDay: number;
+  totalPerDay: number;
   concurrency: number;
 }
 
@@ -176,15 +187,32 @@ export function computeEffectiveUserLimits(
   publicLimits: PublicRateLimitsConfig,
   globalConcurrency: number,
 ): EffectiveUserLimits {
-  const multiplier = tier === "sponsor" ? Math.max(1, publicLimits.sponsorMultiplier) : 1;
+  const isSponsor = tier === "sponsor";
+  const multiplier = isSponsor ? Math.max(1, publicLimits.sponsorMultiplier) : 1;
+  const rateMultiplier = isSponsor ? Math.max(1, publicLimits.sponsorRateMultiplier) : 1;
   const maxConc = Math.max(1, globalConcurrency);
+  const baseConc = Math.max(1, publicLimits.userConcurrency);
+  const concurrency = isSponsor
+    ? Math.max(
+        1,
+        Math.min(
+          maxConc,
+          Math.min(baseConc * rateMultiplier, Math.max(baseConc, Math.floor(maxConc * 0.5))),
+        ),
+      )
+    : Math.max(1, Math.min(maxConc, baseConc));
+
   return {
     tier,
     multiplier,
-    perMinute: Math.max(1, publicLimits.userPerMinute * multiplier),
+    rateMultiplier,
+    edgeQps: Math.max(1, publicLimits.userEdgeQps * rateMultiplier),
+    originQps: Math.max(1, publicLimits.userOriginQps * rateMultiplier),
+    perMinute: Math.max(1, publicLimits.userPerMinute * rateMultiplier),
     perDay: Math.max(1, publicLimits.userPerDay * multiplier),
     licensePerDay: Math.max(1, publicLimits.userLicensePerDay * multiplier),
-    concurrency: Math.max(1, Math.min(maxConc, publicLimits.userConcurrency * multiplier)),
+    totalPerDay: Math.max(1, publicLimits.userTotalPerDay * multiplier),
+    concurrency,
   };
 }
 
@@ -216,6 +244,7 @@ export class TgAccessStore {
   private readonly memUsersByHash = new Map<string, string>();
   private readonly memOwners = new Map<string, TgAccountOwnerRecord>();
   private readonly memQuota = new Map<string, TgDailyUsage>();
+  private readonly memIpQuota = new Map<string, IpDailyUsage>();
 
   constructor(sql: SqlStorageLike | null = null) {
     this.sql = sql;
@@ -259,14 +288,34 @@ export class TgAccessStore {
           utc_day TEXT NOT NULL,
           total_miss INTEGER NOT NULL DEFAULT 0,
           license_count INTEGER NOT NULL DEFAULT 0,
+          total_requests INTEGER NOT NULL DEFAULT 0,
           by_endpoint_json TEXT NOT NULL DEFAULT '{}',
           updated_at INTEGER NOT NULL,
           PRIMARY KEY (tg_user_id, utc_day)
         )
       `);
+      try {
+        this.sql.exec("ALTER TABLE tg_quota_daily ADD COLUMN total_requests INTEGER NOT NULL DEFAULT 0");
+      } catch {
+        // Column already exists.
+      }
       this.sql.exec(`
         CREATE INDEX IF NOT EXISTS idx_tg_quota_daily_day
         ON tg_quota_daily(utc_day)
+      `);
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS ip_quota_daily (
+          client_key TEXT NOT NULL,
+          utc_day TEXT NOT NULL,
+          total_miss INTEGER NOT NULL DEFAULT 0,
+          total_requests INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (client_key, utc_day)
+        )
+      `);
+      this.sql.exec(`
+        CREATE INDEX IF NOT EXISTS idx_ip_quota_daily_day
+        ON ip_quota_daily(utc_day)
       `);
     }
   }
@@ -715,38 +764,106 @@ export class TgAccessStore {
     const id = String(tgUserId || "").trim();
     const day = utcDayKey(nowMs);
     if (!id) {
-      return { utcDay: day, totalMiss: 0, licenseCount: 0, byEndpoint: {} };
+      return { utcDay: day, totalMiss: 0, licenseCount: 0, totalRequests: 0, byEndpoint: {} };
     }
     if (!this.sql) {
       const hit = this.memQuota.get(`${id}|${day}`);
       return hit
-        ? { utcDay: day, totalMiss: hit.totalMiss, licenseCount: hit.licenseCount, byEndpoint: { ...hit.byEndpoint } }
-        : { utcDay: day, totalMiss: 0, licenseCount: 0, byEndpoint: {} };
+        ? {
+            utcDay: day,
+            totalMiss: hit.totalMiss,
+            licenseCount: hit.licenseCount,
+            totalRequests: Math.max(hit.totalRequests, hit.totalMiss),
+            byEndpoint: { ...hit.byEndpoint },
+          }
+        : { utcDay: day, totalMiss: 0, licenseCount: 0, totalRequests: 0, byEndpoint: {} };
     }
     for (const row of this.sql.exec(
-      "SELECT total_miss, license_count, by_endpoint_json FROM tg_quota_daily WHERE tg_user_id = ? AND utc_day = ?",
+      "SELECT total_miss, license_count, total_requests, by_endpoint_json FROM tg_quota_daily WHERE tg_user_id = ? AND utc_day = ?",
       id,
       day,
     )) {
+      const totalMiss = Number(row.total_miss) || 0;
+      const totalRequests = Math.max(Number(row.total_requests) || 0, totalMiss);
       return {
         utcDay: day,
-        totalMiss: Number(row.total_miss) || 0,
+        totalMiss,
         licenseCount: Number(row.license_count) || 0,
+        totalRequests,
         byEndpoint: parseByEndpoint(row.by_endpoint_json),
       };
     }
-    return { utcDay: day, totalMiss: 0, licenseCount: 0, byEndpoint: {} };
+    return { utcDay: day, totalMiss: 0, licenseCount: 0, totalRequests: 0, byEndpoint: {} };
   }
 
-  checkAndRecordDailyMiss(
+  private writeUserDailyUsage(tgUserId: string, usage: TgDailyUsage, nowMs: number): void {
+    if (!this.sql) {
+      this.memQuota.set(`${tgUserId}|${usage.utcDay}`, {
+        ...usage,
+        byEndpoint: { ...usage.byEndpoint },
+      });
+      return;
+    }
+    this.sql.exec(
+      `INSERT OR REPLACE INTO tg_quota_daily (
+        tg_user_id, utc_day, total_miss, license_count, total_requests, by_endpoint_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      tgUserId,
+      usage.utcDay,
+      usage.totalMiss,
+      usage.licenseCount,
+      usage.totalRequests,
+      JSON.stringify(usage.byEndpoint),
+      nowMs,
+    );
+  }
+
+  checkUserDailyTotalAllowed(
+    tgUserId: string,
+    limits: Pick<EffectiveUserLimits, "totalPerDay">,
+    nowMs = Date.now(),
+  ): { ok: true; usage: TgDailyUsage } | { ok: false; retryAfterSec: number; usage: TgDailyUsage } {
+    const usage = this.getDailyUsage(tgUserId, nowMs);
+    if (usage.totalRequests >= limits.totalPerDay) {
+      return { ok: false, retryAfterSec: secondsUntilNextUtcDay(nowMs), usage };
+    }
+    return { ok: true, usage };
+  }
+
+  incrementUserTotalRequests(tgUserId: string, delta = 1, nowMs = Date.now()): TgDailyUsage {
+    const n = Math.max(0, Math.floor(delta));
+    const cur = this.getDailyUsage(tgUserId, nowMs);
+    if (n === 0 || !tgUserId) return cur;
+    const next: TgDailyUsage = {
+      ...cur,
+      totalRequests: cur.totalRequests + n,
+    };
+    this.writeUserDailyUsage(tgUserId, next, nowMs);
+    return next;
+  }
+
+  checkDailyMissAllowed(
     tgUserId: string,
     routeKind: WrapperRouteKind,
     limits: EffectiveUserLimits,
     nowMs = Date.now(),
   ):
     | { ok: true; usage: TgDailyUsage }
-    | { ok: false; limitKind: "user-per-day" | "user-license-per-day"; retryAfterSec: number; usage: TgDailyUsage } {
+    | {
+        ok: false;
+        limitKind: "user-per-day" | "user-license-per-day" | "daily-total";
+        retryAfterSec: number;
+        usage: TgDailyUsage;
+      } {
     const usage = this.getDailyUsage(tgUserId, nowMs);
+    if (usage.totalRequests >= limits.totalPerDay) {
+      return {
+        ok: false,
+        limitKind: "daily-total",
+        retryAfterSec: secondsUntilNextUtcDay(nowMs),
+        usage,
+      };
+    }
     if (routeKind === "license" && usage.licenseCount >= limits.licensePerDay) {
       return {
         ok: false,
@@ -763,38 +880,243 @@ export class TgAccessStore {
         usage,
       };
     }
+    return { ok: true, usage };
+  }
 
-    const nextByEndpoint: Record<string, number> = {
-      ...usage.byEndpoint,
-      [routeKind]: (usage.byEndpoint[routeKind] || 0) + 1,
-    };
+  recordDailyMiss(tgUserId: string, routeKind: WrapperRouteKind, nowMs = Date.now()): TgDailyUsage {
+    const usage = this.getDailyUsage(tgUserId, nowMs);
     const next: TgDailyUsage = {
       utcDay: usage.utcDay,
       totalMiss: usage.totalMiss + 1,
       licenseCount: routeKind === "license" ? usage.licenseCount + 1 : usage.licenseCount,
-      byEndpoint: nextByEndpoint,
+      totalRequests: usage.totalRequests + 1,
+      byEndpoint: {
+        ...usage.byEndpoint,
+        [routeKind]: (usage.byEndpoint[routeKind] || 0) + 1,
+      },
     };
+    this.writeUserDailyUsage(tgUserId, next, nowMs);
+    return next;
+  }
+
+  checkAndRecordDailyMiss(
+    tgUserId: string,
+    routeKind: WrapperRouteKind,
+    limits: EffectiveUserLimits,
+    nowMs = Date.now(),
+  ):
+    | { ok: true; usage: TgDailyUsage }
+    | {
+        ok: false;
+        limitKind: "user-per-day" | "user-license-per-day" | "daily-total";
+        retryAfterSec: number;
+        usage: TgDailyUsage;
+      } {
+    const check = this.checkDailyMissAllowed(tgUserId, routeKind, limits, nowMs);
+    if (!check.ok) return check;
+    const next = this.recordDailyMiss(tgUserId, routeKind, nowMs);
+    return { ok: true, usage: next };
+  }
+
+  getIpDailyUsage(clientKey: string, nowMs = Date.now()): IpDailyUsage {
+    const key = String(clientKey || "").trim();
+    const day = utcDayKey(nowMs);
+    if (!key) return { utcDay: day, totalMiss: 0, totalRequests: 0 };
+    if (!this.sql) {
+      const hit = this.memIpQuota.get(`${key}|${day}`);
+      return hit
+        ? {
+            utcDay: day,
+            totalMiss: hit.totalMiss,
+            totalRequests: Math.max(hit.totalRequests, hit.totalMiss),
+          }
+        : { utcDay: day, totalMiss: 0, totalRequests: 0 };
+    }
+    for (const row of this.sql.exec(
+      "SELECT total_miss, total_requests FROM ip_quota_daily WHERE client_key = ? AND utc_day = ?",
+      key,
+      day,
+    )) {
+      const totalMiss = Number(row.total_miss) || 0;
+      return {
+        utcDay: day,
+        totalMiss,
+        totalRequests: Math.max(Number(row.total_requests) || 0, totalMiss),
+      };
+    }
+    return { utcDay: day, totalMiss: 0, totalRequests: 0 };
+  }
+
+  private writeIpDailyUsage(clientKey: string, usage: IpDailyUsage, nowMs: number): void {
+    if (!this.sql) {
+      this.memIpQuota.set(`${clientKey}|${usage.utcDay}`, { ...usage });
+      return;
+    }
+    this.sql.exec(
+      `INSERT OR REPLACE INTO ip_quota_daily (
+        client_key, utc_day, total_miss, total_requests, updated_at
+      ) VALUES (?, ?, ?, ?, ?)`,
+      clientKey,
+      usage.utcDay,
+      usage.totalMiss,
+      usage.totalRequests,
+      nowMs,
+    );
+  }
+
+  checkIpDailyTotalAllowed(
+    clientKey: string,
+    ipTotalPerDay: number,
+    nowMs = Date.now(),
+  ): { ok: true; usage: IpDailyUsage } | { ok: false; retryAfterSec: number; usage: IpDailyUsage } {
+    const usage = this.getIpDailyUsage(clientKey, nowMs);
+    if (usage.totalRequests >= ipTotalPerDay) {
+      return { ok: false, retryAfterSec: secondsUntilNextUtcDay(nowMs), usage };
+    }
+    return { ok: true, usage };
+  }
+
+  checkIpDailyMissAllowed(
+    clientKey: string,
+    ipPerDay: number,
+    ipTotalPerDay: number,
+    nowMs = Date.now(),
+  ):
+    | { ok: true; usage: IpDailyUsage }
+    | { ok: false; limitKind: "ip-quota" | "daily-total"; retryAfterSec: number; usage: IpDailyUsage } {
+    const usage = this.getIpDailyUsage(clientKey, nowMs);
+    if (usage.totalRequests >= ipTotalPerDay) {
+      return { ok: false, limitKind: "daily-total", retryAfterSec: secondsUntilNextUtcDay(nowMs), usage };
+    }
+    if (usage.totalMiss >= ipPerDay) {
+      return { ok: false, limitKind: "ip-quota", retryAfterSec: secondsUntilNextUtcDay(nowMs), usage };
+    }
+    return { ok: true, usage };
+  }
+
+  recordIpDailyMiss(clientKey: string, nowMs = Date.now()): IpDailyUsage {
+    const cur = this.getIpDailyUsage(clientKey, nowMs);
+    const next: IpDailyUsage = {
+      utcDay: cur.utcDay,
+      totalMiss: cur.totalMiss + 1,
+      totalRequests: cur.totalRequests + 1,
+    };
+    this.writeIpDailyUsage(clientKey, next, nowMs);
+    return next;
+  }
+
+  incrementIpTotalRequests(clientKey: string, delta = 1, nowMs = Date.now()): IpDailyUsage {
+    const n = Math.max(0, Math.floor(delta));
+    const cur = this.getIpDailyUsage(clientKey, nowMs);
+    if (n === 0 || !clientKey) return cur;
+    const next: IpDailyUsage = {
+      ...cur,
+      totalRequests: cur.totalRequests + n,
+    };
+    this.writeIpDailyUsage(clientKey, next, nowMs);
+    return next;
+  }
+
+  countActiveIpClientsToday(nowMs = Date.now()): number {
+    const day = utcDayKey(nowMs);
+    if (!this.sql) {
+      let count = 0;
+      for (const k of this.memIpQuota.keys()) {
+        if (k.endsWith(`|${day}`)) count += 1;
+      }
+      return count;
+    }
+    for (const row of this.sql.exec("SELECT COUNT(*) AS cnt FROM ip_quota_daily WHERE utc_day = ?", day)) {
+      return Number(row.cnt) || 0;
+    }
+    return 0;
+  }
+
+  recordEdgeTotalsBatch(items: ReadonlyArray<{ subject: string; count: number }>, nowMs = Date.now()): number {
+    let applied = 0;
+    for (const item of items) {
+      const subject = String(item?.subject || "").trim();
+      const count = Math.max(0, Math.floor(Number(item?.count) || 0));
+      if (!subject || count <= 0) continue;
+      if (subject.startsWith("tg:")) {
+        const uid = subject.slice(3).trim();
+        if (uid) {
+          this.incrementUserTotalRequests(uid, count, nowMs);
+          applied += count;
+        }
+      } else if (subject.startsWith("ip:")) {
+        const ipKey = subject.slice(3).trim();
+        if (ipKey) {
+          this.incrementIpTotalRequests(ipKey, count, nowMs);
+          applied += count;
+        }
+      }
+    }
+    return applied;
+  }
+
+  listDailyTotalExceededSubjects(
+    nowMs: number,
+    ipTotalPerDay: number,
+    publicLimits: PublicRateLimitsConfig,
+    globalConcurrency: number,
+    maxItems = 2000,
+  ): { utcDay: string; subjects: string[] } {
+    const day = utcDayKey(nowMs);
+    const out: string[] = [];
 
     if (!this.sql) {
-      this.memQuota.set(`${tgUserId}|${next.utcDay}`, {
-        ...next,
-        byEndpoint: { ...next.byEndpoint },
-      });
-    } else {
-      this.sql.exec(
-        `INSERT OR REPLACE INTO tg_quota_daily (
-          tg_user_id, utc_day, total_miss, license_count, by_endpoint_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?)`,
-        tgUserId,
-        next.utcDay,
-        next.totalMiss,
-        next.licenseCount,
-        JSON.stringify(next.byEndpoint),
-        nowMs,
-      );
+      for (const [k, usage] of this.memIpQuota) {
+        if (!k.endsWith(`|${day}`)) continue;
+        if (usage.totalRequests >= ipTotalPerDay) {
+          out.push(`ip:${k.slice(0, -(day.length + 1))}`);
+          if (out.length >= maxItems) return { utcDay: day, subjects: out };
+        }
+      }
+      for (const [k, usage] of this.memQuota) {
+        if (!k.endsWith(`|${day}`)) continue;
+        const uid = k.slice(0, -(day.length + 1));
+        const user = this.getUser(uid);
+        if (!user) continue;
+        const tier = this.getEffectiveTier(user);
+        const limits = computeEffectiveUserLimits(tier, publicLimits, globalConcurrency);
+        if (usage.totalRequests >= limits.totalPerDay) {
+          out.push(`tg:${uid}`);
+          if (out.length >= maxItems) return { utcDay: day, subjects: out };
+        }
+      }
+      return { utcDay: day, subjects: out };
     }
 
-    return { ok: true, usage: next };
+    for (const row of this.sql.exec(
+      "SELECT client_key FROM ip_quota_daily WHERE utc_day = ? AND total_requests >= ? ORDER BY total_requests DESC LIMIT ?",
+      day,
+      ipTotalPerDay,
+      maxItems,
+    )) {
+      out.push(`ip:${String(row.client_key)}`);
+    }
+    if (out.length >= maxItems) return { utcDay: day, subjects: out };
+
+    const minUserThreshold = Math.max(1, publicLimits.userTotalPerDay);
+    for (const row of this.sql.exec(
+      "SELECT tg_user_id, total_requests FROM tg_quota_daily WHERE utc_day = ? AND total_requests >= ? ORDER BY total_requests DESC LIMIT ?",
+      day,
+      minUserThreshold,
+      maxItems,
+    )) {
+      const uid = String(row.tg_user_id);
+      const totalReqs = Number(row.total_requests) || 0;
+      const user = this.getUser(uid);
+      if (!user) continue;
+      const tier = this.getEffectiveTier(user);
+      const limits = computeEffectiveUserLimits(tier, publicLimits, globalConcurrency);
+      if (totalReqs >= limits.totalPerDay) {
+        out.push(`tg:${uid}`);
+        if (out.length >= maxItems) break;
+      }
+    }
+    return { utcDay: day, subjects: out };
   }
 
   listUsersForAdmin(
@@ -842,8 +1164,12 @@ export class TgAccessStore {
       for (const [key, val] of this.memQuota) {
         if (val.utcDay < cutoffDay) this.memQuota.delete(key);
       }
+      for (const [key, val] of this.memIpQuota) {
+        if (val.utcDay < cutoffDay) this.memIpQuota.delete(key);
+      }
       return;
     }
     this.sql.exec("DELETE FROM tg_quota_daily WHERE utc_day < ?", cutoffDay);
+    this.sql.exec("DELETE FROM ip_quota_daily WHERE utc_day < ?", cutoffDay);
   }
 }

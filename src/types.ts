@@ -101,9 +101,14 @@ export interface AnalyticsEngineDatasetLike {
   writeDataPoint(event?: AnalyticsEngineDataPoint): void;
 }
 
+export interface RateLimitBindingLike {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
 export interface WorkerEnv {
   HIRO_MANAGER?: DurableObjectNamespaceLike;
   HIRO_AE?: AnalyticsEngineDatasetLike;
+  EDGE_RATE_LIMITER?: RateLimitBindingLike;
   MOUNT_PREFIX?: string;
   LOGS_BACKUP_BUCKET?: R2BucketLike;
   LOG_BACKUP_PREFIX?: string;
@@ -114,8 +119,11 @@ export interface WorkerEnv {
   ENFORCE_ORIGIN?: string;
   DO_INSTANCE_NAME?: string;
   DO_LOCATION_HINT?: string;
+  IP_EDGE_QPS?: string;
+  IP_ORIGIN_QPS?: string;
   IP_PER_MINUTE?: string;
   IP_PER_DAY?: string;
+  IP_TOTAL_PER_DAY?: string;
   IP_CONCURRENCY?: string;
   GLOBAL_CONCURRENCY?: string;
   GLOBAL_PER_MINUTE?: string;
@@ -125,11 +133,16 @@ export interface WorkerEnv {
   TG_WEBHOOK_SECRET?: string;
   TG_BOT_USERNAME?: string;
   TG_KEY_SECRET?: string;
+  PUBLIC_USER_EDGE_QPS?: string;
+  PUBLIC_USER_ORIGIN_QPS?: string;
   PUBLIC_USER_PER_MINUTE?: string;
   PUBLIC_USER_PER_DAY?: string;
   PUBLIC_USER_LICENSE_PER_DAY?: string;
+  PUBLIC_USER_TOTAL_PER_DAY?: string;
   PUBLIC_USER_CONCURRENCY?: string;
+  PUBLIC_INVALID_KEY_QPS?: string;
   PUBLIC_SPONSOR_MULTIPLIER?: string;
+  PUBLIC_SPONSOR_RATE_MULTIPLIER?: string;
   PUBLIC_MAX_ACCOUNTS_PER_USER?: string;
 }
 
@@ -149,20 +162,35 @@ export interface OutputCapabilitiesConfig {
   classic?: boolean;
 }
 
+export type LimitScaleMode = "auto" | "manual";
+
 export interface RateLimitsConfig {
+  ipEdgeQps: number;
+  ipOriginQps: number;
   ipPerMinute: number;
   ipPerDay: number;
+  ipTotalPerDay: number;
   ipConcurrency: number;
   globalConcurrency: number;
   globalPerMinute: number;
+  globalConcurrencyMode: LimitScaleMode;
+  globalPerMinuteMode: LimitScaleMode;
+  autoGlobalConcurrency: number;
+  autoGlobalPerMinute: number;
+  enabledSourceCount: number;
 }
 
 export interface PublicRateLimitsConfig {
+  userEdgeQps: number;
+  userOriginQps: number;
   userPerMinute: number;
   userPerDay: number;
   userLicensePerDay: number;
+  userTotalPerDay: number;
   userConcurrency: number;
+  invalidKeyQps: number;
   sponsorMultiplier: number;
+  sponsorRateMultiplier: number;
   maxAccountsPerUser: number;
 }
 
@@ -188,16 +216,24 @@ export interface StoredRuntimeConfig {
   tgBotUsername: string;
   allowedOrigins: string;
   enforceOrigin: boolean | null;
+  ipEdgeQps: number | null;
+  ipOriginQps: number | null;
   ipPerMinute: number | null;
   ipPerDay: number | null;
+  ipTotalPerDay: number | null;
   ipConcurrency: number | null;
   globalConcurrency: number | null;
   globalPerMinute: number | null;
+  publicUserEdgeQps: number | null;
+  publicUserOriginQps: number | null;
   publicUserPerMinute: number | null;
   publicUserPerDay: number | null;
   publicUserLicensePerDay: number | null;
+  publicUserTotalPerDay: number | null;
   publicUserConcurrency: number | null;
+  publicInvalidKeyQps: number | null;
   publicSponsorMultiplier: number | null;
+  publicSponsorRateMultiplier: number | null;
   publicMaxAccountsPerUser: number | null;
   cacheEpoch: number;
   authEpoch: number;
@@ -284,4 +320,19 @@ export interface EdgeMeta {
   tgBotUsername?: string;
   output: OutputCapabilitiesConfig;
   publicOutput?: OutputCapabilitiesConfig;
+  limits?: {
+    ipEdgeQps: number;
+    ipTotalPerDay: number;
+  };
+  publicLimits?: {
+    userEdgeQps: number;
+    userTotalPerDay: number;
+    invalidKeyQps: number;
+    sponsorMultiplier: number;
+    sponsorRateMultiplier: number;
+  };
+  dailyTotalBlocked?: {
+    utcDay: string;
+    subjects: string[];
+  };
 }
