@@ -436,9 +436,9 @@ export class TgBotController {
   private formatConnectHintLine(connectBtn: { demoConnectUrl?: string } | null): string {
     if (!connectBtn) return "";
     if (connectBtn.demoConnectUrl) {
-      return "Tap a button below to connect AMDL Desktop (2.7.3+) or Web Demo automatically (links expire in 5 min).";
+      return "Tap a button below to connect AMDL 2.7.3+ (links expire in 5 min).";
     }
-    return "Tap <b>Open in AMDL</b> below to connect automatically (requires AMDL Desktop 2.7.3+, expires in 5 min).";
+    return "Tap <b>Open in AMDL</b> below to connect AMDL 2.7.3+ (link expires in 5 min).";
   }
 
   private formatKeyCredentialsLines(apiKey: string, host: string): string[] {
