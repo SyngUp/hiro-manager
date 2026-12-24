@@ -371,14 +371,18 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 - L1 `EDGE-HIT` 在 Worker 内存中轻量缓冲，按阈值、周期或管理台刷新时通过 `ctx.waitUntil` 批量刷入 DO，保证边缘命中路径零额外延迟。
 - 管理台通过 `GET /_admin/metrics?range=1h|24h|7d` 拉取趋势与分布数据。
 
-### 6. 请求合并（Single-Flight）与回源配额
+### 6. 请求合并（Single-Flight）、四维限流与全局自动弹性
 
-- **Single-Flight**：同一规范资源的并发回源自动合并为单次上游/原生请求，搭便车的并发请求**不消耗** IP 或全局配额。
-- **回源限流配额**（仅在实际发起未命中缓存且非豁免的上游/原生调用时扣减）：
-  - **单 IP**（IPv4 精确匹配，IPv6 折叠至 `/48` 前缀）：默认 `60 次/分`、`1000 次/天`、`4` 并发（最多 `8` 排队）。
-  - **全局**：默认 `12` 并发（最多 `64` 排队）、`600 次/分`，按端点收紧单次超时（`/key`、`/m3u8` 为 `10 s`，`/lyrics`、`/status` 为 `12 s`，总重试预算 `18 s`），超时后保留 `15 s` 冷却占位防雪崩。
-  - **单源**：可选每源独立的 `maxPerMinute` 与 `maxConcurrency`，在 EAFP 派发阶段自动评估与溢出。
-  - 超限时返回 `429` 与 `Retry-After`，全部阈值均可在 `/admin` 实时调整。
+- **Single-Flight**：同一规范资源的并发回源自动合并为单次上游/原生请求，搭便车的并发请求**不消耗**回源配额。
+- **Edge + DO 双层四维限流**：
+  - **Demo 入口（同源免 Key，按 IPv4 / IPv6 `/48` 归户）**：Edge 全量 QPS `20 req/s`（含 L1/L2 与 `/status`）、DO 回源 QPS `10 req/s`、并发 `6`（排队上限 `8`）、分钟回源 `120 / min`、每日回源 `2000 / day`（SQLite UTC 日桶持久化）、每日总请求 `10000 / day`（L1 命中异步批量上报，不增加同步 DO 开销）。
+  - **独立 API 入口（`hm.amdl.dev`，按 TG 用户 ID 归户，换 Key 不重置当日配额）**：
+    - `user`（默认组）：全量 QPS `20 req/s`、回源 QPS `10 req/s`、并发 `8`、分钟回源 `120 / min`、每日回源 `2000 / day`（`POST /license` 独立上限 `300 / day`，其他端点共享回源池）、每日总请求 `10000 / day`。
+    - `sponsor`（贡献有效订阅账号）：每日回源 `6000 / day`（3x，`POST /license` `900 / day`）、每日总请求 `30000 / day`（3x）、全量 QPS `40 req/s`（2x）、回源 QPS `20 req/s`（2x）、分钟回源 `240 / min`（2x）、并发最高 `16`（按 `min(16, max(8, floor(globalConcurrency * 0.5)))` 且不超过全局并发动态钳制）。
+    - **无效/缺失 Key 边缘防撞**：按 IP 施加 `5 req/s` QPS 限流（`invalid-key-qps`），防撞库打穿鉴权。
+  - **全局自动弹性拓展**：未手动锁定 `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` 时，按当前已启用源实时计算：每个原生账号贡献 `+4` 并发 / `+180/min`（有单源上限取较小值），每个中继桥接贡献 `+2` 并发 / `+90/min`，结果分别钳在 `[8, 48]` 与 `[300, 2400]`；源增删、启停或贡献号失效时即时同步。
+  - **单源限流**：可选每源独立的 `maxPerMinute` 与 `maxConcurrency`，触顶时经 EAFP 自动溢出至健康备源。
+  - 所有超限均返回 `429`、`Retry-After` 与精确 `x-relay-limit-kind`，阈值均可在 `/admin` 实时调整。
 
 ---
 
@@ -419,16 +423,16 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 | `ENFORCE_ORIGIN` | Text | `true` | 是否拒绝缺少 `Origin` 头的公网直连请求 |
 | `DO_INSTANCE_NAME` | Text | `hiro-manager` | Durable Object 单例名称（留空使用默认值） |
 | `DO_LOCATION_HINT` | Text | *（留空 / 自动）* | 可选 DO 区域提示（`wnam`、`enam`、`weur`、`eeur`、`apac`、`oc`、`sam`、`afr`、`me`）；默认留空由 Cloudflare 自动就近分配 |
-| `IP_PER_MINUTE` / `IP_PER_DAY` / `IP_CONCURRENCY` | Text | `60` / `1000` / `4` | 单 IP 默认回源限流配额（可在 `/admin` 修改） |
-| `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` | Text | `12` / `600` | 全局默认回源限流配额（可在 `/admin` 修改） |
+| `IP_EDGE_QPS` / `IP_ORIGIN_QPS` / `IP_PER_MINUTE` / `IP_PER_DAY` / `IP_TOTAL_PER_DAY` / `IP_CONCURRENCY` | Text | `20` / `10` / `120` / `2000` / `10000` / `6` | Demo 单 IP 四维限流默认值（可在 `/admin` 热调） |
+| `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` | Text | *（留空 / 自动）* | 留空按启用源自动弹性拓展（并发 `8–48`、RPM `300–2400`）；填入正整数则手动锁定 |
 | `HIRO_MANAGER_WORKER` | 构建变量 | `hiro-manager` | `cloudflare.config.ts` 中的可选 Worker 名称覆盖 |
 | `HIRO_MANAGER_DOMAIN` | 构建变量 | *（留空）* | `cloudflare.config.ts` 中的可选自定义域名绑定（支持逗号分隔多域名） |
 | `HIRO_MANAGER_ENABLE_TG_BOT` | 构建变量 | `false` | 设为 `true` 时在 `cloudflare.config.ts` 声明 `TG_BOT_TOKEN` 与 `TG_WEBHOOK_SECRET` Secrets |
 | `TG_BOT_TOKEN` / `TG_WEBHOOK_SECRET` | Secret | *（启用 TG Bot 必填）* | Telegram Bot API Token 与 `X-Telegram-Bot-Api-Secret-Token` Webhook 验签密钥 |
 | `PUBLIC_API_HOSTS` | Text | *（留空 / 关闭）* | 逗号分隔的独立 API Key 鉴权域名（如 `hm.amdl.dev`）；隐藏 `/admin`、根路径返回 API 说明，并与 Demo 入口拥有独立能力开关 |
 | `PUBLIC_API_BASE_URL` / `TG_BOT_USERNAME` | Text | *（留空）* | 用于 TG Bot 帮助文案与独立域首页引导链接（可在 `/admin` 实时编辑） |
-| `PUBLIC_USER_PER_MINUTE` / `PUBLIC_USER_PER_DAY` / `PUBLIC_USER_LICENSE_PER_DAY` / `PUBLIC_USER_CONCURRENCY` | Text | `60` / `1000` / `300` / `4` | 独立域默认组（`user` 1x）缓存未命中配额与 `/license` 专项日上限（可在 `/admin` 实时编辑） |
-| `PUBLIC_SPONSOR_MULTIPLIER` / `PUBLIC_MAX_ACCOUNTS_PER_USER` | Text | `3` / `3` | 通过 TG Bot `/login` 贡献有效 Apple Music 订阅账号后的配额倍率（`sponsor`）与单人绑号上限 |
+| `PUBLIC_USER_EDGE_QPS` / `PUBLIC_USER_ORIGIN_QPS` / `PUBLIC_USER_PER_MINUTE` / `PUBLIC_USER_PER_DAY` / `PUBLIC_USER_LICENSE_PER_DAY` / `PUBLIC_USER_TOTAL_PER_DAY` / `PUBLIC_USER_CONCURRENCY` | Text | `20` / `10` / `120` / `2000` / `300` / `10000` / `8` | 独立域默认组（`user`）四维限流与 `/license` 专项上限（可在 `/admin` 热调） |
+| `PUBLIC_INVALID_KEY_QPS` / `PUBLIC_SPONSOR_MULTIPLIER` / `PUBLIC_SPONSOR_RATE_MULTIPLIER` / `PUBLIC_MAX_ACCOUNTS_PER_USER` | Text | `5` / `3` / `2` / `3` | 无效 Key 防撞 QPS、Sponsor 日配额倍率（3x）、速率/并发倍率（2x）与单人绑号上限 |
 | `HIRO_MANAGER_LOGS_R2_BUCKET` | 构建变量 | *（留空 / 关闭）* | 可选 R2 存储桶名称，配置后启用每日（`00:05 UTC`）及截断前 `.ndjson.gz` 自动归档 |
 | `HIRO_MANAGER_LOGS_R2_JURISDICTION` | 构建变量 | *（留空）* | 可选 R2 区域管辖参数（如 `eu`） |
 | `LOG_BACKUP_PREFIX` | Text | `hiro-manager/logs` | 可选 R2 备份桶内的对象键前缀 |

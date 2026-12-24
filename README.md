@@ -371,14 +371,18 @@ Input sources and output key formats are completely independent:
 - L1 `EDGE-HIT`s are buffered in Worker memory and flushed to the DO in compact batches (on count threshold, interval, or admin dashboard refresh) via `ctx.waitUntil`, preserving zero extra latency on edge cache hits.
 - Exposed to the admin console via `GET /_admin/metrics?range=1h|24h|7d`.
 
-### 6. Single-Flight Coalescing & Origin-Miss Quotas
+### 6. Single-Flight Coalescing, 4D Rate Limits & Global Auto-Scaling
 
-- **Single-flight**: concurrent requests for the same canonical resource coalesce onto a single in-flight upstream/native call; coalesced callers spend **zero** IP/global quota.
-- **Origin-miss quotas** (enforced only when initiating a non-cached, non-exempt upstream/native call):
-  - **Per-IP** (IPv4 exact, IPv6 collapsed to `/48` prefix): default `60 req/min`, `1000 req/day`, `4` concurrent (`max 8` waiters).
-  - **Global**: default `12` concurrent (`max 64` waiters), `600 req/min`, with per-endpoint attempt timeouts (`10 s` for `/key` & `/m3u8`, `12 s` for `/lyrics` & `/status`, `18 s` overall retry budget) and a `15 s` abandoned-slot holdback on timeout.
-  - **Per-Source**: optional per-source `maxPerMinute` and `maxConcurrency` caps evaluated during EAFP dispatch.
-  - Exhausted quotas return `429` with `Retry-After`. All limits can be tuned live in `/admin`.
+- **Single-flight**: concurrent requests for the same canonical resource coalesce onto a single in-flight upstream/native call; coalesced callers spend **zero** origin-miss quota.
+- **Dual-layer Edge + DO 4D rate limits**:
+  - **Demo profile (same-origin, per IPv4 / IPv6 `/48`)**: Edge full QPS `20 req/s` (incl. L1/L2 & `/status`), DO origin QPS `10 req/s`, concurrency `6` (`max 8` waiters), origin RPM `120 / min`, persistent SQLite UTC daily misses `2000 / day`, daily total requests `10000 / day` (L1 hits flushed asynchronously in batches with zero synchronous DO overhead).
+  - **Standalone API profile (`hm.amdl.dev`, keyed by Telegram user ID; key rotation preserves daily usage)**:
+    - `user` (default): `20 req/s` edge QPS, `10 req/s` origin QPS, `8` concurrent, `120 / min` origin RPM, `2000 / day` origin misses (`POST /license` capped at `300 / day`, other endpoints share the miss pool), `10000 / day` total requests.
+    - `sponsor` (active linked Apple Music account): `6000 / day` origin misses (3x; `POST /license` `900 / day`), `30000 / day` total requests (3x), `40 req/s` edge QPS (2x), `20 req/s` origin QPS (2x), `240 / min` origin RPM (2x), and up to `16` concurrent dynamically clamped to `min(16, max(8, floor(globalConcurrency * 0.5)))` within `globalConcurrency`.
+    - **Invalid/missing key shield**: `5 req/s` per-IP Edge limit (`invalid-key-qps`) prevents brute-force auth probing from reaching the DO.
+  - **Auto-scaling global caps**: when `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` are left blank, effective caps dynamically scale from currently enabled sources (`+4 conc / +180 rpm` per native account, `+2 conc / +90 rpm` per relay bridge, respecting stricter per-source caps), clamped to `[8, 48]` and `[300, 2400]`; manual positive integers lock static values.
+  - **Per-source limits**: optional per-source `maxPerMinute` and `maxConcurrency` spill over via EAFP to healthy peers.
+  - Exhausted limits return `429`, `Retry-After`, and an explicit `x-relay-limit-kind`. All thresholds can be tuned live in `/admin`.
 
 ---
 
@@ -419,16 +423,16 @@ Only **one** Worker Secret (`ADMIN_PASSWORD`) is required to deploy; all native 
 | `ENFORCE_ORIGIN` | Text | `true` | Reject public API calls missing an `Origin` header |
 | `DO_INSTANCE_NAME` | Text | `hiro-manager` | Durable Object singleton name (leave empty for default) |
 | `DO_LOCATION_HINT` | Text | *(empty / auto)* | Optional Cloudflare DO location hint (`wnam`, `enam`, `weur`, `eeur`, `apac`, `oc`, `sam`, `afr`, `me`); omitted by default so Cloudflare places the DO automatically |
-| `IP_PER_MINUTE` / `IP_PER_DAY` / `IP_CONCURRENCY` | Text | `60` / `1000` / `4` | Default per-IP origin-miss limits (editable in `/admin`) |
-| `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` | Text | `12` / `600` | Default global origin-miss limits (editable in `/admin`) |
+| `IP_EDGE_QPS` / `IP_ORIGIN_QPS` / `IP_PER_MINUTE` / `IP_PER_DAY` / `IP_TOTAL_PER_DAY` / `IP_CONCURRENCY` | Text | `20` / `10` / `120` / `2000` / `10000` / `6` | Default Demo per-IP 4D rate limits (editable in `/admin`) |
+| `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` | Text | *(empty / auto)* | Leave empty for auto-scaling from enabled sources (`8–48` conc, `300–2400` RPM); set positive integers to lock manually |
 | `HIRO_MANAGER_WORKER` | Build env | `hiro-manager` | Optional Worker name override in `cloudflare.config.ts` |
 | `HIRO_MANAGER_DOMAIN` | Build env | *(empty)* | Optional comma-separated custom domain bindings in `cloudflare.config.ts` |
 | `HIRO_MANAGER_ENABLE_TG_BOT` | Build env | `false` | Set `true` to bind `TG_BOT_TOKEN` & `TG_WEBHOOK_SECRET` secrets in `cloudflare.config.ts` |
 | `TG_BOT_TOKEN` / `TG_WEBHOOK_SECRET` | Secret | *(required for TG Bot)* | Telegram Bot API token and `X-Telegram-Bot-Api-Secret-Token` webhook secret |
 | `PUBLIC_API_HOSTS` | Text | *(empty / off)* | Comma-separated standalone hosts requiring API keys (e.g. `hm.amdl.dev`); hides `/admin`, serves an API landing page at `/`, and uses an independent capability profile |
 | `PUBLIC_API_BASE_URL` / `TG_BOT_USERNAME` | Text | *(empty)* | Displayed in Telegram Bot help and linked from the public landing page (editable in `/admin`) |
-| `PUBLIC_USER_PER_MINUTE` / `PUBLIC_USER_PER_DAY` / `PUBLIC_USER_LICENSE_PER_DAY` / `PUBLIC_USER_CONCURRENCY` | Text | `60` / `1000` / `300` / `4` | Default (`user`, 1x) cache-miss quotas and daily `/license` cap for standalone API keys |
-| `PUBLIC_SPONSOR_MULTIPLIER` / `PUBLIC_MAX_ACCOUNTS_PER_USER` | Text | `3` / `3` | Quota multiplier (`sponsor`) and linked-account cap after contributing active Apple Music accounts via `/login` |
+| `PUBLIC_USER_EDGE_QPS` / `PUBLIC_USER_ORIGIN_QPS` / `PUBLIC_USER_PER_MINUTE` / `PUBLIC_USER_PER_DAY` / `PUBLIC_USER_LICENSE_PER_DAY` / `PUBLIC_USER_TOTAL_PER_DAY` / `PUBLIC_USER_CONCURRENCY` | Text | `20` / `10` / `120` / `2000` / `300` / `10000` / `8` | Default (`user`) 4D limits and daily `/license` cap for standalone API keys |
+| `PUBLIC_INVALID_KEY_QPS` / `PUBLIC_SPONSOR_MULTIPLIER` / `PUBLIC_SPONSOR_RATE_MULTIPLIER` / `PUBLIC_MAX_ACCOUNTS_PER_USER` | Text | `5` / `3` / `2` / `3` | Invalid-key per-IP QPS shield, Sponsor daily multiplier (3x), rate/concurrency multiplier (2x), and linked-account cap |
 | `HIRO_MANAGER_LOGS_R2_BUCKET` | Build env | *(empty / disabled)* | Optional R2 bucket name to enable daily (`00:05 UTC`) & pre-truncation `.ndjson.gz` log backups |
 | `HIRO_MANAGER_LOGS_R2_JURISDICTION` | Build env | *(empty)* | Optional R2 bucket jurisdiction (`eu` / `fedramp`) |
 | `LOG_BACKUP_PREFIX` | Text | `hiro-manager/logs` | Object key prefix inside the optional R2 log backup bucket |

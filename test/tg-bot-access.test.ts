@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { renderAdminHtml } from "../src/admin-ui.ts";
+import { computeAutoGlobalLimits, resolveEffectiveConfig } from "../src/do-store.ts";
 import { HiroManagerCoordinator } from "../src/manager-do.ts";
 import type { NativeEngineLike, NativeLoginInput, NativeLoginResult, NativeWrapperResponse } from "../src/native-engine.ts";
 import { extractApiKeyFromRequest, parsePublicApiHosts, resolveAccessProfile, type WrapperRouteKind } from "../src/policy.ts";
+import { computeEffectiveUserLimits } from "../src/tg-store.ts";
 import type { CacheLike, DurableObjectNamespaceLike, NativeAccountView, SqlStorageLike, WorkerEnv } from "../src/types.ts";
 import { handleFetch } from "../src/worker.ts";
 
@@ -804,4 +806,328 @@ test("admin TG user & webhook APIs work end-to-end and admin UI renders Users ta
   assert.match(html, /data-tab="users"/);
   assert.match(html, /id="capProfileSeg"/);
   assert.match(html, /id="tgWebhookUrl"/);
+  assert.match(html, /id="cfgIpEdgeQps"/);
+  assert.match(html, /id="globalConcHint"/);
+});
+
+test("global auto-scaling computes dynamic caps from enabled sources, clamps bounds, and supports manual lock/reset", async () => {
+  // 0 enabled -> clamped floor 8 / 300
+  assert.deepEqual(computeAutoGlobalLimits([]), {
+    globalConcurrency: 8,
+    globalPerMinute: 300,
+    enabledSourceCount: 0,
+  });
+
+  // Mixed enabled + disabled + per-source caps
+  const mixed = computeAutoGlobalLimits([
+    { kind: "native", enabled: true }, // +4 conc, +180 rpm
+    { kind: "native", enabled: true, limits: { maxConcurrency: 2, maxPerMinute: 60 } }, // +2 conc, +60 rpm
+    { kind: "native", enabled: true }, // +4 conc, +180 rpm
+    { kind: "relay", enabled: true }, // +2 conc, +90 rpm
+    { kind: "relay", enabled: true }, // +2 conc, +90 rpm
+    { kind: "native", enabled: false }, // ignored
+  ]);
+  assert.deepEqual(mixed, {
+    globalConcurrency: 14,
+    globalPerMinute: 600,
+    enabledSourceCount: 5,
+  });
+
+  // Clamped ceiling at 48 / 2400
+  const large = computeAutoGlobalLimits(
+    Array.from({ length: 20 }, () => ({ kind: "native" as const, enabled: true })),
+  );
+  assert.deepEqual(large, {
+    globalConcurrency: 48,
+    globalPerMinute: 2400,
+    enabledSourceCount: 20,
+  });
+
+  // Updated defaults & sponsor concurrency clamping formula
+  const defEff = resolveEffectiveConfig({}, {}, []);
+  assert.equal(defEff.limits.ipEdgeQps, 20);
+  assert.equal(defEff.limits.ipOriginQps, 10);
+  assert.equal(defEff.limits.ipPerMinute, 120);
+  assert.equal(defEff.limits.ipPerDay, 2000);
+  assert.equal(defEff.limits.ipTotalPerDay, 10000);
+  assert.equal(defEff.limits.ipConcurrency, 6);
+  assert.equal(defEff.limits.globalConcurrencyMode, "auto");
+  assert.equal(defEff.publicLimits.userPerDay, 2000);
+  assert.equal(defEff.publicLimits.userLicensePerDay, 300);
+  assert.equal(defEff.publicLimits.userTotalPerDay, 10000);
+  assert.equal(defEff.publicLimits.userConcurrency, 8);
+  assert.equal(defEff.publicLimits.invalidKeyQps, 5);
+
+  // Sponsor concurrency: min(16, max(8, floor(global * 0.5))) clamped by global
+  assert.equal(computeEffectiveUserLimits("sponsor", defEff.publicLimits, 8).concurrency, 8);
+  assert.equal(computeEffectiveUserLimits("sponsor", defEff.publicLimits, 20).concurrency, 10);
+  assert.equal(computeEffectiveUserLimits("sponsor", defEff.publicLimits, 40).concurrency, 16);
+  assert.equal(computeEffectiveUserLimits("sponsor", defEff.publicLimits, 6).concurrency, 6);
+
+  // Manual override in /admin locks values; clearing with null restores auto mode
+  const { env, cache } = makeHarness();
+  const lockRes = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/config", {
+      method: "PUT",
+      headers: { authorization: "Bearer super-admin-password", "content-type": "application/json" },
+      body: JSON.stringify({ globalConcurrency: 22, globalPerMinute: 999 }),
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(lockRes.status, 200);
+  const locked = (await lockRes.json()) as {
+    overview: { limits: { globalConcurrency: number; globalConcurrencyMode: string; globalPerMinute: number; globalPerMinuteMode: string } };
+  };
+  assert.equal(locked.overview.limits.globalConcurrency, 22);
+  assert.equal(locked.overview.limits.globalConcurrencyMode, "manual");
+  assert.equal(locked.overview.limits.globalPerMinute, 999);
+  assert.equal(locked.overview.limits.globalPerMinuteMode, "manual");
+
+  const resetRes = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/config", {
+      method: "PUT",
+      headers: { authorization: "Bearer super-admin-password", "content-type": "application/json" },
+      body: JSON.stringify({ globalConcurrency: null, globalPerMinute: null }),
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(resetRes.status, 200);
+  const resetData = (await resetRes.json()) as {
+    overview: { limits: { globalConcurrency: number; globalConcurrencyMode: string; enabledSourceCount: number } };
+  };
+  assert.equal(resetData.overview.limits.globalConcurrencyMode, "auto");
+  assert.equal(resetData.overview.limits.globalConcurrency, 8);
+  assert.equal(resetData.overview.limits.enabledSourceCount, 1);
+});
+
+test("Edge 4D limits enforce full QPS (including /status), optional Rate Limit binding, and invalid-key anti-brute-force shield", async () => {
+  const { env, cache, doFetches, sendTgCommand, tgCalls } = makeHarness({
+    envOverrides: {
+      IP_EDGE_QPS: "2",
+      PUBLIC_INVALID_KEY_QPS: "2",
+    },
+  });
+
+  // 1. /status is exempt from origin quota but still constrained by Edge QPS
+  const s1 = await handleFetch(
+    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev" } }),
+    env,
+    null,
+    { cache },
+  );
+  const s2 = await handleFetch(
+    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev" } }),
+    env,
+    null,
+    { cache },
+  );
+  const s3 = await handleFetch(
+    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev" } }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(s1.status, 200);
+  assert.equal(s2.status, 200);
+  assert.equal(s3.status, 429);
+  assert.equal(s3.headers.get("x-relay-limit-kind"), "edge-qps");
+  assert.equal(s3.headers.get("retry-after"), "1");
+
+  // 2. Invalid/missing API keys on public host trigger 429 invalid-key-qps with ZERO DO hits
+  const inv1 = await handleFetch(
+    new Request("https://hm.amdl.dev/status", { headers: { "cf-connecting-ip": "203.0.113.55" } }),
+    env,
+    null,
+    { cache },
+  );
+  const inv2 = await handleFetch(
+    new Request("https://hm.amdl.dev/status", {
+      headers: { "cf-connecting-ip": "203.0.113.55", authorization: "Bearer hm_wrong_key" },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(inv1.status, 401);
+  assert.equal(inv2.status, 401);
+
+  doFetches.length = 0;
+  const inv3 = await handleFetch(
+    new Request("https://hm.amdl.dev/status", {
+      headers: { "cf-connecting-ip": "203.0.113.55", authorization: "Bearer hm_another_wrong" },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(inv3.status, 429);
+  assert.equal(inv3.headers.get("x-relay-limit-kind"), "invalid-key-qps");
+  assert.equal(inv3.headers.get("retry-after"), "1");
+  assert.equal(doFetches.length, 0);
+
+  // 3. Optional Cloudflare EDGE_RATE_LIMITER binding short-circuits at Edge
+  await sendTgCommand("/newkey");
+  const key = /hm_[A-Za-z0-9_-]+/.exec(String(tgCalls.at(-1)?.body.text || ""))![0]!;
+  const bindingEnv: WorkerEnv = {
+    ...env,
+    EDGE_RATE_LIMITER: {
+      async limit() {
+        return { success: false };
+      },
+    },
+  };
+  const boundRes = await handleFetch(
+    new Request("https://hm.amdl.dev/status", { headers: { authorization: `Bearer ${key}` } }),
+    bindingEnv,
+    null,
+    { cache },
+  );
+  assert.equal(boundRes.status, 429);
+  assert.equal(boundRes.headers.get("x-relay-limit-kind"), "edge-qps");
+});
+
+test("DO origin QPS, persistent IP daily quotas across restarts, async daily-total blocking, and /revoke quota preservation", async () => {
+  const sharedSql = makeSql();
+  const h1 = makeHarness({
+    sql: sharedSql,
+    envOverrides: {
+      IP_EDGE_QPS: "50",
+      IP_ORIGIN_QPS: "2",
+      IP_PER_DAY: "3",
+      IP_TOTAL_PER_DAY: "100",
+      PUBLIC_USER_EDGE_QPS: "50",
+      PUBLIC_USER_ORIGIN_QPS: "2",
+      PUBLIC_USER_PER_DAY: "10",
+      PUBLIC_USER_TOTAL_PER_DAY: "4",
+    },
+  });
+
+  // 1. Demo IP hits DO origin QPS (2/s) on 3rd distinct track without consuming extra daily miss
+  const d1 = await handleFetch(
+    new Request("https://demo.amdl.dev/m3u8?adamId=7001", {
+      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.10" },
+    }),
+    h1.env,
+    null,
+    { cache: h1.cache },
+  );
+  const d2 = await handleFetch(
+    new Request("https://demo.amdl.dev/m3u8?adamId=7002", {
+      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.10" },
+    }),
+    h1.env,
+    null,
+    { cache: h1.cache },
+  );
+  const d3 = await handleFetch(
+    new Request("https://demo.amdl.dev/m3u8?adamId=7003", {
+      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.10" },
+    }),
+    h1.env,
+    null,
+    { cache: h1.cache },
+  );
+  assert.equal(d1.status, 200);
+  assert.equal(d2.status, 200);
+  assert.equal(d3.status, 429);
+  assert.equal(d3.headers.get("x-relay-limit-kind"), "ip-qps");
+  // Daily miss count stays 2 (rejected 3rd request was not charged!)
+  assert.equal(h1.coord.tgStore.getIpDailyUsage("198.51.100.10").totalMiss, 2);
+
+  // 2. Simulate DO restart with same SQLite: IP daily quota persists (only 1 miss remaining out of 3)
+  const h2 = makeHarness({
+    sql: sharedSql,
+    envOverrides: {
+      IP_EDGE_QPS: "50",
+      IP_ORIGIN_QPS: "10",
+      IP_PER_DAY: "3",
+      IP_TOTAL_PER_DAY: "100",
+      PUBLIC_USER_EDGE_QPS: "50",
+      PUBLIC_USER_ORIGIN_QPS: "2",
+      PUBLIC_USER_PER_DAY: "10",
+      PUBLIC_USER_TOTAL_PER_DAY: "4",
+    },
+  });
+  const d4 = await handleFetch(
+    new Request("https://demo.amdl.dev/m3u8?adamId=7004", {
+      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.10" },
+    }),
+    h2.env,
+    null,
+    { cache: h2.cache },
+  );
+  const d5 = await handleFetch(
+    new Request("https://demo.amdl.dev/m3u8?adamId=7005", {
+      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.10" },
+    }),
+    h2.env,
+    null,
+    { cache: h2.cache },
+  );
+  assert.equal(d4.status, 200);
+  assert.equal(d5.status, 429);
+  assert.equal(d5.headers.get("x-relay-limit-kind"), "ip-quota");
+
+  // 3. Public TG user: hits DO user-qps (2/s), rotates key (/revoke keeps daily usage!), then hits daily-total (4)
+  await h2.sendTgCommand("/newkey");
+  const key1 = /hm_[A-Za-z0-9_-]+/.exec(String(h2.tgCalls.at(-1)?.body.text || ""))![0]!;
+
+  const u1 = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=8001", { headers: { authorization: `Bearer ${key1}` } }),
+    h2.env,
+    null,
+    { cache: h2.cache },
+  );
+  const u2 = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=8002", { headers: { authorization: `Bearer ${key1}` } }),
+    h2.env,
+    null,
+    { cache: h2.cache },
+  );
+  const u3 = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=8003", { headers: { authorization: `Bearer ${key1}` } }),
+    h2.env,
+    null,
+    { cache: h2.cache },
+  );
+  assert.equal(u1.status, 200);
+  assert.equal(u2.status, 200);
+  assert.equal(u3.status, 429);
+  assert.equal(u3.headers.get("x-relay-limit-kind"), "user-qps");
+
+  // Rotate key: daily usage belongs to tg_user_id and does NOT reset!
+  await h2.sendTgCommand("/revoke");
+  const key2 = /hm_[A-Za-z0-9_-]+/.exec(String(h2.tgCalls.at(-1)?.body.text || ""))![0]!;
+  assert.equal(h2.coord.tgStore.getDailyUsage("42").totalMiss, 2);
+
+  // Batch-report 2 L1 edge hits to DO -> totalRequests becomes 4/4 (reaches PUBLIC_USER_TOTAL_PER_DAY=4)
+  await h2.coord.handle(
+    new Request("https://hiro-manager.internal/quota/edge", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items: [{ subject: "tg:42", count: 2 }] }),
+    }),
+  );
+
+  // Verify /quota displays total requests + origin misses + rate/concurrency
+  h2.tgCalls.length = 0;
+  await h2.sendTgCommand("/quota");
+  const quotaText = String(h2.tgCalls.at(-1)?.body.text || "");
+  assert.match(quotaText, /Requests today \([^)]+ UTC\): <b>4<\/b> \/ 4/);
+  assert.match(quotaText, /Origin misses \(cache hits free\): <b>2<\/b> \/ 10/);
+  assert.match(quotaText, /50 req\/s \(2 origin\/s, 20 miss\/min\), 2 concurrent/);
+
+  // Next request (even on L1-cached /m3u8?adamId=8001) is blocked at Edge with 429 daily-total!
+  const blocked = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=8001", { headers: { authorization: `Bearer ${key2}` } }),
+    h2.env,
+    null,
+    { cache: h2.cache },
+  );
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.headers.get("x-relay-limit-kind"), "daily-total");
 });
