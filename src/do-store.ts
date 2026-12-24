@@ -505,7 +505,7 @@ export function resolveEffectiveConfig(
       userOriginQps: cfg.publicUserOriginQps ?? envInt("PUBLIC_USER_ORIGIN_QPS", 10),
       userPerMinute: cfg.publicUserPerMinute ?? envInt("PUBLIC_USER_PER_MINUTE", 120),
       userPerDay: cfg.publicUserPerDay ?? envInt("PUBLIC_USER_PER_DAY", 2000),
-      userLicensePerDay: cfg.publicUserLicensePerDay ?? envInt("PUBLIC_USER_LICENSE_PER_DAY", 300),
+      userLicensePerDay: cfg.publicUserLicensePerDay ?? envInt("PUBLIC_USER_LICENSE_PER_DAY", 400),
       userTotalPerDay: cfg.publicUserTotalPerDay ?? envInt("PUBLIC_USER_TOTAL_PER_DAY", 10000),
       userConcurrency: cfg.publicUserConcurrency ?? envInt("PUBLIC_USER_CONCURRENCY", 8),
       invalidKeyQps: cfg.publicInvalidKeyQps ?? envInt("PUBLIC_INVALID_KEY_QPS", 5),

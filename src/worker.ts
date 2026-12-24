@@ -805,7 +805,8 @@ async function verifyPublicApiKey(
     const oldestKey = bucket.entries.keys().next().value;
     if (oldestKey) bucket.entries.delete(oldestKey);
   }
-  const tier: TgUserTier = data.tier === "sponsor" ? "sponsor" : "user";
+  const tier: TgUserTier =
+    data.tier === "unlimited" ? "unlimited" : data.tier === "sponsor" ? "sponsor" : "user";
   const tgUsername = String(data.tgUsername || "").trim();
   const tgDisplayName = String(data.tgDisplayName || "").trim();
   const userLabel = String(data.userLabel || "").trim() || (tgUsername ? `@${tgUsername}` : `tg:${data.tgUserId}`);
@@ -1818,6 +1819,7 @@ export async function handleFetch(
     };
   }
 
+  const isUnlimitedPublicUser = isPublicProfile && authTier === "unlimited";
   const quotaSubject = isPublicProfile ? `tg:${authUserId}` : `ip:${meta.clientKey}`;
   const edgeQpsLimit = isPublicProfile
     ? (edgeMeta?.publicLimits?.userEdgeQps ?? parseEnvPositiveInt(env.PUBLIC_USER_EDGE_QPS, 20)) *
@@ -1827,7 +1829,9 @@ export async function handleFetch(
         : 1)
     : (edgeMeta?.limits?.ipEdgeQps ?? parseEnvPositiveInt(env.IP_EDGE_QPS, 20));
 
-  const edgeQpsAllowed = await checkAndRecordEdgeQps(env, quotaSubject, edgeQpsLimit, startedAt);
+  const edgeQpsAllowed = isUnlimitedPublicUser
+    ? true
+    : await checkAndRecordEdgeQps(env, quotaSubject, edgeQpsLimit, startedAt);
   if (!edgeQpsAllowed) {
     record429StrikeAndMaybeAutoBan(env, meta, "edge-qps", ctx, startedAt);
     const elapsedMs = Math.max(0, Date.now() - startedAt);
@@ -1890,13 +1894,14 @@ export async function handleFetch(
 
   const todayUtc = utcDayKey(startedAt);
   const blockedAtEdge =
-    verifiedDailyTotalExceeded ||
-    isLocallyEdgeBlocked(localDailyTotalBlockedByBinding, env, todayUtc, quotaSubject) ||
-    Boolean(
-      edgeMeta?.dailyTotalBlocked &&
-        edgeMeta.dailyTotalBlocked.utcDay === todayUtc &&
-        edgeMeta.dailyTotalBlocked.subjects.includes(quotaSubject),
-    );
+    !isUnlimitedPublicUser &&
+    (verifiedDailyTotalExceeded ||
+      isLocallyEdgeBlocked(localDailyTotalBlockedByBinding, env, todayUtc, quotaSubject) ||
+      Boolean(
+        edgeMeta?.dailyTotalBlocked &&
+          edgeMeta.dailyTotalBlocked.utcDay === todayUtc &&
+          edgeMeta.dailyTotalBlocked.subjects.includes(quotaSubject),
+      ));
   if (blockedAtEdge) {
     record429StrikeAndMaybeAutoBan(env, meta, "daily-total", ctx, startedAt);
     const retryAfterSec = secondsUntilNextUtcDay(startedAt);
@@ -2055,6 +2060,7 @@ export async function handleFetch(
   // while still allowing L1 cache hits above and quota-exempt routes (/status, prefetch-key).
   const missBlockedAtEdge =
     !route.quotaExempt &&
+    !isUnlimitedPublicUser &&
     (verifiedDailyMissExceeded ||
       isLocallyEdgeBlocked(localDailyMissBlockedByBinding, env, todayUtc, quotaSubject) ||
       Boolean(

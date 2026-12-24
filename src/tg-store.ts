@@ -49,6 +49,7 @@ export interface IpDailyUsage {
 
 export interface EffectiveUserLimits {
   tier: TgUserTier;
+  unlimited: boolean;
   multiplier: number;
   rateMultiplier: number;
   edgeQps: number;
@@ -187,30 +188,34 @@ export function computeEffectiveUserLimits(
   publicLimits: PublicRateLimitsConfig,
   globalConcurrency: number,
 ): EffectiveUserLimits {
+  const isUnlimited = tier === "unlimited";
   const isSponsor = tier === "sponsor";
   const multiplier = isSponsor ? Math.max(1, publicLimits.sponsorMultiplier) : 1;
   const rateMultiplier = isSponsor ? Math.max(1, publicLimits.sponsorRateMultiplier) : 1;
   const maxConc = Math.max(1, globalConcurrency);
   const baseConc = Math.max(1, publicLimits.userConcurrency);
-  const concurrency = isSponsor
-    ? Math.max(
-        1,
-        Math.min(
-          maxConc,
-          Math.min(baseConc * rateMultiplier, Math.max(baseConc, Math.floor(maxConc * 0.5))),
-        ),
-      )
-    : Math.max(1, Math.min(maxConc, baseConc));
+  const concurrency = isUnlimited
+    ? maxConc
+    : isSponsor
+      ? Math.max(
+          1,
+          Math.min(
+            maxConc,
+            Math.min(baseConc * rateMultiplier, Math.max(baseConc, Math.floor(maxConc * 0.5))),
+          ),
+        )
+      : Math.max(1, Math.min(maxConc, baseConc));
 
   return {
     tier,
+    unlimited: isUnlimited,
     multiplier,
     rateMultiplier,
     edgeQps: Math.max(1, publicLimits.userEdgeQps * rateMultiplier),
     originQps: Math.max(1, publicLimits.userOriginQps * rateMultiplier),
     perMinute: Math.max(1, publicLimits.userPerMinute * rateMultiplier),
     perDay: Math.max(1, publicLimits.userPerDay * multiplier),
-    licensePerDay: Math.max(1, publicLimits.userLicensePerDay * multiplier),
+    licensePerDay: Math.max(1, publicLimits.userLicensePerDay * rateMultiplier),
     totalPerDay: Math.max(1, publicLimits.userTotalPerDay * multiplier),
     concurrency,
   };
@@ -218,7 +223,7 @@ export function computeEffectiveUserLimits(
 
 function parseTierOverride(raw: unknown): "" | TgUserTier {
   const low = String(raw || "").trim().toLowerCase();
-  if (low === "user" || low === "sponsor") return low;
+  if (low === "user" || low === "sponsor" || low === "unlimited") return low;
   return "";
 }
 
@@ -855,10 +860,11 @@ export class TgAccessStore {
 
   checkUserDailyTotalAllowed(
     tgUserId: string,
-    limits: Pick<EffectiveUserLimits, "totalPerDay">,
+    limits: Pick<EffectiveUserLimits, "totalPerDay"> & { unlimited?: boolean },
     nowMs = Date.now(),
   ): { ok: true; usage: TgDailyUsage } | { ok: false; retryAfterSec: number; usage: TgDailyUsage } {
     const usage = this.getDailyUsage(tgUserId, nowMs);
+    if (limits.unlimited) return { ok: true, usage };
     if (usage.totalRequests >= limits.totalPerDay) {
       return { ok: false, retryAfterSec: secondsUntilNextUtcDay(nowMs), usage };
     }
@@ -891,6 +897,7 @@ export class TgAccessStore {
         usage: TgDailyUsage;
       } {
     const usage = this.getDailyUsage(tgUserId, nowMs);
+    if (limits.unlimited) return { ok: true, usage };
     if (usage.totalRequests >= limits.totalPerDay) {
       return {
         ok: false,
@@ -1129,6 +1136,7 @@ export class TgAccessStore {
         const user = this.getUser(uid);
         if (!user) continue;
         const tier = this.getEffectiveTier(user);
+        if (tier === "unlimited") continue;
         const limits = computeEffectiveUserLimits(tier, publicLimits, globalConcurrency);
         if (usage.totalRequests >= limits.totalPerDay) {
           out.push(`tg:${uid}`);
@@ -1160,6 +1168,7 @@ export class TgAccessStore {
       const user = this.getUser(uid);
       if (!user) continue;
       const tier = this.getEffectiveTier(user);
+      if (tier === "unlimited") continue;
       const limits = computeEffectiveUserLimits(tier, publicLimits, globalConcurrency);
       if (totalReqs >= limits.totalPerDay) {
         out.push(`tg:${uid}`);
@@ -1193,6 +1202,7 @@ export class TgAccessStore {
         const user = this.getUser(uid);
         if (!user) continue;
         const tier = this.getEffectiveTier(user);
+        if (tier === "unlimited") continue;
         const limits = computeEffectiveUserLimits(tier, publicLimits, globalConcurrency);
         if (usage.totalMiss >= limits.perDay) {
           out.push(`tg:${uid}`);
@@ -1224,6 +1234,7 @@ export class TgAccessStore {
       const user = this.getUser(uid);
       if (!user) continue;
       const tier = this.getEffectiveTier(user);
+      if (tier === "unlimited") continue;
       const limits = computeEffectiveUserLimits(tier, publicLimits, globalConcurrency);
       if (totalMiss >= limits.perDay) {
         out.push(`tg:${uid}`);

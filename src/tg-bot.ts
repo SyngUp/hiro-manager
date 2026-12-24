@@ -680,7 +680,9 @@ export class TgBotController {
       const cnt = usage.byEndpoint[ep] || 0;
       if (ep === "license") {
         if (ctx.eff.publicOutput.license !== false || cnt > 0) {
-          epLines.push(`/license: <b>${usage.licenseCount}</b> / ${limits.licensePerDay}`);
+          epLines.push(
+            `/license: <b>${usage.licenseCount}</b> / ${limits.unlimited ? "Unlimited" : limits.licensePerDay}`,
+          );
         }
       } else if (cnt > 0 || ep === "key" || ep === "m3u8" || ep === "lyrics") {
         const label = ep === "mv-key" ? "/key?kind=mv" : `/${ep}`;
@@ -689,15 +691,19 @@ export class TgBotController {
     }
 
     const tierTag =
-      tier === "sponsor"
-        ? ` · ${limits.multiplier}x daily / ${limits.rateMultiplier}x rate`
-        : "";
+      tier === "unlimited"
+        ? " · no per-user limits"
+        : tier === "sponsor"
+          ? ` · ${limits.multiplier}x daily / ${limits.rateMultiplier}x rate`
+          : "";
     const lines = [
       `<b>Your quota</b> (group <code>${escapeHtml(tier)}</code>${tierTag})${user.banned ? " · <b>SUSPENDED</b>" : ""}`,
       "",
-      `Requests today (${escapeHtml(usage.utcDay)} UTC, incl. cache): <b>${usage.totalRequests}</b> / ${limits.totalPerDay}`,
-      `Origin misses (cache hits exempt): <b>${usage.totalMiss}</b> / ${limits.perDay}`,
-      `Rate: ${limits.edgeQps} req/s (${limits.originQps} origin/s, ${limits.perMinute} miss/min), ${limits.concurrency} concurrent`,
+      `Requests today (${escapeHtml(usage.utcDay)} UTC, incl. cache): <b>${usage.totalRequests}</b> / ${limits.unlimited ? "Unlimited" : limits.totalPerDay}`,
+      `Origin misses (cache hits exempt): <b>${usage.totalMiss}</b> / ${limits.unlimited ? "Unlimited" : limits.perDay}`,
+      limits.unlimited
+        ? "Rate: Unlimited"
+        : `Rate: ${limits.edgeQps} req/s (${limits.originQps} origin/s, ${limits.perMinute} miss/min), ${limits.concurrency} concurrent`,
       "",
       "<b>By endpoint (today)</b>",
       ...epLines,
@@ -713,7 +719,7 @@ export class TgBotController {
       }
     }
 
-    if (tier !== "sponsor") {
+    if (tier === "user") {
       lines.push(
         "",
         `Tip: you are on the default quota. Link an active Apple Music account with <code>/login &lt;apple_id&gt; &lt;password&gt;</code> to get ${ctx.eff.publicLimits.sponsorMultiplier}x the quota.`,

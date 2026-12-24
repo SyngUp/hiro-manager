@@ -3,7 +3,7 @@ export type SourceKind = "native" | "relay";
 export type RoutingStrategy = "round-robin" | "failover";
 export type SourceHealthStatus = "healthy" | "cooldown" | "degraded";
 export type AccessProfile = "demo" | "public";
-export type TgUserTier = "user" | "sponsor";
+export type TgUserTier = "user" | "sponsor" | "unlimited";
 
 export interface SourceRateLimit {
   maxPerMinute: number | null;

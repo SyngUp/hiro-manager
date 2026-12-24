@@ -1017,7 +1017,7 @@ export class HiroManagerCoordinator {
       eff.limits.globalConcurrency,
     );
     const dailyTotalCheck = this.tgStore.checkUserDailyTotalAllowed(res.user.tgUserId, userLimits, now);
-    const dailyMissExceeded = dailyTotalCheck.usage.totalMiss >= userLimits.perDay;
+    const dailyMissExceeded = !userLimits.unlimited && dailyTotalCheck.usage.totalMiss >= userLimits.perDay;
     return jsonReply(200, {
       ok: true,
       tgUserId: res.user.tgUserId,
@@ -1445,7 +1445,7 @@ export class HiroManagerCoordinator {
 
     let releaseClient: ReleaseFn | null = null;
     if (accessProfile === "public" && authUserId && publicUserLimits) {
-      if (!quotaExempt) {
+      if (!quotaExempt && !publicUserLimits.unlimited) {
         let userSem = this.userSemaphores.get(authUserId);
         if (!userSem) {
           userSem = new Semaphore(publicUserLimits.concurrency, MAX_IP_WAITERS);
@@ -1569,7 +1569,11 @@ export class HiroManagerCoordinator {
       } else {
         const nowMs = this.now();
         if (accessProfile === "public" && authUserId && publicUserLimits) {
-          const retryUserQps = this.checkUserOriginQps(authUserId, publicUserLimits.originQps, nowMs);
+          if (publicUserLimits.unlimited) {
+            this.recordGlobalMinuteHit(nowMs);
+            this.tgStore.recordDailyMiss(authUserId, routeKind, nowMs);
+          } else {
+            const retryUserQps = this.checkUserOriginQps(authUserId, publicUserLimits.originQps, nowMs);
           if (retryUserQps > 0) {
             releaseGlobal(0);
             this.telemetry.recordEvent({
@@ -1715,10 +1719,11 @@ export class HiroManagerCoordinator {
           }
 
           // All checks passed: record atomically across windows & persistent SQLite daily bucket.
-          this.recordUserOriginSecond(authUserId, nowMs);
-          this.recordUserMinuteHit(authUserId, nowMs);
-          this.recordGlobalMinuteHit(nowMs);
-          this.tgStore.recordDailyMiss(authUserId, routeKind, nowMs);
+            this.recordUserOriginSecond(authUserId, nowMs);
+            this.recordUserMinuteHit(authUserId, nowMs);
+            this.recordGlobalMinuteHit(nowMs);
+            this.tgStore.recordDailyMiss(authUserId, routeKind, nowMs);
+          }
         } else {
           const retryIpQps = this.checkIpOriginQps(clientKey, eff.limits.ipOriginQps, nowMs);
           if (retryIpQps > 0) {
@@ -3743,8 +3748,8 @@ export class HiroManagerCoordinator {
         summary = `Unsuspended TG user ${updated.tgUsername ? `@${updated.tgUsername}` : tgUserId}`;
       } else if (action === "tier") {
         const tier = String(body.tierOverride ?? "").trim().toLowerCase();
-        if (tier && tier !== "user" && tier !== "sponsor") {
-          return jsonReply(400, { ok: false, msg: "tierOverride must be empty, user, or sponsor" });
+        if (tier && tier !== "user" && tier !== "sponsor" && tier !== "unlimited") {
+          return jsonReply(400, { ok: false, msg: "tierOverride must be empty, user, sponsor, or unlimited" });
         }
         const updated = this.tgStore.setUserTierOverride(tgUserId, tier, nowMs);
         if (!updated) return jsonReply(404, { ok: false, msg: "TG user not found" });

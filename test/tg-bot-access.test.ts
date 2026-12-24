@@ -638,13 +638,13 @@ test("TG Bot webhook enforces secret, deletes /login passwords, completes 2FA + 
   // Original owner's account must remain intact!
   assert.equal(native.accounts.has("acc-200001"), true);
 
-  // Check /quota displays sponsor 3x limits (3 * 3 = 9 misses/day, 2 * 3 = 6 license/day)
+  // Check /quota displays sponsor limits (3 * 3 = 9 misses/day, 2 * 2 = 4 license/day)
   tgCalls.length = 0;
   await sendTgCommand("/quota");
   const quotaMsg = String(tgCalls.at(-1)?.body.text || "");
   assert.match(quotaMsg, /sponsor/i);
   assert.match(quotaMsg, /\/ 9/);
-  assert.match(quotaMsg, /\/license: <b>0<\/b> \/ 6/);
+  assert.match(quotaMsg, /\/license: <b>0<\/b> \/ 4/);
 
   // Verify daily quota enforcement: base user Bob (3/day, 2 license/day) hits 429 on 3rd license
   const bobKey = await coord.tgStore.getDecryptedKey("99", "super-admin-password");
@@ -853,7 +853,7 @@ test("global auto-scaling computes dynamic caps from enabled sources, clamps bou
   assert.equal(defEff.limits.ipConcurrency, 6);
   assert.equal(defEff.limits.globalConcurrencyMode, "auto");
   assert.equal(defEff.publicLimits.userPerDay, 2000);
-  assert.equal(defEff.publicLimits.userLicensePerDay, 300);
+  assert.equal(defEff.publicLimits.userLicensePerDay, 400);
   assert.equal(defEff.publicLimits.userTotalPerDay, 10000);
   assert.equal(defEff.publicLimits.userConcurrency, 8);
   assert.equal(defEff.publicLimits.invalidKeyQps, 5);
@@ -1654,4 +1654,79 @@ test("auto-ban escalates 24h -> 7d on sustained 429 bursts, rejects with 403 at 
   const uiHtml = await uiRes.text();
   assert.match(uiHtml, /banAddForm/);
   assert.match(uiHtml, /data-ban-key/);
+});
+
+test("admin can assign unlimited tier to TG users (bypasses per-user limits while tracking usage) and default /license is 400 user / 800 sponsor", async () => {
+  const h = makeHarness({
+    envOverrides: {
+      PUBLIC_USER_EDGE_QPS: "1",
+      PUBLIC_USER_ORIGIN_QPS: "1",
+      PUBLIC_USER_PER_MINUTE: "1",
+      PUBLIC_USER_PER_DAY: "1",
+      PUBLIC_USER_TOTAL_PER_DAY: "1",
+      PUBLIC_USER_LICENSE_PER_DAY: "400",
+    },
+  });
+  const adminHeaders = { authorization: "Bearer super-admin-password", "content-type": "application/json" };
+
+  // 1. Default /license limits: user = 400, sponsor = 800 (2x rate multiplier).
+  const eff = h.coord.effectiveConfig();
+  assert.equal(computeEffectiveUserLimits("user", eff.publicLimits, 24).licensePerDay, 400);
+  assert.equal(computeEffectiveUserLimits("sponsor", eff.publicLimits, 24).licensePerDay, 800);
+  assert.equal(computeEffectiveUserLimits("unlimited", eff.publicLimits, 24).unlimited, true);
+
+  // 2. Create user key -> set tierOverride to "unlimited" via admin API.
+  await h.sendTgCommand("/newkey");
+  const key = /hm_[A-Za-z0-9_-]+/.exec(String(h.tgCalls.at(-1)?.body.text || ""))![0]!;
+
+  const setUnlim = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/tg/users/update", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ tgUserId: "42", action: "tier", tierOverride: "unlimited" }),
+    }),
+    h.env,
+  );
+  assert.equal(setUnlim.status, 200);
+  const setUnlimJson = (await setUnlim.json()) as {
+    ok: boolean;
+    users: Array<{ tgUserId: string; effectiveTier: string; tierOverride: string; limits: { unlimited: boolean } }>;
+  };
+  const alice = setUnlimJson.users.find((u) => u.tgUserId === "42");
+  assert.equal(alice?.effectiveTier, "unlimited");
+  assert.equal(alice?.tierOverride, "unlimited");
+  assert.equal(alice?.limits.unlimited, true);
+
+  // 3. Unlimited user makes 5 rapid distinct origin misses (well above QPS=1, RPM=1, day=1, total=1) -> all 5 succeed!
+  for (let i = 1; i <= 5; i++) {
+    const res = await handleFetch(
+      new Request(`https://hm.amdl.dev/m3u8?adamId=6600${i}`, {
+        headers: { authorization: `Bearer ${key}` },
+      }),
+      h.env,
+      null,
+      { cache: h.cache },
+    );
+    assert.equal(res.status, 200, `expected 200 for unlimited user on request #${i}, got ${res.status}`);
+  }
+
+  // 4. Usage is still accurately recorded and /quota reports Unlimited without upgrade nag.
+  const usage = h.coord.tgStore.getDailyUsage("42");
+  assert.equal(usage.totalMiss, 5);
+  assert.equal(usage.totalRequests, 5);
+
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/quota");
+  const quotaText = String(h.tgCalls.at(-1)?.body.text || "");
+  assert.match(quotaText, /group <code>unlimited<\/code>/);
+  assert.match(quotaText, /<b>5<\/b> \/ Unlimited/);
+  assert.match(quotaText, /Rate: Unlimited/);
+  assert.match(quotaText, /\/license: <b>0<\/b> \/ Unlimited/);
+  assert.doesNotMatch(quotaText, /Tip: you are on the default quota/);
+
+  // 5. Admin UI renders the unlimited tier option.
+  const uiRes = await handleFetch(new Request("https://demo.amdl.dev/admin"), h.env);
+  const uiHtml = await uiRes.text();
+  assert.match(uiHtml, /value="unlimited"/);
+  assert.match(uiHtml, /tgTierUnlimited/);
 });

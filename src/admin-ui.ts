@@ -2995,6 +2995,7 @@ const I18N = {
     tgTierAuto: "Auto",
     tgTierUser: "User (1x)",
     tgTierSponsor: "Sponsor (3x)",
+    tgTierUnlimited: "Unlimited",
     tgActRotate: "Rotate Key",
     tgActBan: "Suspend",
     tgActUnban: "Unsuspend",
@@ -3402,6 +3403,7 @@ const I18N = {
     tgTierAuto: "自动",
     tgTierUser: "默认 (1x)",
     tgTierSponsor: "贡献者 (3x)",
+    tgTierUnlimited: "无限制 (unlimited)",
     tgActRotate: "重置 Key",
     tgActBan: "封禁",
     tgActUnban: "解封",
@@ -4193,7 +4195,7 @@ function renderOverview(ov, opts = {}) {
     $("cfgPubMin").value = ov.publicLimits?.userPerMinute ?? 120;
     $("cfgPubDay").value = ov.publicLimits?.userPerDay ?? 2000;
     $("cfgPubTotalDay").value = ov.publicLimits?.userTotalPerDay ?? 10000;
-    $("cfgPubLicDay").value = ov.publicLimits?.userLicensePerDay ?? 300;
+    $("cfgPubLicDay").value = ov.publicLimits?.userLicensePerDay ?? 400;
     $("cfgPubConc").value = ov.publicLimits?.userConcurrency ?? 8;
     $("cfgPubInvalidQps").value = ov.publicLimits?.invalidKeyQps ?? 5;
     $("cfgPubMult").value = ov.publicLimits?.sponsorMultiplier ?? 3;
@@ -4966,15 +4968,16 @@ function renderTgUsers() {
   }
   list.innerHTML = users.map((u) => {
     const title = u.tgUsername ? "@" + u.tgUsername : (u.tgDisplayName || "TG " + u.tgUserId);
-    const tierCls = u.effectiveTier === "sponsor" ? "src-tag-native" : "src-tag-relay";
+    const isUnlim = u.effectiveTier === "unlimited";
+    const tierCls = isUnlim ? "src-tag-default" : u.effectiveTier === "sponsor" ? "src-tag-native" : "src-tag-relay";
     const statusTag = u.banned ? '<span class="src-tag-err">SUSPENDED</span>' : "";
     const linked = (u.accounts || []).map((a) => (a.username || a.dsid) + (a.status === "invalid" ? " (inactive)" : "")).join(", ");
     const metaParts = [
       "ID " + u.tgUserId,
       u.apiKeyPrefix || "-",
-      "Miss " + (u.usageToday?.totalMiss ?? 0) + "/" + (u.limits?.perDay ?? 2000),
-      "Total " + (u.usageToday?.totalRequests ?? 0) + "/" + (u.limits?.totalPerDay ?? 10000),
-      "License " + (u.usageToday?.licenseCount ?? 0) + "/" + (u.limits?.licensePerDay ?? 300),
+      "Miss " + (u.usageToday?.totalMiss ?? 0) + "/" + (isUnlim ? "∞" : (u.limits?.perDay ?? 2000)),
+      "Total " + (u.usageToday?.totalRequests ?? 0) + "/" + (isUnlim ? "∞" : (u.limits?.totalPerDay ?? 10000)),
+      "License " + (u.usageToday?.licenseCount ?? 0) + "/" + (isUnlim ? "∞" : (u.limits?.licensePerDay ?? 400)),
     ];
     if (linked) metaParts.push(linked);
     return '<div class="m3-item source-item' + (u.banned ? " disabled" : "") + '">' +
@@ -4994,6 +4997,7 @@ function renderTgUsers() {
             '<option value=""' + (!u.tierOverride ? " selected" : "") + ">" + escapeHtml(t("tgTierAuto")) + "</option>" +
             '<option value="user"' + (u.tierOverride === "user" ? " selected" : "") + ">" + escapeHtml(t("tgTierUser")) + "</option>" +
             '<option value="sponsor"' + (u.tierOverride === "sponsor" ? " selected" : "") + ">" + escapeHtml(t("tgTierSponsor")) + "</option>" +
+            '<option value="unlimited"' + (u.tierOverride === "unlimited" ? " selected" : "") + ">" + escapeHtml(t("tgTierUnlimited")) + "</option>" +
           "</select>" +
           '<button class="btn btn-ghost btn-xs" data-tg-act="revoke" data-uid="' + escapeHtml(u.tgUserId) + '" type="button">' + escapeHtml(t("tgActRotate")) + "</button>" +
           '<button class="btn btn-ghost btn-xs" data-tg-act="' + (u.banned ? "unban" : "ban") + '" data-uid="' + escapeHtml(u.tgUserId) + '" type="button">' + escapeHtml(u.banned ? t("tgActUnban") : t("tgActBan")) + "</button>" +
@@ -5232,7 +5236,7 @@ function formatLogCallerShort(rec) {
   const d = rec.detail || {};
   const label = d.userLabel || (d.tgUsername ? "@" + d.tgUsername : (d.tgDisplayName ? d.tgDisplayName : (d.tgUserId ? "tg:" + d.tgUserId : (d.userId || ""))));
   if (label) {
-    return "TG " + label + (d.tier === "sponsor" ? " (sponsor)" : "");
+    return "TG " + label + (d.tier === "unlimited" ? " (unlimited)" : d.tier === "sponsor" ? " (sponsor)" : "");
   }
   if (d.accessProfile === "public") {
     return d.host ? "Public (" + d.host + ")" : "Public API";
