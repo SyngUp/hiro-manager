@@ -171,6 +171,13 @@ export function buildAmdlConnectDeepLink(serverOrigin: string, ticket: string): 
   return `amdl://wrapper/connect?server=${encodeURIComponent(cleanServer)}&ticket=${encodeURIComponent(cleanTicket)}`;
 }
 
+export function buildWebDemoConnectUrl(demoOrigin: string, serverOrigin: string, ticket: string): string {
+  const cleanDemo = String(demoOrigin || "").trim().replace(/\/+$/, "");
+  const cleanServer = String(serverOrigin || "").trim().replace(/\/+$/, "");
+  const cleanTicket = String(ticket || "").trim();
+  return `${cleanDemo}/#wrapper-connect?server=${encodeURIComponent(cleanServer)}&ticket=${encodeURIComponent(cleanTicket)}`;
+}
+
 function escapeHtml(text: string): string {
   return String(text || "")
     .replace(/&/g, "&amp;")

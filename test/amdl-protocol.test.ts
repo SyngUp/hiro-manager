@@ -328,7 +328,8 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
     assert.equal(res.status, 200);
   };
 
-  // /newkey attaches an "Open in AMDL" inline button with https://hm.amdl.dev/connect/ctk_...
+  // /newkey attaches two buttons: "Open in AMDL" (desktop bridge) + "Open in Web Demo" (#wrapper-connect)
+  // with two independent single-use tickets so clicking one never burns the other.
   await sendBotCmd("/newkey", 1);
   const newKeyMsg = h.tgCalls.find((c) => c.method === "sendMessage");
   assert.ok(newKeyMsg);
@@ -342,6 +343,18 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
   assert.equal(connectUrl.origin, "https://hm.amdl.dev");
   assert.ok(connectUrl.pathname.startsWith("/connect/ctk_"));
   const ticket = connectUrl.pathname.slice("/connect/".length);
+
+  assert.ok(keyboard[0][1]);
+  assert.equal(keyboard[0][1].text, "Open in Web Demo");
+  const demoConnectUrl = new URL(keyboard[0][1].url);
+  assert.equal(demoConnectUrl.origin, "https://demo.amdl.dev");
+  assert.equal(demoConnectUrl.search, "");
+  assert.ok(demoConnectUrl.hash.startsWith("#wrapper-connect?"));
+  const demoParams = new URLSearchParams(demoConnectUrl.hash.slice("#wrapper-connect?".length));
+  assert.equal(demoParams.get("server"), "https://hm.amdl.dev");
+  const demoTicket = demoParams.get("ticket") || "";
+  assert.ok(demoTicket.startsWith("ctk_"));
+  assert.notEqual(demoTicket, ticket);
 
   // Demo host rejects /connect/* and /connect/redeem with 404.
   const demoBridge = await handleFetch(
@@ -422,6 +435,21 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
     { cache: h.cache },
   );
   assert.equal(replayRes.status, 410);
+
+  // The Web Demo button's independent ticket still redeems cleanly.
+  const demoTicketRedeem = await handleFetch(
+    new Request("https://hm.amdl.dev/connect/redeem", {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.20" },
+      body: JSON.stringify({ ticket: demoTicket }),
+    }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(demoTicketRedeem.status, 200);
+  const demoRedeemed = (await demoTicketRedeem.json()) as { data: { token: string } };
+  assert.equal(demoRedeemed.data.token, redeemed.data.token);
 
   // /mykey issues a fresh ticket; /revoke invalidates it immediately and issues a new working ticket.
   h.tgCalls.length = 0;

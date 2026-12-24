@@ -1,4 +1,5 @@
 import { evaluateSubscriptionStatus } from "amcore-hiro-ts/account";
+import { buildWebDemoConnectUrl } from "./connect-protocol.ts";
 import type { EventLogInput } from "./event-log.ts";
 import type { NativeEngineLike } from "./native-engine.ts";
 import {
@@ -382,21 +383,62 @@ export class TgBotController {
     return this.formatPublicBaseUrl(eff).replace(/^https?:\/\//i, "").replace(/\/+$/, "");
   }
 
+  private formatWebDemoBaseUrl(eff: EffectiveConfig): string {
+    const raw = String(eff.allowedOrigins || "").trim();
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim().replace(/\/+$/, "");
+      if (!trimmed) continue;
+      try {
+        const u = new URL(trimmed);
+        if (u.protocol === "https:" || u.protocol === "http:") {
+          return u.origin;
+        }
+      } catch {
+        // Ignore invalid origin entries.
+      }
+    }
+    return "";
+  }
+
   private buildConnectButtonMarkup(
     tgUserId: string,
     eff: EffectiveConfig,
-  ): { replyMarkup: Record<string, unknown>; connectUrl: string } | null {
+  ): {
+    replyMarkup: Record<string, unknown>;
+    connectUrl: string;
+    demoConnectUrl?: string;
+  } | null {
     if (!this.issueConnectTicket) return null;
-    const ticket = this.issueConnectTicket(tgUserId);
-    if (!ticket) return null;
+    const desktopTicket = this.issueConnectTicket(tgUserId);
+    if (!desktopTicket) return null;
     const base = this.formatPublicBaseUrl(eff);
-    const connectUrl = `${base}/connect/${encodeURIComponent(ticket)}`;
+    const connectUrl = `${base}/connect/${encodeURIComponent(desktopTicket)}`;
+    const row: Array<{ text: string; url: string }> = [{ text: "Open in AMDL", url: connectUrl }];
+
+    let demoConnectUrl: string | undefined;
+    const demoBase = this.formatWebDemoBaseUrl(eff);
+    if (demoBase) {
+      const demoTicket = this.issueConnectTicket(tgUserId);
+      if (demoTicket) {
+        demoConnectUrl = buildWebDemoConnectUrl(demoBase, base, demoTicket);
+        row.push({ text: "Open in Web Demo", url: demoConnectUrl });
+      }
+    }
     return {
       connectUrl,
+      demoConnectUrl,
       replyMarkup: {
-        inline_keyboard: [[{ text: "Open in AMDL", url: connectUrl }]],
+        inline_keyboard: [row],
       },
     };
+  }
+
+  private formatConnectHintLine(connectBtn: { demoConnectUrl?: string } | null): string {
+    if (!connectBtn) return "";
+    if (connectBtn.demoConnectUrl) {
+      return "Tap a button below to connect AMDL Desktop (2.7.3+) or Web Demo automatically (links expire in 5 min).";
+    }
+    return "Tap <b>Open in AMDL</b> below to connect automatically (requires AMDL Desktop 2.7.3+, expires in 5 min).";
   }
 
   private formatKeyCredentialsLines(apiKey: string, host: string): string[] {
@@ -604,9 +646,7 @@ export class TgBotController {
         "",
         ...credLines,
         "",
-        ...(connectBtn
-          ? ["Tap <b>Open in AMDL</b> below to connect automatically (requires AMDL Desktop 2.7.3+, expires in 5 min)."]
-          : []),
+        ...(connectBtn ? [this.formatConnectHintLine(connectBtn)] : []),
         "Send /quota to view your limits.",
       ].join("\n"),
       connectBtn ? { replyMarkup: connectBtn.replyMarkup } : undefined,
@@ -650,9 +690,7 @@ export class TgBotController {
         "<b>Your API key</b>",
         "",
         ...this.formatKeyCredentialsLines(plain, host),
-        ...(connectBtn
-          ? ["", "Tap <b>Open in AMDL</b> below to connect automatically (requires AMDL Desktop 2.7.3+, expires in 5 min)."]
-          : []),
+        ...(connectBtn ? ["", this.formatConnectHintLine(connectBtn)] : []),
       ].join("\n"),
       connectBtn ? { replyMarkup: connectBtn.replyMarkup } : undefined,
     );
@@ -702,9 +740,7 @@ export class TgBotController {
         "<b>API key replaced.</b> Your previous key has been revoked immediately.",
         "",
         ...this.formatKeyCredentialsLines(revoked.apiKey, host),
-        ...(connectBtn
-          ? ["", "Tap <b>Open in AMDL</b> below to connect automatically (requires AMDL Desktop 2.7.3+, expires in 5 min)."]
-          : []),
+        ...(connectBtn ? ["", this.formatConnectHintLine(connectBtn)] : []),
       ].join("\n"),
       connectBtn ? { replyMarkup: connectBtn.replyMarkup } : undefined,
     );

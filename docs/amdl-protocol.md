@@ -102,6 +102,26 @@ Response headers always include `Cache-Control: no-store`. Tickets are stored in
 5. **Cold-start & onboarding handling**:
    - Register `App.OnOpenURL` before `App.Run()` and buffer any launch URL until the UI and embedded backend are ready, then present the confirmation flow seamlessly (including during first-run setup).
 
+### 1.5 Browser WASM / Web Demo Handoff (`#wrapper-connect`)
+
+To let users upgrade a hosted Web Demo (e.g. `https://demo.amdl.dev`, which defaults to the shared rate-limited `/wrapper` backend) to their personal `hm.amdl.dev` API key in one click:
+
+```text
+https://<demo-origin>/#wrapper-connect?server=<https-url>&ticket=<opaque-ticket>
+```
+
+*(Also accepts direct-mode `&token=<bearer-token>`.)*
+
+- **Why URL hash (`#wrapper-connect`) instead of query string**:
+  1. Keeps the one-time ticket out of the demo host's HTTP request logs and `Referer` headers.
+  2. Preserves `location.search === ""` so returning visitors on `demo.amdl.dev` auto-enter straight into the WASM app without re-triggering the welcome wizard (zero changes needed to the `demo.amdl.dev` static host / `demo.js`).
+- **Separate single-use tickets**: Telegram Bot issues two independent single-use tickets per message — one for **Open in AMDL** (`https://hm.amdl.dev/connect/<ticket1>`) and one for **Open in Web Demo** (`https://demo.amdl.dev/#wrapper-connect?server=...&ticket=<ticket2>`) — so clicking one never burns the other.
+- **Browser WASM client behavior**:
+  - On `js/wasm` startup (and `hashchange`), inspect `window.location.hash` for `#wrapper-connect?...`.
+  - Immediately clear the fragment with `window.history.replaceState(null, "", location.pathname + location.search)` so refreshes do not replay it.
+  - Synthesize `amdl://wrapper/connect?<query>` and feed it into the **exact same confirmation modal, `POST <server>/connect/redeem` call, and `SetRemoteWrapper(server, token)` flow** as AMDL Desktop.
+  - `hm.amdl.dev` serves `Access-Control-Allow-Origin: *` and `Access-Control-Allow-Headers: Content-Type, Authorization` on both `/connect/redeem` and all wrapper API endpoints, so browser WASM calls it directly via CORS `fetch()`.
+
 ---
 
 ## 2. `/status` Rate & Concurrency Limits Advertisement (`data.limits`)
