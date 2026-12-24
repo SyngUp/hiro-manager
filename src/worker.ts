@@ -69,10 +69,23 @@ const apiKeyAuthByBinding = new WeakMap<
         userLabel: string;
         tier: TgUserTier;
         dailyTotalExceeded: boolean;
+        dailyMissExceeded: boolean;
         expiresAt: number;
       }
     >;
   }
+>();
+const localDailyMissBlockedByBinding = new WeakMap<
+  DurableObjectNamespaceLike,
+  { utcDay: string; subjects: Set<string> }
+>();
+const localDailyTotalBlockedByBinding = new WeakMap<
+  DurableObjectNamespaceLike,
+  { utcDay: string; subjects: Set<string> }
+>();
+const edgeRateLimitLogThrottleByBinding = new WeakMap<
+  object,
+  Map<string, { lastLoggedAt: number; suppressed: number }>
 >();
 const edgeQpsByBinding = new WeakMap<object, Map<string, number[]>>();
 const invalidKeyQpsByBinding = new WeakMap<object, Map<string, number[]>>();
@@ -394,7 +407,75 @@ function invalidateEdgeMeta(env: WorkerEnv): void {
     edgeMetaByBinding.delete(ns);
     edgeMetaFlightByBinding.delete(ns);
     apiKeyAuthByBinding.delete(ns);
+    localDailyMissBlockedByBinding.delete(ns);
+    localDailyTotalBlockedByBinding.delete(ns);
   }
+}
+
+function markLocalEdgeBlocked(
+  weak: WeakMap<DurableObjectNamespaceLike, { utcDay: string; subjects: Set<string> }>,
+  env: WorkerEnv,
+  utcDay: string,
+  subject: string,
+): void {
+  const ns = env.HIRO_MANAGER;
+  if (!ns || !subject) return;
+  let entry = weak.get(ns);
+  if (!entry || entry.utcDay !== utcDay) {
+    entry = { utcDay, subjects: new Set() };
+    weak.set(ns, entry);
+  }
+  if (entry.subjects.size >= 4096) {
+    const oldest = entry.subjects.values().next().value;
+    if (oldest !== undefined) entry.subjects.delete(oldest);
+  }
+  entry.subjects.add(subject);
+}
+
+function isLocallyEdgeBlocked(
+  weak: WeakMap<DurableObjectNamespaceLike, { utcDay: string; subjects: Set<string> }>,
+  env: WorkerEnv,
+  utcDay: string,
+  subject: string,
+): boolean {
+  const ns = env.HIRO_MANAGER;
+  if (!ns || !subject) return false;
+  const entry = weak.get(ns);
+  return Boolean(entry && entry.utcDay === utcDay && entry.subjects.has(subject));
+}
+
+function recordThrottledEdgeRateLimitLog(
+  env: WorkerEnv,
+  throttleKey: string,
+  buildEntry: (suppressed: number) => EventLogInput,
+  ctx?: ExecutionContextLike | null,
+  nowMs = Date.now(),
+  windowMs = 60_000,
+): void {
+  const scope: object = env.HIRO_MANAGER ?? fallbackQpsScope;
+  let map = edgeRateLimitLogThrottleByBinding.get(scope);
+  if (!map) {
+    map = new Map();
+    edgeRateLimitLogThrottleByBinding.set(scope, map);
+  }
+  const existing = map.get(throttleKey);
+  if (!existing) {
+    if (map.size >= 2048) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(throttleKey, { lastLoggedAt: nowMs, suppressed: 0 });
+    recordEdgeLogInIsolate(env, buildEntry(0), ctx, true);
+    return;
+  }
+  if (nowMs - existing.lastLoggedAt < windowMs) {
+    existing.suppressed++;
+    return;
+  }
+  const suppressed = existing.suppressed;
+  existing.lastLoggedAt = nowMs;
+  existing.suppressed = 0;
+  recordEdgeLogInIsolate(env, buildEntry(suppressed), ctx, true);
 }
 
 function parseEnvPositiveInt(raw: string | undefined, fallback: number): number {
@@ -549,6 +630,7 @@ async function verifyPublicApiKey(
       userLabel: string;
       tier: TgUserTier;
       dailyTotalExceeded: boolean;
+      dailyMissExceeded: boolean;
       cached: boolean;
     }
   | { ok: false; status: number; msg: string }
@@ -574,6 +656,7 @@ async function verifyPublicApiKey(
       userLabel: hit.userLabel,
       tier: hit.tier,
       dailyTotalExceeded: hit.dailyTotalExceeded,
+      dailyMissExceeded: hit.dailyMissExceeded,
       cached: true,
     };
   }
@@ -594,6 +677,7 @@ async function verifyPublicApiKey(
         tier?: TgUserTier;
         authEpoch?: number;
         dailyTotalExceeded?: boolean;
+        dailyMissExceeded?: boolean;
         msg?: string;
       }
     | null;
@@ -615,6 +699,7 @@ async function verifyPublicApiKey(
   const tgDisplayName = String(data.tgDisplayName || "").trim();
   const userLabel = String(data.userLabel || "").trim() || (tgUsername ? `@${tgUsername}` : `tg:${data.tgUserId}`);
   const dailyTotalExceeded = Boolean(data.dailyTotalExceeded);
+  const dailyMissExceeded = Boolean(data.dailyMissExceeded);
   bucket.entries.set(keyHash, {
     tgUserId: data.tgUserId,
     tgUsername,
@@ -622,6 +707,7 @@ async function verifyPublicApiKey(
     userLabel,
     tier,
     dailyTotalExceeded,
+    dailyMissExceeded,
     expiresAt: Date.now() + API_KEY_CACHE_TTL_MS,
   });
   return {
@@ -632,6 +718,7 @@ async function verifyPublicApiKey(
     userLabel,
     tier,
     dailyTotalExceeded,
+    dailyMissExceeded,
     cached: false,
   };
 }
@@ -767,6 +854,10 @@ async function loadEdgeMeta(env: WorkerEnv, nowMs = Date.now()): Promise<EdgeMet
               value: data,
               expiresAt: Date.now() + EDGE_META_TTL_MS,
             });
+            // Sync isolate-local daily block caches with authoritative /meta snapshot so
+            // admin quota increases or sponsor upgrades take effect within one /meta TTL.
+            localDailyMissBlockedByBinding.delete(ns);
+            localDailyTotalBlockedByBinding.delete(ns);
           }
           return data;
         }
@@ -1260,6 +1351,7 @@ export async function handleFetch(
   let authUserLabel = "";
   let authTier: TgUserTier | "" = "";
   let verifiedDailyTotalExceeded = false;
+  let verifiedDailyMissExceeded = false;
 
   if (isPublicProfile) {
     accessOrigin = (request.headers.get("origin") || "").trim();
@@ -1291,9 +1383,10 @@ export async function handleFetch(
         status: 429,
         latencyMs: elapsedMs,
       });
-      recordEdgeLogInIsolate(
+      recordThrottledEdgeRateLimitLog(
         env,
-        {
+        `ip:${meta.clientKey}|invalid-key-qps`,
+        (suppressed) => ({
           category: "edge",
           level: "warn",
           action: "rate-limit",
@@ -1302,16 +1395,17 @@ export async function handleFetch(
           status: 429,
           clientIp: meta.clientIp,
           durationMs: elapsedMs,
-          summary: `429 Invalid key QPS limit exceeded (${meta.clientKey})`,
+          summary: `429 Invalid key QPS limit exceeded (${meta.clientKey})${suppressed > 0 ? ` (+${suppressed} suppressed)` : ""}`,
           detail: {
             limitKind: "invalid-key-qps",
             invalidKeyQps,
+            ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
             accessProfile,
             ...meta,
           },
-        },
+        }),
         ctx,
-        true,
+        startedAt,
       );
       return jsonResponse(
         429,
@@ -1408,6 +1502,7 @@ export async function handleFetch(
     authUserLabel = verified.userLabel;
     authTier = verified.tier;
     verifiedDailyTotalExceeded = verified.dailyTotalExceeded;
+    verifiedDailyMissExceeded = verified.dailyMissExceeded;
   } else {
     const access = checkRequestAccess(request, effectiveEnv);
     if (!access.ok) {
@@ -1579,9 +1674,10 @@ export async function handleFetch(
       status: 429,
       latencyMs: elapsedMs,
     });
-    recordEdgeLogInIsolate(
+    recordThrottledEdgeRateLimitLog(
       env,
-      {
+      `${quotaSubject}|edge-qps`,
+      (suppressed) => ({
         category: "edge",
         level: "warn",
         action: "rate-limit",
@@ -1590,11 +1686,12 @@ export async function handleFetch(
         status: 429,
         clientIp: meta.clientIp,
         durationMs: elapsedMs,
-        summary: `429 Edge QPS limit exceeded (${authUserLabel || quotaSubject}, ${edgeQpsLimit}/s)`,
+        summary: `429 Edge QPS limit exceeded (${authUserLabel || quotaSubject}, ${edgeQpsLimit}/s)${suppressed > 0 ? ` (+${suppressed} suppressed)` : ""}`,
         detail: {
           routeKind: route.kind,
           limitKind: "edge-qps",
           edgeQpsLimit,
+          ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
           accessProfile,
           authKind: isPublicProfile ? "api-key" : "origin",
           ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId, tier: authTier || undefined } : {}),
@@ -1603,9 +1700,9 @@ export async function handleFetch(
           ...(authUserLabel ? { userLabel: authUserLabel } : {}),
           ...meta,
         },
-      },
+      }),
       ctx,
-      true,
+      startedAt,
     );
     return jsonResponse(
       429,
@@ -1619,6 +1716,7 @@ export async function handleFetch(
   const todayUtc = utcDayKey(startedAt);
   const blockedAtEdge =
     verifiedDailyTotalExceeded ||
+    isLocallyEdgeBlocked(localDailyTotalBlockedByBinding, env, todayUtc, quotaSubject) ||
     Boolean(
       edgeMeta?.dailyTotalBlocked &&
         edgeMeta.dailyTotalBlocked.utcDay === todayUtc &&
@@ -1645,9 +1743,10 @@ export async function handleFetch(
       status: 429,
       latencyMs: elapsedMs,
     });
-    recordEdgeLogInIsolate(
+    recordThrottledEdgeRateLimitLog(
       env,
-      {
+      `${quotaSubject}|daily-total`,
+      (suppressed) => ({
         category: "edge",
         level: "warn",
         action: "rate-limit",
@@ -1656,11 +1755,12 @@ export async function handleFetch(
         status: 429,
         clientIp: meta.clientIp,
         durationMs: elapsedMs,
-        summary: `429 Daily total request limit exceeded (${authUserLabel || quotaSubject})`,
+        summary: `429 Daily total request limit exceeded (${authUserLabel || quotaSubject})${suppressed > 0 ? ` (+${suppressed} suppressed)` : ""}`,
         detail: {
           routeKind: route.kind,
           limitKind: "daily-total",
           retryAfterSec,
+          ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
           accessProfile,
           authKind: isPublicProfile ? "api-key" : "origin",
           ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId, tier: authTier || undefined } : {}),
@@ -1669,9 +1769,9 @@ export async function handleFetch(
           ...(authUserLabel ? { userLabel: authUserLabel } : {}),
           ...meta,
         },
-      },
+      }),
       ctx,
-      true,
+      startedAt,
     );
     return jsonResponse(
       429,
@@ -1775,6 +1875,85 @@ export async function handleFetch(
     }
   }
 
+  // Block daily-miss-exhausted subjects right at Edge after L1 cache miss (zero DO wakeups),
+  // while still allowing L1 cache hits above and quota-exempt routes (/status, prefetch-key).
+  const missBlockedAtEdge =
+    !route.quotaExempt &&
+    (verifiedDailyMissExceeded ||
+      isLocallyEdgeBlocked(localDailyMissBlockedByBinding, env, todayUtc, quotaSubject) ||
+      Boolean(
+        edgeMeta?.dailyMissBlocked &&
+          edgeMeta.dailyMissBlocked.utcDay === todayUtc &&
+          edgeMeta.dailyMissBlocked.subjects.includes(quotaSubject),
+      ));
+  if (missBlockedAtEdge) {
+    const limitKind = isPublicProfile ? "user-per-day" : "ip-quota";
+    const retryAfterSec = secondsUntilNextUtcDay(startedAt);
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    recordEdgeHitInIsolate(env, route.kind, ctx, {
+      kind: "rate-limited",
+      region: route.region,
+      keyFormat: route.targetKeyFormat || "",
+      accessProfile,
+      clientKey: quotaSubject,
+    });
+    writeHiroAnalytics(env, meta, {
+      routeKind: route.kind,
+      cacheState: "NONE",
+      outcome: "rate-limited",
+      limitKind,
+      accessProfile,
+      authTier: isPublicProfile ? (authTier || "user") : "origin",
+      userLabel: authUserLabel || (authUserId ? `tg:${authUserId}` : ""),
+      status: 429,
+      latencyMs: elapsedMs,
+    });
+    recordThrottledEdgeRateLimitLog(
+      env,
+      `${quotaSubject}|${limitKind}`,
+      (suppressed) => ({
+        category: "edge",
+        level: "warn",
+        action: "rate-limit",
+        method,
+        path: meta.requestPath,
+        status: 429,
+        cacheState: "NONE",
+        clientIp: meta.clientIp,
+        durationMs: elapsedMs,
+        summary: `429 ${limitKind} blocked at edge (${authUserLabel || quotaSubject})${suppressed > 0 ? ` (+${suppressed} suppressed)` : ""}`,
+        detail: {
+          routeKind: route.kind,
+          limitKind,
+          edgeBlocked: true,
+          retryAfterSec,
+          ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
+          accessProfile,
+          authKind: isPublicProfile ? "api-key" : "origin",
+          ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId, tier: authTier || undefined } : {}),
+          ...(authUsername ? { tgUsername: authUsername } : {}),
+          ...(authDisplayName ? { tgDisplayName: authDisplayName } : {}),
+          ...(authUserLabel ? { userLabel: authUserLabel } : {}),
+          ...meta,
+        },
+      }),
+      ctx,
+      startedAt,
+    );
+    return jsonResponse(
+      429,
+      {
+        code: 429,
+        msg: isPublicProfile
+          ? "Daily cache-miss quota exceeded for this API key; resets at 00:00 UTC"
+          : "Daily cache-miss quota exceeded for this client; resets at 00:00 UTC",
+      },
+      accessOrigin,
+      { "retry-after": String(retryAfterSec), "x-relay-limit-kind": limitKind },
+      corsOpts,
+    );
+  }
+
   if (!env.HIRO_MANAGER) {
     return jsonResponse(503, { code: 503, msg: "HiroManager DO binding missing" }, accessOrigin, {}, corsOpts);
   }
@@ -1835,6 +2014,15 @@ export async function handleFetch(
   if (attemptsHdr) extraHeaders["x-relay-attempts"] = attemptsHdr;
   const limitKindHdr = doResponse.headers.get("x-relay-limit-kind") || "";
   if (limitKindHdr) extraHeaders["x-relay-limit-kind"] = limitKindHdr;
+
+  if (doResponse.status === 429) {
+    if (doResponse.headers.get("x-relay-daily-miss-exhausted") === "1") {
+      markLocalEdgeBlocked(localDailyMissBlockedByBinding, env, todayUtc, quotaSubject);
+    }
+    if (doResponse.headers.get("x-relay-daily-total-exhausted") === "1") {
+      markLocalEdgeBlocked(localDailyTotalBlockedByBinding, env, todayUtc, quotaSubject);
+    }
+  }
 
   writeHiroAnalytics(env, meta, {
     routeKind: route.kind,

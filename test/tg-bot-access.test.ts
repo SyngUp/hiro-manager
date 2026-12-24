@@ -1417,3 +1417,103 @@ test("telemetry, WAE, logs, landing link, and admin UI capture caller identity, 
   assert.match(uiHtml, /weightPrimaryShare/);
   assert.match(uiHtml, /logsMetaSource/);
 });
+
+test("daily-miss-exhausted clients are blocked at Edge with zero DO /relay calls, throttled 429 logs, L1 hits preserved, and unblocked on quota raise", async () => {
+  const sharedSql = makeSql();
+  const h = makeHarness({
+    sql: sharedSql,
+    envOverrides: {
+      IP_EDGE_QPS: "100",
+      IP_ORIGIN_QPS: "100",
+      IP_PER_DAY: "2",
+      IP_TOTAL_PER_DAY: "100",
+    },
+  });
+  const ipHeaders = {
+    origin: "https://demo.amdl.dev",
+    "cf-connecting-ip": "2a00:1d35:3d4d:7b00:1111:2222:3333:4444",
+  };
+  const adminHeaders = { authorization: "Bearer super-admin-password", "content-type": "application/json" };
+
+  // 1. First 2 distinct misses succeed (exhausting IP_PER_DAY = 2) and warm L1 cache for track 88001.
+  const r1 = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=88001", { headers: ipHeaders }), h.env, null, { cache: h.cache });
+  const r2 = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=88002", { headers: ipHeaders }), h.env, null, { cache: h.cache });
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+
+  // 2. 3rd miss hits DO once -> DO returns 429 ip-quota and flags isolate-local edge block immediately.
+  const r3 = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=88003", { headers: ipHeaders }), h.env, null, { cache: h.cache });
+  assert.equal(r3.status, 429);
+  assert.equal(r3.headers.get("x-relay-limit-kind"), "ip-quota");
+
+  // 3. Subsequent 5 misses are blocked right at Edge with ZERO /relay DO calls!
+  h.doFetches.length = 0;
+  for (let i = 4; i <= 8; i++) {
+    const r = await handleFetch(
+      new Request(`https://demo.amdl.dev/m3u8?adamId=8800${i}`, { headers: ipHeaders }),
+      h.env,
+      null,
+      { cache: h.cache },
+    );
+    assert.equal(r.status, 429);
+    assert.equal(r.headers.get("x-relay-limit-kind"), "ip-quota");
+    assert.ok(Number(r.headers.get("retry-after")) > 0);
+  }
+  const relayCalls = h.doFetches.filter((p) => p === "/relay");
+  assert.equal(relayCalls.length, 0, `expected 0 DO /relay calls while edge-blocked, got: ${h.doFetches.join(",")}`);
+
+  // 4. 60s log throttling collapses the 5 edge 429s into a single edge log row (no SQLite log storm).
+  const logsRes = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/logs?category=edge&status=429", { headers: adminHeaders }),
+    h.env,
+  );
+  const logsJson = (await logsRes.json()) as { items: Array<{ summary: string; detail: { edgeBlocked?: boolean } }> };
+  assert.equal(logsJson.items.length, 1);
+  assert.equal(logsJson.items[0]?.detail.edgeBlocked, true);
+
+  // 5. L1 cache hit (track 88001) and quota-exempt /status are still served normally!
+  const l1Hit = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=88001", { headers: ipHeaders }), h.env, null, { cache: h.cache });
+  assert.equal(l1Hit.status, 200);
+  assert.equal(l1Hit.headers.get("x-relay-cache"), "EDGE-HIT");
+
+  const stRes = await handleFetch(new Request("https://demo.amdl.dev/status", { headers: ipHeaders }), h.env, null, { cache: h.cache });
+  assert.equal(stRes.status, 200);
+
+  // 6. Fresh cold-start isolate receives dailyMissBlocked via /meta and blocks at Edge on attempt #1 (0 /relay calls).
+  const hCold = makeHarness({
+    sql: sharedSql,
+    envOverrides: {
+      IP_EDGE_QPS: "100",
+      IP_ORIGIN_QPS: "100",
+      IP_PER_DAY: "2",
+      IP_TOTAL_PER_DAY: "100",
+    },
+  });
+  const coldBlocked = await handleFetch(
+    new Request("https://demo.amdl.dev/m3u8?adamId=88009", { headers: ipHeaders }),
+    hCold.env,
+    null,
+    { cache: hCold.cache },
+  );
+  assert.equal(coldBlocked.status, 429);
+  assert.equal(coldBlocked.headers.get("x-relay-limit-kind"), "ip-quota");
+  assert.equal(hCold.doFetches.filter((p) => p === "/relay").length, 0);
+
+  // 7. Raising ipPerDay in /admin/config invalidates edge block and immediately allows new misses again.
+  const raiseRes = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/config", {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({ ipPerDay: 10 }),
+    }),
+    h.env,
+  );
+  assert.equal(raiseRes.status, 200);
+  const unblocked = await handleFetch(
+    new Request("https://demo.amdl.dev/m3u8?adamId=88010", { headers: ipHeaders }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(unblocked.status, 200);
+});

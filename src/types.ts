@@ -338,4 +338,8 @@ export interface EdgeMeta {
     utcDay: string;
     subjects: string[];
   };
+  dailyMissBlocked?: {
+    utcDay: string;
+    subjects: string[];
+  };
 }

@@ -1140,6 +1140,70 @@ export class TgAccessStore {
     return { utcDay: day, subjects: out };
   }
 
+  listDailyMissExceededSubjects(
+    nowMs: number,
+    ipPerDay: number,
+    publicLimits: PublicRateLimitsConfig,
+    globalConcurrency: number,
+    maxItems = 2000,
+  ): { utcDay: string; subjects: string[] } {
+    const day = utcDayKey(nowMs);
+    const out: string[] = [];
+
+    if (!this.sql) {
+      for (const [k, usage] of this.memIpQuota) {
+        if (!k.endsWith(`|${day}`)) continue;
+        if (usage.totalMiss >= ipPerDay) {
+          out.push(`ip:${k.slice(0, -(day.length + 1))}`);
+          if (out.length >= maxItems) return { utcDay: day, subjects: out };
+        }
+      }
+      for (const [k, usage] of this.memQuota) {
+        if (!k.endsWith(`|${day}`)) continue;
+        const uid = k.slice(0, -(day.length + 1));
+        const user = this.getUser(uid);
+        if (!user) continue;
+        const tier = this.getEffectiveTier(user);
+        const limits = computeEffectiveUserLimits(tier, publicLimits, globalConcurrency);
+        if (usage.totalMiss >= limits.perDay) {
+          out.push(`tg:${uid}`);
+          if (out.length >= maxItems) return { utcDay: day, subjects: out };
+        }
+      }
+      return { utcDay: day, subjects: out };
+    }
+
+    for (const row of this.sql.exec(
+      "SELECT client_key FROM ip_quota_daily WHERE utc_day = ? AND total_miss >= ? ORDER BY total_miss DESC LIMIT ?",
+      day,
+      ipPerDay,
+      maxItems,
+    )) {
+      out.push(`ip:${String(row.client_key)}`);
+    }
+    if (out.length >= maxItems) return { utcDay: day, subjects: out };
+
+    const minUserThreshold = Math.max(1, publicLimits.userPerDay);
+    for (const row of this.sql.exec(
+      "SELECT tg_user_id, total_miss FROM tg_quota_daily WHERE utc_day = ? AND total_miss >= ? ORDER BY total_miss DESC LIMIT ?",
+      day,
+      minUserThreshold,
+      maxItems,
+    )) {
+      const uid = String(row.tg_user_id);
+      const totalMiss = Number(row.total_miss) || 0;
+      const user = this.getUser(uid);
+      if (!user) continue;
+      const tier = this.getEffectiveTier(user);
+      const limits = computeEffectiveUserLimits(tier, publicLimits, globalConcurrency);
+      if (totalMiss >= limits.perDay) {
+        out.push(`tg:${uid}`);
+        if (out.length >= maxItems) break;
+      }
+    }
+    return { utcDay: day, subjects: out };
+  }
+
   listUsersForAdmin(
     nowMs: number,
     publicLimits: PublicRateLimitsConfig,

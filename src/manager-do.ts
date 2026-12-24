@@ -499,6 +499,7 @@ export class HiroManagerCoordinator {
   private readonly userSecond = new Map<string, number[]>();
   private readonly userMinute = new Map<string, number[]>();
   private readonly globalMinute: number[] = [];
+  private readonly rateLimitLogThrottle = new Map<string, { lastLoggedAt: number; suppressed: number }>();
   private cachedSourceSamples: SourceScalingSample[] = [];
   private sourceSamplesReady = false;
   private readonly inflight = new Map<string, Promise<RelayResult>>();
@@ -875,12 +876,43 @@ export class HiroManagerCoordinator {
     }
   }
 
+  private consumeRateLimitLogWindow(
+    key: string,
+    nowMs: number,
+    windowMs = 60_000,
+  ): { shouldLog: boolean; suppressed: number } {
+    const existing = this.rateLimitLogThrottle.get(key);
+    if (!existing) {
+      if (this.rateLimitLogThrottle.size >= 2048) {
+        const oldest = this.rateLimitLogThrottle.keys().next().value;
+        if (oldest !== undefined) this.rateLimitLogThrottle.delete(oldest);
+      }
+      this.rateLimitLogThrottle.set(key, { lastLoggedAt: nowMs, suppressed: 0 });
+      return { shouldLog: true, suppressed: 0 };
+    }
+    if (nowMs - existing.lastLoggedAt < windowMs) {
+      existing.suppressed++;
+      return { shouldLog: false, suppressed: existing.suppressed };
+    }
+    const suppressed = existing.suppressed;
+    existing.lastLoggedAt = nowMs;
+    existing.suppressed = 0;
+    return { shouldLog: true, suppressed };
+  }
+
   private async handleEdgeMeta(): Promise<Response> {
     await this.ensureSourceSamples();
     const eff = this.effectiveConfig();
+    const now = this.now();
     const dailyTotalBlocked = this.tgStore.listDailyTotalExceededSubjects(
-      this.now(),
+      now,
       eff.limits.ipTotalPerDay,
+      eff.publicLimits,
+      eff.limits.globalConcurrency,
+    );
+    const dailyMissBlocked = this.tgStore.listDailyMissExceededSubjects(
+      now,
+      eff.limits.ipPerDay,
       eff.publicLimits,
       eff.limits.globalConcurrency,
     );
@@ -906,6 +938,7 @@ export class HiroManagerCoordinator {
         sponsorRateMultiplier: eff.publicLimits.sponsorRateMultiplier,
       },
       dailyTotalBlocked,
+      dailyMissBlocked,
     });
   }
 
@@ -933,6 +966,7 @@ export class HiroManagerCoordinator {
       eff.limits.globalConcurrency,
     );
     const dailyTotalCheck = this.tgStore.checkUserDailyTotalAllowed(res.user.tgUserId, userLimits, now);
+    const dailyMissExceeded = dailyTotalCheck.usage.totalMiss >= userLimits.perDay;
     return jsonReply(200, {
       ok: true,
       tgUserId: res.user.tgUserId,
@@ -942,6 +976,7 @@ export class HiroManagerCoordinator {
       tier: res.effectiveTier,
       authEpoch: eff.authEpoch,
       dailyTotalExceeded: !dailyTotalCheck.ok,
+      dailyMissExceeded,
     });
   }
 
@@ -1557,23 +1592,27 @@ export class HiroManagerCoordinator {
               keyFormat: resolvedKeyFormat,
               accessProfile,
             });
-            logRelay({
-              level: "warn",
-              status: 429,
-              cacheState: "MISS",
-              summary: `429 ${dailyCheck.limitKind} exceeded (tg:${authUserId})`,
-              detail: {
-                limitKind: dailyCheck.limitKind,
-                retryAfterSec: dailyCheck.retryAfterSec,
-                tier: publicUserLimits.tier,
-                totalMiss: dailyCheck.usage.totalMiss,
-                perDay: publicUserLimits.perDay,
-                licenseCount: dailyCheck.usage.licenseCount,
-                licensePerDay: publicUserLimits.licensePerDay,
-                totalRequests: dailyCheck.usage.totalRequests,
-                totalPerDay: publicUserLimits.totalPerDay,
-              },
-            });
+            const rlWin = this.consumeRateLimitLogWindow(`tg:${authUserId}|${dailyCheck.limitKind}`, nowMs);
+            if (rlWin.shouldLog) {
+              logRelay({
+                level: "warn",
+                status: 429,
+                cacheState: "MISS",
+                summary: `429 ${dailyCheck.limitKind} exceeded (tg:${authUserId})${rlWin.suppressed > 0 ? ` (+${rlWin.suppressed} suppressed)` : ""}`,
+                detail: {
+                  limitKind: dailyCheck.limitKind,
+                  retryAfterSec: dailyCheck.retryAfterSec,
+                  ...(rlWin.suppressed > 0 ? { suppressedCount: rlWin.suppressed } : {}),
+                  tier: publicUserLimits.tier,
+                  totalMiss: dailyCheck.usage.totalMiss,
+                  perDay: publicUserLimits.perDay,
+                  licenseCount: dailyCheck.usage.licenseCount,
+                  licensePerDay: publicUserLimits.licensePerDay,
+                  totalRequests: dailyCheck.usage.totalRequests,
+                  totalPerDay: publicUserLimits.totalPerDay,
+                },
+              });
+            }
             return jsonReply(
               429,
               {
@@ -1588,6 +1627,8 @@ export class HiroManagerCoordinator {
               {
                 "retry-after": String(dailyCheck.retryAfterSec),
                 "x-relay-limit-kind": dailyCheck.limitKind,
+                ...(dailyCheck.limitKind === "user-per-day" ? { "x-relay-daily-miss-exhausted": "1" } : {}),
+                ...(dailyCheck.limitKind === "daily-total" ? { "x-relay-daily-total-exhausted": "1" } : {}),
               },
             );
           }
@@ -1706,20 +1747,24 @@ export class HiroManagerCoordinator {
               keyFormat: resolvedKeyFormat,
               accessProfile,
             });
-            logRelay({
-              level: "warn",
-              status: 429,
-              cacheState: "MISS",
-              summary: `429 ${ipDailyCheck.limitKind} exceeded (${clientKey})`,
-              detail: {
-                limitKind: ipDailyCheck.limitKind,
-                retryAfterSec: ipDailyCheck.retryAfterSec,
-                totalMiss: ipDailyCheck.usage.totalMiss,
-                ipPerDay: eff.limits.ipPerDay,
-                totalRequests: ipDailyCheck.usage.totalRequests,
-                ipTotalPerDay: eff.limits.ipTotalPerDay,
-              },
-            });
+            const rlWin = this.consumeRateLimitLogWindow(`ip:${clientKey}|${ipDailyCheck.limitKind}`, nowMs);
+            if (rlWin.shouldLog) {
+              logRelay({
+                level: "warn",
+                status: 429,
+                cacheState: "MISS",
+                summary: `429 ${ipDailyCheck.limitKind} exceeded (${clientKey})${rlWin.suppressed > 0 ? ` (+${rlWin.suppressed} suppressed)` : ""}`,
+                detail: {
+                  limitKind: ipDailyCheck.limitKind,
+                  retryAfterSec: ipDailyCheck.retryAfterSec,
+                  ...(rlWin.suppressed > 0 ? { suppressedCount: rlWin.suppressed } : {}),
+                  totalMiss: ipDailyCheck.usage.totalMiss,
+                  ipPerDay: eff.limits.ipPerDay,
+                  totalRequests: ipDailyCheck.usage.totalRequests,
+                  ipTotalPerDay: eff.limits.ipTotalPerDay,
+                },
+              });
+            }
             return jsonReply(
               429,
               {
@@ -1732,6 +1777,8 @@ export class HiroManagerCoordinator {
               {
                 "retry-after": String(ipDailyCheck.retryAfterSec),
                 "x-relay-limit-kind": ipDailyCheck.limitKind,
+                ...(ipDailyCheck.limitKind === "ip-quota" ? { "x-relay-daily-miss-exhausted": "1" } : {}),
+                ...(ipDailyCheck.limitKind === "daily-total" ? { "x-relay-daily-total-exhausted": "1" } : {}),
               },
             );
           }
