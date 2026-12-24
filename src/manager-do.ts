@@ -8,6 +8,7 @@ import {
   normalizeRegionsList,
   resolveEffectiveConfig,
   resolveTargetKeyFormatForOutput,
+  type SourceScalingSample,
 } from "./do-store.ts";
 import {
   EafpPoolTracker,
@@ -52,7 +53,6 @@ import type {
   EffectiveConfig,
   KeyFormat,
   OutputCapabilitiesConfig,
-  RateLimitsConfig,
   RelayResult,
   SqlStorageLike,
   StoredRuntimeConfig,
@@ -64,8 +64,8 @@ import { WorkersHttpClient, type TcpConnectFn, type TlsConnectFn } from "./worke
 
 export { parseBridgeUrl };
 
+const SECOND_MS = 1_000;
 const MINUTE_MS = 60_000;
-const DAY_MS = 86_400_000;
 const DEFAULT_PLAYBACK_TIMEOUT_MS = 10_000;
 const DEFAULT_OTHER_TIMEOUT_MS = 12_000;
 const DEFAULT_PLAYBACK_SLOT_WAIT_MS = 2_000;
@@ -488,11 +488,14 @@ export class HiroManagerCoordinator {
 
   private readonly globalSem: Semaphore;
   private readonly ipSemaphores = new Map<string, Semaphore>();
+  private readonly ipSecond = new Map<string, number[]>();
   private readonly ipMinute = new Map<string, number[]>();
-  private readonly ipDay = new Map<string, number[]>();
   private readonly userSemaphores = new Map<string, Semaphore>();
+  private readonly userSecond = new Map<string, number[]>();
   private readonly userMinute = new Map<string, number[]>();
   private readonly globalMinute: number[] = [];
+  private cachedSourceSamples: SourceScalingSample[] = [];
+  private sourceSamplesReady = false;
   private readonly inflight = new Map<string, Promise<RelayResult>>();
   private readonly waitUntilFn?: (promise: Promise<unknown>) => void;
   private lastSweepAt = 0;
@@ -585,6 +588,7 @@ export class HiroManagerCoordinator {
       onSourceActivated: (accountId) => {
         this.sourceMeta.setEnabled(accountId, true);
         this.eafp.resetSource(accountId);
+        this.sourceSamplesReady = false;
       },
       onSourceRemoved: (accountId) => {
         this.sourceMeta.delete(accountId);
@@ -594,6 +598,7 @@ export class HiroManagerCoordinator {
         if (cfg.defaultSourceId === accountId) {
           this.configStore.save({ defaultSourceId: "" });
         }
+        this.sourceSamplesReady = false;
       },
       onAuthChanged: () => {
         this.configStore.bumpAuthEpoch();
@@ -614,8 +619,17 @@ export class HiroManagerCoordinator {
     this.globalSem = new Semaphore(effective.limits.globalConcurrency, MAX_GLOBAL_WAITERS);
   }
 
-  effectiveConfig(): EffectiveConfig {
-    return resolveEffectiveConfig(this.env, this.configStore.load());
+  effectiveConfig(sources?: ReadonlyArray<SourceScalingSample>): EffectiveConfig {
+    return resolveEffectiveConfig(
+      this.env,
+      this.configStore.load(),
+      sources ?? this.cachedSourceSamples,
+    );
+  }
+
+  private async ensureSourceSamples(): Promise<void> {
+    if (this.sourceSamplesReady) return;
+    await this.listUnifiedSources();
   }
 
   private syncLimits(effective: EffectiveConfig): void {
@@ -684,13 +698,20 @@ export class HiroManagerCoordinator {
       s.limits = this.sourceMeta.getLimits(s.id);
       s.health = this.eafp.getHealthView(s.id, now);
     }
+    this.cachedSourceSamples = sources.map((s) => ({
+      kind: s.kind,
+      enabled: s.enabled,
+      limits: s.limits,
+    }));
+    this.sourceSamplesReady = true;
+    this.syncLimits(this.effectiveConfig(this.cachedSourceSamples));
     return sources;
   }
 
   private async buildOverviewPayload(range: TelemetryRange = "24h"): Promise<Record<string, unknown>> {
     this.sweepIfNeeded();
-    const eff = this.effectiveConfig();
-    const sources = await this.listUnifiedSources(eff);
+    const sources = await this.listUnifiedSources();
+    const eff = this.effectiveConfig(sources);
     const now = this.now();
     const cache = this.l2.stats(now);
     pruneWindow(this.globalMinute, now - MINUTE_MS);
@@ -727,23 +748,31 @@ export class HiroManagerCoordinator {
         publicApiHosts: eff.stored.publicApiHosts,
         publicApiBaseUrl: eff.stored.publicApiBaseUrl,
         tgBotUsername: eff.stored.tgBotUsername,
+        ipEdgeQps: eff.stored.ipEdgeQps,
+        ipOriginQps: eff.stored.ipOriginQps,
         ipPerMinute: eff.stored.ipPerMinute,
         ipPerDay: eff.stored.ipPerDay,
+        ipTotalPerDay: eff.stored.ipTotalPerDay,
         ipConcurrency: eff.stored.ipConcurrency,
         globalConcurrency: eff.stored.globalConcurrency,
         globalPerMinute: eff.stored.globalPerMinute,
+        publicUserEdgeQps: eff.stored.publicUserEdgeQps,
+        publicUserOriginQps: eff.stored.publicUserOriginQps,
         publicUserPerMinute: eff.stored.publicUserPerMinute,
         publicUserPerDay: eff.stored.publicUserPerDay,
         publicUserLicensePerDay: eff.stored.publicUserLicensePerDay,
+        publicUserTotalPerDay: eff.stored.publicUserTotalPerDay,
         publicUserConcurrency: eff.stored.publicUserConcurrency,
+        publicInvalidKeyQps: eff.stored.publicInvalidKeyQps,
         publicSponsorMultiplier: eff.stored.publicSponsorMultiplier,
+        publicSponsorRateMultiplier: eff.stored.publicSponsorRateMultiplier,
         publicMaxAccountsPerUser: eff.stored.publicMaxAccountsPerUser,
       },
       metrics: {
         cache,
         activeGlobalInFlight: this.globalSem.active,
         globalMissLastMinute: this.globalMinute.length,
-        activeClients24h: this.ipDay.size,
+        activeClients24h: this.tgStore.countActiveIpClientsToday(now),
         inflightFlights: this.inflight.size,
       },
       telemetry,
@@ -759,6 +788,7 @@ export class HiroManagerCoordinator {
     if (path === "/meta") return this.handleEdgeMeta();
     if (path === "/auth/verify") return this.handleAuthVerify(request);
     if (path === "/tg/webhook") return this.handleTgWebhook(request);
+    if (path === "/quota/edge") return this.handleEdgeQuotaBatch(request);
     if (path === "/metrics/edge") return this.handleEdgeMetricsBatch(request);
     if (path === "/logs/edge") return this.handleEdgeLogsBatch(request);
     if (path.startsWith("/admin/")) return this.handleAdmin(request, path);
@@ -822,8 +852,30 @@ export class HiroManagerCoordinator {
     }
   }
 
-  private handleEdgeMeta(): Response {
+  private async handleEdgeQuotaBatch(request: Request): Promise<Response> {
+    if (request.method.toUpperCase() !== "POST") {
+      return jsonReply(405, { ok: false, msg: "Method not allowed" });
+    }
+    try {
+      const body = (await request.json()) as { items?: Array<{ subject: string; count: number }> };
+      if (Array.isArray(body?.items)) {
+        this.tgStore.recordEdgeTotalsBatch(body.items, this.now());
+      }
+      return jsonReply(200, { ok: true });
+    } catch {
+      return jsonReply(400, { ok: false, msg: "Invalid quota batch" });
+    }
+  }
+
+  private async handleEdgeMeta(): Promise<Response> {
+    await this.ensureSourceSamples();
     const eff = this.effectiveConfig();
+    const dailyTotalBlocked = this.tgStore.listDailyTotalExceededSubjects(
+      this.now(),
+      eff.limits.ipTotalPerDay,
+      eff.publicLimits,
+      eff.limits.globalConcurrency,
+    );
     return jsonReply(200, {
       cacheEpoch: eff.cacheEpoch,
       authEpoch: eff.authEpoch,
@@ -834,6 +886,18 @@ export class HiroManagerCoordinator {
       tgBotUsername: eff.tgBotUsername,
       output: eff.output,
       publicOutput: eff.publicOutput,
+      limits: {
+        ipEdgeQps: eff.limits.ipEdgeQps,
+        ipTotalPerDay: eff.limits.ipTotalPerDay,
+      },
+      publicLimits: {
+        userEdgeQps: eff.publicLimits.userEdgeQps,
+        userTotalPerDay: eff.publicLimits.userTotalPerDay,
+        invalidKeyQps: eff.publicLimits.invalidKeyQps,
+        sponsorMultiplier: eff.publicLimits.sponsorMultiplier,
+        sponsorRateMultiplier: eff.publicLimits.sponsorRateMultiplier,
+      },
+      dailyTotalBlocked,
     });
   }
 
@@ -847,17 +911,26 @@ export class HiroManagerCoordinator {
     } catch {
       return jsonReply(400, { ok: false, msg: "Invalid JSON body" });
     }
+    await this.ensureSourceSamples();
     const res = await this.tgStore.verifyApiKey(String(body?.apiKey || ""));
     const eff = this.effectiveConfig();
     if (!res.ok) {
       return jsonReply(res.status, { ok: false, msg: res.msg, banned: Boolean(res.banned), authEpoch: eff.authEpoch });
     }
-    this.tgStore.touchLastUsed(res.user.tgUserId, this.now());
+    const now = this.now();
+    this.tgStore.touchLastUsed(res.user.tgUserId, now);
+    const userLimits = computeEffectiveUserLimits(
+      res.effectiveTier,
+      eff.publicLimits,
+      eff.limits.globalConcurrency,
+    );
+    const dailyTotalCheck = this.tgStore.checkUserDailyTotalAllowed(res.user.tgUserId, userLimits, now);
     return jsonReply(200, {
       ok: true,
       tgUserId: res.user.tgUserId,
       tier: res.effectiveTier,
       authEpoch: eff.authEpoch,
+      dailyTotalExceeded: !dailyTotalCheck.ok,
     });
   }
 
@@ -871,7 +944,11 @@ export class HiroManagerCoordinator {
     } catch {
       return jsonReply(400, { ok: false, msg: "Invalid Telegram update JSON" });
     }
+    await this.ensureSourceSamples();
     const result = await this.tgBot.handleWebhookUpdate(update);
+    if (!this.sourceSamplesReady) {
+      await this.listUnifiedSources();
+    }
     const headers: Record<string, string> = {};
     if (result.invalidateMeta) headers["x-tg-invalidate-meta"] = "1";
     return jsonReply(200, { ok: result.ok, action: result.action }, headers);
@@ -908,7 +985,8 @@ export class HiroManagerCoordinator {
       return jsonReply(400, { code: 400, msg: "Missing relay target" });
     }
 
-    const eff = this.effectiveConfig();
+    await this.ensureSourceSamples();
+    let eff = this.effectiveConfig();
     const profileOutput = accessProfile === "public" ? eff.publicOutput : eff.output;
     this.syncLimits(eff);
     this.sweepIfNeeded();
@@ -1023,9 +1101,100 @@ export class HiroManagerCoordinator {
       resolvedKeyFormat = "aes128cbc";
     }
 
+    let publicUserLimits: ReturnType<typeof computeEffectiveUserLimits> | null = null;
+    if (accessProfile === "public") {
+      const tgUser = authUserId ? this.tgStore.getUser(authUserId) : null;
+      if (!tgUser) {
+        return jsonReply(401, { code: 401, msg: "Invalid API key" });
+      }
+      if (tgUser.banned) {
+        return jsonReply(403, {
+          code: 403,
+          msg: tgUser.banReason ? `API key suspended: ${tgUser.banReason}` : "API key suspended",
+        });
+      }
+      const nowMs = this.now();
+      this.tgStore.touchLastUsed(tgUser.tgUserId, nowMs);
+      const effectiveTier = this.tgStore.getEffectiveTier(tgUser);
+      publicUserLimits = computeEffectiveUserLimits(
+        effectiveTier,
+        eff.publicLimits,
+        eff.limits.globalConcurrency,
+      );
+      const totalCheck = this.tgStore.checkUserDailyTotalAllowed(tgUser.tgUserId, publicUserLimits, nowMs);
+      if (!totalCheck.ok) {
+        this.telemetry.recordEvent({
+          nowMs,
+          routeKind,
+          kind: "rate-limited",
+          clientKey: `tg:${tgUser.tgUserId}`,
+          region,
+          keyFormat: resolvedKeyFormat,
+        });
+        logRelay({
+          level: "warn",
+          status: 429,
+          cacheState: "NONE",
+          summary: `429 Daily total requests exceeded (tg:${tgUser.tgUserId})`,
+          detail: {
+            limitKind: "daily-total",
+            retryAfterSec: totalCheck.retryAfterSec,
+            tier: publicUserLimits.tier,
+            totalRequests: totalCheck.usage.totalRequests,
+            totalPerDay: publicUserLimits.totalPerDay,
+          },
+        });
+        return jsonReply(
+          429,
+          { code: 429, msg: "Daily total request limit exceeded for this API key" },
+          { "retry-after": String(totalCheck.retryAfterSec), "x-relay-limit-kind": "daily-total" },
+        );
+      }
+    } else {
+      const nowMs = this.now();
+      const totalCheck = this.tgStore.checkIpDailyTotalAllowed(clientKey, eff.limits.ipTotalPerDay, nowMs);
+      if (!totalCheck.ok) {
+        this.telemetry.recordEvent({
+          nowMs,
+          routeKind,
+          kind: "rate-limited",
+          clientKey,
+          region,
+          keyFormat: resolvedKeyFormat,
+        });
+        logRelay({
+          level: "warn",
+          status: 429,
+          cacheState: "NONE",
+          summary: `429 Daily total requests exceeded (${clientKey})`,
+          detail: {
+            limitKind: "daily-total",
+            retryAfterSec: totalCheck.retryAfterSec,
+            totalRequests: totalCheck.usage.totalRequests,
+            totalPerDay: eff.limits.ipTotalPerDay,
+          },
+        });
+        return jsonReply(
+          429,
+          { code: 429, msg: "Daily total request limit exceeded for this client" },
+          { "retry-after": String(totalCheck.retryAfterSec), "x-relay-limit-kind": "daily-total" },
+        );
+      }
+    }
+
+    const recordTotalHit = () => {
+      const nowMs = this.now();
+      if (accessProfile === "public" && authUserId) {
+        this.tgStore.incrementUserTotalRequests(authUserId, 1, nowMs);
+      } else {
+        this.tgStore.incrementIpTotalRequests(clientKey, 1, nowMs);
+      }
+    };
+
     const scopedFlightKey = noCache ? "" : `e${eff.cacheEpoch}:${flightKey}`;
 
     const respondDoHit = (hit: { status: number; contentType: string; bodyText: string; keyFormat: string; remainingSec: number }): Response => {
+      recordTotalHit();
       const baseRes: RelayResult = {
         status: hit.status,
         contentType: hit.contentType,
@@ -1069,6 +1238,7 @@ export class HiroManagerCoordinator {
     };
 
     const respondCoalesced = async (flight: Promise<RelayResult>): Promise<Response> => {
+      recordTotalHit();
       const canonical = await flight;
       const rendered = isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical;
       const srcHdr = rendered.extraHeaders["x-relay-source"] || "";
@@ -1117,7 +1287,18 @@ export class HiroManagerCoordinator {
       }
     }
 
-    const sources = await this.listUnifiedSources(eff);
+    const sources = await this.listUnifiedSources();
+    eff = this.effectiveConfig(sources);
+    if (accessProfile === "public" && authUserId) {
+      const tgUser = this.tgStore.getUser(authUserId);
+      if (tgUser) {
+        publicUserLimits = computeEffectiveUserLimits(
+          this.tgStore.getEffectiveTier(tgUser),
+          eff.publicLimits,
+          eff.limits.globalConcurrency,
+        );
+      }
+    }
     const eligiblePool = nativeOnly ? sources.filter((s) => s.kind === "native") : sources;
     const hasEligible = instance
       ? eligiblePool.some((s) => s.enabled && s.id === instance)
@@ -1149,30 +1330,12 @@ export class HiroManagerCoordinator {
     }
 
     let releaseClient: ReleaseFn | null = null;
-    let publicUserLimits: ReturnType<typeof computeEffectiveUserLimits> | null = null;
-    if (accessProfile === "public") {
-      const tgUser = authUserId ? this.tgStore.getUser(authUserId) : null;
-      if (!tgUser) {
-        return jsonReply(401, { code: 401, msg: "Invalid API key" });
-      }
-      if (tgUser.banned) {
-        return jsonReply(403, {
-          code: 403,
-          msg: tgUser.banReason ? `API key suspended: ${tgUser.banReason}` : "API key suspended",
-        });
-      }
-      this.tgStore.touchLastUsed(tgUser.tgUserId, this.now());
-      const effectiveTier = this.tgStore.getEffectiveTier(tgUser);
-      publicUserLimits = computeEffectiveUserLimits(
-        effectiveTier,
-        eff.publicLimits,
-        eff.limits.globalConcurrency,
-      );
+    if (accessProfile === "public" && authUserId && publicUserLimits) {
       if (!quotaExempt) {
-        let userSem = this.userSemaphores.get(tgUser.tgUserId);
+        let userSem = this.userSemaphores.get(authUserId);
         if (!userSem) {
           userSem = new Semaphore(publicUserLimits.concurrency, MAX_IP_WAITERS);
-          this.userSemaphores.set(tgUser.tgUserId, userSem);
+          this.userSemaphores.set(authUserId, userSem);
         } else {
           userSem.setMax(publicUserLimits.concurrency);
         }
@@ -1182,7 +1345,7 @@ export class HiroManagerCoordinator {
             nowMs: this.now(),
             routeKind,
             kind: "rate-limited",
-            clientKey: `tg:${tgUser.tgUserId}`,
+            clientKey: `tg:${authUserId}`,
             region,
             keyFormat: resolvedKeyFormat,
           });
@@ -1190,7 +1353,7 @@ export class HiroManagerCoordinator {
             level: "warn",
             status: 429,
             cacheState: "MISS",
-            summary: `429 User concurrency saturated (tg:${tgUser.tgUserId})`,
+            summary: `429 User concurrency saturated (tg:${authUserId})`,
             detail: {
               limitKind: "user-concurrency",
               retryAfterSec: 2,
@@ -1211,6 +1374,8 @@ export class HiroManagerCoordinator {
       if (!ipSem) {
         ipSem = new Semaphore(eff.limits.ipConcurrency, MAX_IP_WAITERS);
         this.ipSemaphores.set(clientKey, ipSem);
+      } else {
+        ipSem.setMax(eff.limits.ipConcurrency);
       }
       releaseClient = await ipSem.acquire();
       if (!releaseClient) {
@@ -1282,13 +1447,46 @@ export class HiroManagerCoordinator {
         return respondCoalesced(coalescedAfterGlobal);
       }
 
-      if (!quotaExempt) {
+      if (quotaExempt) {
+        recordTotalHit();
+      } else {
+        const nowMs = this.now();
         if (accessProfile === "public" && authUserId && publicUserLimits) {
-          const retryUserMin = this.checkUserMinuteQuota(authUserId, publicUserLimits.perMinute);
+          const retryUserQps = this.checkUserOriginQps(authUserId, publicUserLimits.originQps, nowMs);
+          if (retryUserQps > 0) {
+            releaseGlobal(0);
+            this.telemetry.recordEvent({
+              nowMs,
+              routeKind,
+              kind: "rate-limited",
+              clientKey: `tg:${authUserId}`,
+              region,
+              keyFormat: resolvedKeyFormat,
+            });
+            logRelay({
+              level: "warn",
+              status: 429,
+              cacheState: "MISS",
+              summary: `429 User origin QPS exceeded (tg:${authUserId})`,
+              detail: {
+                limitKind: "user-qps",
+                retryAfterSec: retryUserQps,
+                tier: publicUserLimits.tier,
+                originQps: publicUserLimits.originQps,
+              },
+            });
+            return jsonReply(
+              429,
+              { code: 429, msg: "Origin QPS limit exceeded for this API key; retry shortly" },
+              { "retry-after": String(retryUserQps), "x-relay-limit-kind": "user-qps" },
+            );
+          }
+
+          const retryUserMin = this.checkUserMinuteQuota(authUserId, publicUserLimits.perMinute, nowMs);
           if (retryUserMin > 0) {
             releaseGlobal(0);
             this.telemetry.recordEvent({
-              nowMs: this.now(),
+              nowMs,
               routeKind,
               kind: "rate-limited",
               clientKey: `tg:${authUserId}`,
@@ -1314,16 +1512,11 @@ export class HiroManagerCoordinator {
             );
           }
 
-          const dailyCheck = this.tgStore.checkAndRecordDailyMiss(
-            authUserId,
-            routeKind,
-            publicUserLimits,
-            this.now(),
-          );
+          const dailyCheck = this.tgStore.checkDailyMissAllowed(authUserId, routeKind, publicUserLimits, nowMs);
           if (!dailyCheck.ok) {
             releaseGlobal(0);
             this.telemetry.recordEvent({
-              nowMs: this.now(),
+              nowMs,
               routeKind,
               kind: "rate-limited",
               clientKey: `tg:${authUserId}`,
@@ -1343,6 +1536,8 @@ export class HiroManagerCoordinator {
                 perDay: publicUserLimits.perDay,
                 licenseCount: dailyCheck.usage.licenseCount,
                 licensePerDay: publicUserLimits.licensePerDay,
+                totalRequests: dailyCheck.usage.totalRequests,
+                totalPerDay: publicUserLimits.totalPerDay,
               },
             });
             return jsonReply(
@@ -1350,9 +1545,11 @@ export class HiroManagerCoordinator {
               {
                 code: 429,
                 msg:
-                  dailyCheck.limitKind === "user-license-per-day"
-                    ? "Daily /license quota exceeded for this API key"
-                    : "Daily cache-miss quota exceeded for this API key",
+                  dailyCheck.limitKind === "daily-total"
+                    ? "Daily total request limit exceeded for this API key"
+                    : dailyCheck.limitKind === "user-license-per-day"
+                      ? "Daily /license quota exceeded for this API key"
+                      : "Daily cache-miss quota exceeded for this API key",
               },
               {
                 "retry-after": String(dailyCheck.retryAfterSec),
@@ -1360,13 +1557,47 @@ export class HiroManagerCoordinator {
               },
             );
           }
-          this.recordUserMinuteHit(authUserId);
-        } else {
-          const retryIP = this.checkAndRecordIPQuota(clientKey, eff.limits);
-          if (retryIP > 0) {
+
+          const retryGlobal = this.checkGlobalMinuteQuota(eff.limits.globalPerMinute, nowMs);
+          if (retryGlobal > 0) {
             releaseGlobal(0);
             this.telemetry.recordEvent({
-              nowMs: this.now(),
+              nowMs,
+              routeKind,
+              kind: "rate-limited",
+              clientKey: `tg:${authUserId}`,
+              region,
+              keyFormat: resolvedKeyFormat,
+            });
+            logRelay({
+              level: "warn",
+              status: 429,
+              cacheState: "MISS",
+              summary: `429 Global RPM quota exceeded (retry ${retryGlobal}s)`,
+              detail: {
+                limitKind: "global-per-minute",
+                retryAfterSec: retryGlobal,
+                globalPerMinute: eff.limits.globalPerMinute,
+              },
+            });
+            return jsonReply(
+              429,
+              { code: 429, msg: "Wrapper relay is busy; retry shortly" },
+              { "retry-after": String(retryGlobal), "x-relay-limit-kind": "global-per-minute" },
+            );
+          }
+
+          // All checks passed: record atomically across windows & persistent SQLite daily bucket.
+          this.recordUserOriginSecond(authUserId, nowMs);
+          this.recordUserMinuteHit(authUserId, nowMs);
+          this.recordGlobalMinuteHit(nowMs);
+          this.tgStore.recordDailyMiss(authUserId, routeKind, nowMs);
+        } else {
+          const retryIpQps = this.checkIpOriginQps(clientKey, eff.limits.ipOriginQps, nowMs);
+          if (retryIpQps > 0) {
+            releaseGlobal(0);
+            this.telemetry.recordEvent({
+              nowMs,
               routeKind,
               kind: "rate-limited",
               clientKey,
@@ -1377,10 +1608,39 @@ export class HiroManagerCoordinator {
               level: "warn",
               status: 429,
               cacheState: "MISS",
-              summary: `429 Per-IP quota exceeded (${clientKey}, retry ${retryIP}s)`,
+              summary: `429 Per-IP origin QPS exceeded (${clientKey})`,
+              detail: {
+                limitKind: "ip-qps",
+                retryAfterSec: retryIpQps,
+                ipOriginQps: eff.limits.ipOriginQps,
+              },
+            });
+            return jsonReply(
+              429,
+              { code: 429, msg: "Origin QPS limit exceeded for this client; retry shortly" },
+              { "retry-after": String(retryIpQps), "x-relay-limit-kind": "ip-qps" },
+            );
+          }
+
+          const retryIpMin = this.checkIpMinuteQuota(clientKey, eff.limits.ipPerMinute, nowMs);
+          if (retryIpMin > 0) {
+            releaseGlobal(0);
+            this.telemetry.recordEvent({
+              nowMs,
+              routeKind,
+              kind: "rate-limited",
+              clientKey,
+              region,
+              keyFormat: resolvedKeyFormat,
+            });
+            logRelay({
+              level: "warn",
+              status: 429,
+              cacheState: "MISS",
+              summary: `429 Per-IP quota exceeded (${clientKey}, retry ${retryIpMin}s)`,
               detail: {
                 limitKind: "ip-quota",
-                retryAfterSec: retryIP,
+                retryAfterSec: retryIpMin,
                 ipPerMinute: eff.limits.ipPerMinute,
                 ipPerDay: eff.limits.ipPerDay,
               },
@@ -1388,37 +1648,89 @@ export class HiroManagerCoordinator {
             return jsonReply(
               429,
               { code: 429, msg: "Rate limit exceeded for this client; retry shortly" },
-              { "retry-after": String(retryIP), "x-relay-limit-kind": "ip-quota" },
+              { "retry-after": String(retryIpMin), "x-relay-limit-kind": "ip-quota" },
             );
           }
-        }
-        const retryGlobal = this.checkAndRecordGlobalQuota(eff.limits);
-        if (retryGlobal > 0) {
-          releaseGlobal(0);
-          this.telemetry.recordEvent({
-            nowMs: this.now(),
-            routeKind,
-            kind: "rate-limited",
-            clientKey: accessProfile === "public" && authUserId ? `tg:${authUserId}` : clientKey,
-            region,
-            keyFormat: resolvedKeyFormat,
-          });
-          logRelay({
-            level: "warn",
-            status: 429,
-            cacheState: "MISS",
-            summary: `429 Global RPM quota exceeded (retry ${retryGlobal}s)`,
-            detail: {
-              limitKind: "global-per-minute",
-              retryAfterSec: retryGlobal,
-              globalPerMinute: eff.limits.globalPerMinute,
-            },
-          });
-          return jsonReply(
-            429,
-            { code: 429, msg: "Wrapper relay is busy; retry shortly" },
-            { "retry-after": String(retryGlobal), "x-relay-limit-kind": "global-per-minute" },
+
+          const ipDailyCheck = this.tgStore.checkIpDailyMissAllowed(
+            clientKey,
+            eff.limits.ipPerDay,
+            eff.limits.ipTotalPerDay,
+            nowMs,
           );
+          if (!ipDailyCheck.ok) {
+            releaseGlobal(0);
+            this.telemetry.recordEvent({
+              nowMs,
+              routeKind,
+              kind: "rate-limited",
+              clientKey,
+              region,
+              keyFormat: resolvedKeyFormat,
+            });
+            logRelay({
+              level: "warn",
+              status: 429,
+              cacheState: "MISS",
+              summary: `429 ${ipDailyCheck.limitKind} exceeded (${clientKey})`,
+              detail: {
+                limitKind: ipDailyCheck.limitKind,
+                retryAfterSec: ipDailyCheck.retryAfterSec,
+                totalMiss: ipDailyCheck.usage.totalMiss,
+                ipPerDay: eff.limits.ipPerDay,
+                totalRequests: ipDailyCheck.usage.totalRequests,
+                ipTotalPerDay: eff.limits.ipTotalPerDay,
+              },
+            });
+            return jsonReply(
+              429,
+              {
+                code: 429,
+                msg:
+                  ipDailyCheck.limitKind === "daily-total"
+                    ? "Daily total request limit exceeded for this client"
+                    : "Rate limit exceeded for this client; retry shortly",
+              },
+              {
+                "retry-after": String(ipDailyCheck.retryAfterSec),
+                "x-relay-limit-kind": ipDailyCheck.limitKind,
+              },
+            );
+          }
+
+          const retryGlobal = this.checkGlobalMinuteQuota(eff.limits.globalPerMinute, nowMs);
+          if (retryGlobal > 0) {
+            releaseGlobal(0);
+            this.telemetry.recordEvent({
+              nowMs,
+              routeKind,
+              kind: "rate-limited",
+              clientKey,
+              region,
+              keyFormat: resolvedKeyFormat,
+            });
+            logRelay({
+              level: "warn",
+              status: 429,
+              cacheState: "MISS",
+              summary: `429 Global RPM quota exceeded (retry ${retryGlobal}s)`,
+              detail: {
+                limitKind: "global-per-minute",
+                retryAfterSec: retryGlobal,
+                globalPerMinute: eff.limits.globalPerMinute,
+              },
+            });
+            return jsonReply(
+              429,
+              { code: 429, msg: "Wrapper relay is busy; retry shortly" },
+              { "retry-after": String(retryGlobal), "x-relay-limit-kind": "global-per-minute" },
+            );
+          }
+
+          this.recordIpOriginSecond(clientKey, nowMs);
+          this.recordIpMinuteHit(clientKey, nowMs);
+          this.recordGlobalMinuteHit(nowMs);
+          this.tgStore.recordIpDailyMiss(clientKey, nowMs);
         }
       }
 
@@ -2331,16 +2643,24 @@ export class HiroManagerCoordinator {
         "tgBotUsername",
         "allowedOrigins",
         "enforceOrigin",
+        "ipEdgeQps",
+        "ipOriginQps",
         "ipPerMinute",
         "ipPerDay",
+        "ipTotalPerDay",
         "ipConcurrency",
         "globalConcurrency",
         "globalPerMinute",
+        "publicUserEdgeQps",
+        "publicUserOriginQps",
         "publicUserPerMinute",
         "publicUserPerDay",
         "publicUserLicensePerDay",
+        "publicUserTotalPerDay",
         "publicUserConcurrency",
+        "publicInvalidKeyQps",
         "publicSponsorMultiplier",
+        "publicSponsorRateMultiplier",
         "publicMaxAccountsPerUser",
       ];
       const patch: Partial<Record<keyof StoredRuntimeConfig, unknown>> = {};
@@ -2367,7 +2687,9 @@ export class HiroManagerCoordinator {
       if (cacheSensitiveChanged) patch.cacheEpoch = prev.cacheEpoch + 1;
       const authSensitiveChanged =
         nextPreview.publicApiHosts !== prev.publicApiHosts ||
-        nextPreview.publicSponsorMultiplier !== prev.publicSponsorMultiplier;
+        nextPreview.publicSponsorMultiplier !== prev.publicSponsorMultiplier ||
+        nextPreview.publicSponsorRateMultiplier !== prev.publicSponsorRateMultiplier ||
+        nextPreview.publicUserTotalPerDay !== prev.publicUserTotalPerDay;
       if (authSensitiveChanged) patch.authEpoch = prev.authEpoch + 1;
 
       const savedCfg = this.configStore.save(patch);
@@ -2797,7 +3119,7 @@ export class HiroManagerCoordinator {
         }
       }
 
-      const sources = await this.listUnifiedSources(eff);
+      const sources = await this.listUnifiedSources();
       const release = await this.globalSem.acquire();
       if (!release) return jsonReply(429, { ok: false, msg: "Pool busy" });
 
@@ -3114,6 +3436,7 @@ export class HiroManagerCoordinator {
 
     if (path === "/admin/tg/users" && method === "GET") {
       this.sweepIfNeeded();
+      await this.ensureSourceSamples();
       const eff = this.effectiveConfig();
       const users = this.tgStore.listUsersForAdmin(this.now(), eff.publicLimits, eff.limits.globalConcurrency);
       return jsonReply(200, {
@@ -3274,6 +3597,8 @@ export class HiroManagerCoordinator {
     if (!owner || owner.status === "invalid") return;
     const res = this.tgStore.markAccountStatus(accountId, "invalid", reason, this.now());
     if (!res) return;
+    this.sourceMeta.setEnabled(accountId, false);
+    this.sourceSamplesReady = false;
     this.configStore.bumpAuthEpoch();
     const downgraded = res.prevTier === "sponsor" && res.nextTier === "user";
     const label = res.owner.username || `DSID ${res.owner.dsid}`;
@@ -3302,8 +3627,20 @@ export class HiroManagerCoordinator {
     );
   }
 
-  private checkUserMinuteQuota(tgUserId: string, perMinute: number): number {
-    const now = this.now();
+  private checkUserOriginQps(tgUserId: string, qps: number, now = this.now()): number {
+    const list = this.userSecond.get(tgUserId) || [];
+    pruneWindow(list, now - SECOND_MS);
+    return list.length >= qps ? 1 : 0;
+  }
+
+  private recordUserOriginSecond(tgUserId: string, now = this.now()): void {
+    const list = this.userSecond.get(tgUserId) || [];
+    pruneWindow(list, now - SECOND_MS);
+    list.push(now);
+    this.userSecond.set(tgUserId, list);
+  }
+
+  private checkUserMinuteQuota(tgUserId: string, perMinute: number, now = this.now()): number {
     const list = this.userMinute.get(tgUserId) || [];
     pruneWindow(list, now - MINUTE_MS);
     if (list.length >= perMinute) {
@@ -3312,59 +3649,73 @@ export class HiroManagerCoordinator {
     return 0;
   }
 
-  private recordUserMinuteHit(tgUserId: string): void {
-    const now = this.now();
+  private recordUserMinuteHit(tgUserId: string, now = this.now()): void {
     const list = this.userMinute.get(tgUserId) || [];
     pruneWindow(list, now - MINUTE_MS);
     list.push(now);
     this.userMinute.set(tgUserId, list);
   }
 
-  private checkAndRecordIPQuota(clientKey: string, limits: RateLimitsConfig): number {
-    const now = this.now();
-    const minuteList = this.ipMinute.get(clientKey) || [];
-    pruneWindow(minuteList, now - MINUTE_MS);
-    if (minuteList.length >= limits.ipPerMinute) {
-      return Math.max(1, Math.ceil((minuteList[0]! + MINUTE_MS - now) / 1000));
-    }
+  private checkIpOriginQps(clientKey: string, qps: number, now = this.now()): number {
+    const list = this.ipSecond.get(clientKey) || [];
+    pruneWindow(list, now - SECOND_MS);
+    return list.length >= qps ? 1 : 0;
+  }
 
-    const dayList = this.ipDay.get(clientKey) || [];
-    pruneWindow(dayList, now - DAY_MS);
-    if (dayList.length >= limits.ipPerDay) {
-      return Math.max(1, Math.ceil((dayList[0]! + DAY_MS - now) / 1000));
-    }
+  private recordIpOriginSecond(clientKey: string, now = this.now()): void {
+    const list = this.ipSecond.get(clientKey) || [];
+    pruneWindow(list, now - SECOND_MS);
+    list.push(now);
+    this.ipSecond.set(clientKey, list);
+  }
 
-    minuteList.push(now);
-    dayList.push(now);
-    this.ipMinute.set(clientKey, minuteList);
-    this.ipDay.set(clientKey, dayList);
+  private checkIpMinuteQuota(clientKey: string, perMinute: number, now = this.now()): number {
+    const list = this.ipMinute.get(clientKey) || [];
+    pruneWindow(list, now - MINUTE_MS);
+    if (list.length >= perMinute) {
+      return Math.max(1, Math.ceil((list[0]! + MINUTE_MS - now) / 1000));
+    }
     return 0;
   }
 
-  private checkAndRecordGlobalQuota(limits: RateLimitsConfig): number {
-    const now = this.now();
+  private recordIpMinuteHit(clientKey: string, now = this.now()): void {
+    const list = this.ipMinute.get(clientKey) || [];
+    pruneWindow(list, now - MINUTE_MS);
+    list.push(now);
+    this.ipMinute.set(clientKey, list);
+  }
+
+  private checkGlobalMinuteQuota(globalPerMinute: number, now = this.now()): number {
     pruneWindow(this.globalMinute, now - MINUTE_MS);
-    if (this.globalMinute.length >= limits.globalPerMinute) {
+    if (this.globalMinute.length >= globalPerMinute) {
       return Math.max(1, Math.ceil((this.globalMinute[0]! + MINUTE_MS - now) / 1000));
     }
-    this.globalMinute.push(now);
     return 0;
+  }
+
+  private recordGlobalMinuteHit(now = this.now()): void {
+    pruneWindow(this.globalMinute, now - MINUTE_MS);
+    this.globalMinute.push(now);
   }
 
   private sweepIfNeeded(): void {
     const now = this.now();
     if (now - this.lastSweepAt < MINUTE_MS) return;
     this.lastSweepAt = now;
+    for (const [key, list] of this.ipSecond) {
+      pruneWindow(list, now - SECOND_MS);
+      if (list.length === 0) this.ipSecond.delete(key);
+    }
     for (const [key, list] of this.ipMinute) {
       pruneWindow(list, now - MINUTE_MS);
       if (list.length === 0) this.ipMinute.delete(key);
     }
-    for (const [key, list] of this.ipDay) {
-      pruneWindow(list, now - DAY_MS);
-      if (list.length === 0) this.ipDay.delete(key);
-    }
     for (const [key, sem] of this.ipSemaphores) {
       if (!sem.busy) this.ipSemaphores.delete(key);
+    }
+    for (const [key, list] of this.userSecond) {
+      pruneWindow(list, now - SECOND_MS);
+      if (list.length === 0) this.userSecond.delete(key);
     }
     for (const [key, list] of this.userMinute) {
       pruneWindow(list, now - MINUTE_MS);

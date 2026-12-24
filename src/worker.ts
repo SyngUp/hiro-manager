@@ -24,7 +24,7 @@ import {
   type WrapperRouteKind,
 } from "./policy.ts";
 import { verifyTelegramWebhookSecret } from "./tg-bot.ts";
-import { sha256Hex } from "./tg-store.ts";
+import { secondsUntilNextUtcDay, sha256Hex, utcDayKey } from "./tg-store.ts";
 import type {
   AccessProfile,
   CacheLike,
@@ -45,16 +45,29 @@ const API_KEY_CACHE_TTL_MS = 30_000;
 const API_KEY_CACHE_MAX = 1_000;
 const EDGE_HIT_FLUSH_INTERVAL_MS = 30_000;
 const EDGE_HIT_FLUSH_THRESHOLD = 20;
+const EDGE_QUOTA_FLUSH_INTERVAL_MS = 15_000;
+const EDGE_QUOTA_FLUSH_THRESHOLD = 20;
 const EDGE_LOG_FLUSH_INTERVAL_MS = 15_000;
 const EDGE_LOG_FLUSH_THRESHOLD = 15;
 const EDGE_LOG_MAX_BUFFER = 200;
+const EDGE_QPS_MAX_BUCKETS = 10_000;
 
 const edgeMetaByBinding = new WeakMap<DurableObjectNamespaceLike, { value: EdgeMeta; expiresAt: number }>();
 const edgeMetaFlightByBinding = new WeakMap<DurableObjectNamespaceLike, Promise<EdgeMeta | null>>();
 const edgeMetaGenByBinding = new WeakMap<DurableObjectNamespaceLike, number>();
 const apiKeyAuthByBinding = new WeakMap<
   DurableObjectNamespaceLike,
-  { authEpoch: number; entries: Map<string, { tgUserId: string; tier: TgUserTier; expiresAt: number }> }
+  {
+    authEpoch: number;
+    entries: Map<string, { tgUserId: string; tier: TgUserTier; dailyTotalExceeded: boolean; expiresAt: number }>;
+  }
+>();
+const edgeQpsByBinding = new WeakMap<object, Map<string, number[]>>();
+const invalidKeyQpsByBinding = new WeakMap<object, Map<string, number[]>>();
+const fallbackQpsScope = {};
+const edgeQuotaTotalsByBinding = new WeakMap<
+  DurableObjectNamespaceLike,
+  { counts: Map<string, number>; total: number; lastFlushAt: number }
 >();
 const edgeHitsByBinding = new WeakMap<
   DurableObjectNamespaceLike,
@@ -322,12 +335,151 @@ function invalidateEdgeMeta(env: WorkerEnv): void {
   }
 }
 
+function parseEnvPositiveInt(raw: string | undefined, fallback: number): number {
+  const n = Number.parseInt(String(raw ?? "").trim(), 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function getScopedMap(
+  weak: WeakMap<object, Map<string, number[]>>,
+  env: WorkerEnv,
+): Map<string, number[]> {
+  const scope: object = env.HIRO_MANAGER ?? fallbackQpsScope;
+  let map = weak.get(scope);
+  if (!map) {
+    map = new Map();
+    weak.set(scope, map);
+  }
+  return map;
+}
+
+function pruneSecondWindow(timestamps: number[], cutoff: number): void {
+  let i = 0;
+  while (i < timestamps.length && timestamps[i]! <= cutoff) i++;
+  if (i > 0) timestamps.splice(0, i);
+}
+
+function trimQpsMapIfLarge(map: Map<string, number[]>, cutoff: number): void {
+  if (map.size <= EDGE_QPS_MAX_BUCKETS) return;
+  for (const [k, list] of map) {
+    pruneSecondWindow(list, cutoff);
+    if (list.length === 0) map.delete(k);
+    if (map.size <= EDGE_QPS_MAX_BUCKETS / 2) break;
+  }
+}
+
+async function checkAndRecordEdgeQps(
+  env: WorkerEnv,
+  subject: string,
+  limitPerSec: number,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  if (env.EDGE_RATE_LIMITER && typeof env.EDGE_RATE_LIMITER.limit === "function") {
+    try {
+      const res = await env.EDGE_RATE_LIMITER.limit({ key: `${subject}:${limitPerSec}` });
+      if (res && res.success === false) return false;
+    } catch {
+      // Fallback to isolate sliding window if external binding fails.
+    }
+  }
+  const map = getScopedMap(edgeQpsByBinding, env);
+  const cutoff = nowMs - 1_000;
+  const list = map.get(subject) || [];
+  pruneSecondWindow(list, cutoff);
+  if (list.length >= limitPerSec) {
+    map.set(subject, list);
+    return false;
+  }
+  list.push(nowMs);
+  map.set(subject, list);
+  trimQpsMapIfLarge(map, cutoff);
+  return true;
+}
+
+function isInvalidKeyQpsExceeded(
+  env: WorkerEnv,
+  clientKey: string,
+  limitPerSec: number,
+  nowMs = Date.now(),
+): boolean {
+  const map = getScopedMap(invalidKeyQpsByBinding, env);
+  const cutoff = nowMs - 1_000;
+  const list = map.get(clientKey);
+  if (!list) return false;
+  pruneSecondWindow(list, cutoff);
+  if (list.length === 0) {
+    map.delete(clientKey);
+    return false;
+  }
+  return list.length >= limitPerSec;
+}
+
+function recordInvalidKeyAttempt(env: WorkerEnv, clientKey: string, nowMs = Date.now()): void {
+  const map = getScopedMap(invalidKeyQpsByBinding, env);
+  const cutoff = nowMs - 1_000;
+  const list = map.get(clientKey) || [];
+  pruneSecondWindow(list, cutoff);
+  list.push(nowMs);
+  map.set(clientKey, list);
+  trimQpsMapIfLarge(map, cutoff);
+}
+
+function recordEdgeQuotaTotalInIsolate(
+  env: WorkerEnv,
+  subject: string,
+  ctx?: ExecutionContextLike | null,
+): void {
+  const ns = env.HIRO_MANAGER;
+  if (!ns || !subject) return;
+  let buf = edgeQuotaTotalsByBinding.get(ns);
+  if (!buf) {
+    buf = { counts: new Map(), total: 0, lastFlushAt: Date.now() };
+    edgeQuotaTotalsByBinding.set(ns, buf);
+  }
+  buf.counts.set(subject, (buf.counts.get(subject) || 0) + 1);
+  buf.total += 1;
+
+  const now = Date.now();
+  if (buf.total >= EDGE_QUOTA_FLUSH_THRESHOLD || now - buf.lastFlushAt >= EDGE_QUOTA_FLUSH_INTERVAL_MS) {
+    const flush = flushEdgeQuotaTotalsToDo(env);
+    if (ctx?.waitUntil) ctx.waitUntil(flush);
+    else void flush;
+  }
+}
+
+async function flushEdgeQuotaTotalsToDo(env: WorkerEnv): Promise<void> {
+  const ns = env.HIRO_MANAGER;
+  if (!ns) return;
+  const buf = edgeQuotaTotalsByBinding.get(ns);
+  if (!buf || buf.total === 0) return;
+
+  const items: Array<{ subject: string; count: number }> = [];
+  for (const [subject, count] of buf.counts.entries()) {
+    if (count > 0) items.push({ subject, count });
+  }
+  buf.counts.clear();
+  buf.total = 0;
+  buf.lastFlushAt = Date.now();
+  if (items.length === 0) return;
+
+  try {
+    const stub = getDoStub(env);
+    await stub.fetch("https://hiro-manager.internal/quota/edge", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items }),
+    });
+  } catch {
+    // Quota total flush is best-effort.
+  }
+}
+
 async function verifyPublicApiKey(
   env: WorkerEnv,
   rawKey: string,
   authEpoch: number,
 ): Promise<
-  | { ok: true; tgUserId: string; tier: TgUserTier; cached: boolean }
+  | { ok: true; tgUserId: string; tier: TgUserTier; dailyTotalExceeded: boolean; cached: boolean }
   | { ok: false; status: number; msg: string }
 > {
   if (!rawKey) return { ok: false, status: 401, msg: "API key required" };
@@ -343,7 +495,13 @@ async function verifyPublicApiKey(
   }
   const hit = bucket?.entries.get(keyHash);
   if (hit && hit.expiresAt > now) {
-    return { ok: true, tgUserId: hit.tgUserId, tier: hit.tier, cached: true };
+    return {
+      ok: true,
+      tgUserId: hit.tgUserId,
+      tier: hit.tier,
+      dailyTotalExceeded: hit.dailyTotalExceeded,
+      cached: true,
+    };
   }
 
   const stub = getDoStub(env);
@@ -353,7 +511,14 @@ async function verifyPublicApiKey(
     body: JSON.stringify({ apiKey: rawKey }),
   });
   const data = (await res.json().catch(() => null)) as
-    | { ok?: boolean; tgUserId?: string; tier?: TgUserTier; authEpoch?: number; msg?: string }
+    | {
+        ok?: boolean;
+        tgUserId?: string;
+        tier?: TgUserTier;
+        authEpoch?: number;
+        dailyTotalExceeded?: boolean;
+        msg?: string;
+      }
     | null;
   if (!res.ok || !data?.ok || !data.tgUserId) {
     return { ok: false, status: res.status || 401, msg: data?.msg || "Invalid API key" };
@@ -369,12 +534,14 @@ async function verifyPublicApiKey(
     if (oldestKey) bucket.entries.delete(oldestKey);
   }
   const tier: TgUserTier = data.tier === "sponsor" ? "sponsor" : "user";
+  const dailyTotalExceeded = Boolean(data.dailyTotalExceeded);
   bucket.entries.set(keyHash, {
     tgUserId: data.tgUserId,
     tier,
+    dailyTotalExceeded,
     expiresAt: Date.now() + API_KEY_CACHE_TTL_MS,
   });
-  return { ok: true, tgUserId: data.tgUserId, tier, cached: false };
+  return { ok: true, tgUserId: data.tgUserId, tier, dailyTotalExceeded, cached: false };
 }
 
 function escapeHtmlBasic(str: string): string {
@@ -741,9 +908,10 @@ async function handleAdminRoutes(
     (doPath === "/admin/overview" ||
       doPath === "/admin/metrics" ||
       doPath === "/admin/logs" ||
-      doPath === "/admin/logs/backups")
+      doPath === "/admin/logs/backups" ||
+      doPath === "/admin/tg/users")
   ) {
-    await Promise.all([flushEdgeHitsToDo(env), flushEdgeLogsToDo(env)]);
+    await Promise.all([flushEdgeHitsToDo(env), flushEdgeLogsToDo(env), flushEdgeQuotaTotalsToDo(env)]);
   }
   if (method === "POST" && doPath === "/admin/logs/backup") {
     await flushEdgeLogsToDo(env);
@@ -976,6 +1144,7 @@ export async function handleFetch(
   let accessOrigin = "";
   let authUserId = "";
   let authTier: TgUserTier | "" = "";
+  let verifiedDailyTotalExceeded = false;
 
   if (isPublicProfile) {
     accessOrigin = (request.headers.get("origin") || "").trim();
@@ -988,8 +1157,52 @@ export async function handleFetch(
         },
       });
     }
+    const invalidKeyQps =
+      edgeMeta?.publicLimits?.invalidKeyQps ?? parseEnvPositiveInt(env.PUBLIC_INVALID_KEY_QPS, 5);
+    if (isInvalidKeyQpsExceeded(env, meta.clientKey, invalidKeyQps, startedAt)) {
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      writeHiroAnalytics(env, meta, {
+        routeKind: "reject",
+        cacheState: "NONE",
+        outcome: "rate-limited",
+        limitKind: "invalid-key-qps",
+        status: 429,
+        latencyMs: elapsedMs,
+      });
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "edge",
+          level: "warn",
+          action: "rate-limit",
+          method,
+          path: meta.requestPath,
+          status: 429,
+          clientIp: meta.clientIp,
+          durationMs: elapsedMs,
+          summary: `429 Invalid key QPS limit exceeded (${meta.clientKey})`,
+          detail: {
+            limitKind: "invalid-key-qps",
+            invalidKeyQps,
+            accessProfile,
+            ...meta,
+          },
+        },
+        ctx,
+        true,
+      );
+      return jsonResponse(
+        429,
+        { code: 429, msg: "Too many unauthenticated or invalid API key requests; retry shortly" },
+        accessOrigin,
+        { "retry-after": "1", "x-relay-limit-kind": "invalid-key-qps" },
+        corsOpts,
+      );
+    }
+
     const extracted = extractApiKeyFromRequest(request);
     if (!extracted.key) {
+      recordInvalidKeyAttempt(env, meta.clientKey, startedAt);
       const elapsedMs = Math.max(0, Date.now() - startedAt);
       writeHiroAnalytics(env, meta, {
         routeKind: "reject",
@@ -1027,6 +1240,7 @@ export async function handleFetch(
     const authEpoch = edgeMeta?.authEpoch ?? 1;
     const verified = await verifyPublicApiKey(env, extracted.key, authEpoch);
     if (!verified.ok) {
+      recordInvalidKeyAttempt(env, meta.clientKey, startedAt);
       const elapsedMs = Math.max(0, Date.now() - startedAt);
       writeHiroAnalytics(env, meta, {
         routeKind: "reject",
@@ -1068,6 +1282,7 @@ export async function handleFetch(
     }
     authUserId = verified.tgUserId;
     authTier = verified.tier;
+    verifiedDailyTotalExceeded = verified.dailyTotalExceeded;
   } else {
     const access = checkRequestAccess(request, effectiveEnv);
     if (!access.ok) {
@@ -1209,6 +1424,111 @@ export async function handleFetch(
     };
   }
 
+  const quotaSubject = isPublicProfile ? `tg:${authUserId}` : `ip:${meta.clientKey}`;
+  const edgeQpsLimit = isPublicProfile
+    ? (edgeMeta?.publicLimits?.userEdgeQps ?? parseEnvPositiveInt(env.PUBLIC_USER_EDGE_QPS, 20)) *
+      (authTier === "sponsor"
+        ? (edgeMeta?.publicLimits?.sponsorRateMultiplier ??
+          parseEnvPositiveInt(env.PUBLIC_SPONSOR_RATE_MULTIPLIER, 2))
+        : 1)
+    : (edgeMeta?.limits?.ipEdgeQps ?? parseEnvPositiveInt(env.IP_EDGE_QPS, 20));
+
+  const edgeQpsAllowed = await checkAndRecordEdgeQps(env, quotaSubject, edgeQpsLimit, startedAt);
+  if (!edgeQpsAllowed) {
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    writeHiroAnalytics(env, meta, {
+      routeKind: route.kind,
+      cacheState: "NONE",
+      outcome: "rate-limited",
+      limitKind: "edge-qps",
+      status: 429,
+      latencyMs: elapsedMs,
+    });
+    recordEdgeLogInIsolate(
+      env,
+      {
+        category: "edge",
+        level: "warn",
+        action: "rate-limit",
+        method,
+        path: meta.requestPath,
+        status: 429,
+        clientIp: meta.clientIp,
+        durationMs: elapsedMs,
+        summary: `429 Edge QPS limit exceeded (${quotaSubject}, ${edgeQpsLimit}/s)`,
+        detail: {
+          routeKind: route.kind,
+          limitKind: "edge-qps",
+          edgeQpsLimit,
+          accessProfile,
+          ...(authUserId ? { userId: `tg:${authUserId}`, tier: authTier || undefined } : {}),
+          ...meta,
+        },
+      },
+      ctx,
+      true,
+    );
+    return jsonResponse(
+      429,
+      { code: 429, msg: "Edge QPS rate limit exceeded; retry shortly" },
+      accessOrigin,
+      { "retry-after": "1", "x-relay-limit-kind": "edge-qps" },
+      corsOpts,
+    );
+  }
+
+  const todayUtc = utcDayKey(startedAt);
+  const blockedAtEdge =
+    verifiedDailyTotalExceeded ||
+    Boolean(
+      edgeMeta?.dailyTotalBlocked &&
+        edgeMeta.dailyTotalBlocked.utcDay === todayUtc &&
+        edgeMeta.dailyTotalBlocked.subjects.includes(quotaSubject),
+    );
+  if (blockedAtEdge) {
+    const retryAfterSec = secondsUntilNextUtcDay(startedAt);
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    writeHiroAnalytics(env, meta, {
+      routeKind: route.kind,
+      cacheState: "NONE",
+      outcome: "rate-limited",
+      limitKind: "daily-total",
+      status: 429,
+      latencyMs: elapsedMs,
+    });
+    recordEdgeLogInIsolate(
+      env,
+      {
+        category: "edge",
+        level: "warn",
+        action: "rate-limit",
+        method,
+        path: meta.requestPath,
+        status: 429,
+        clientIp: meta.clientIp,
+        durationMs: elapsedMs,
+        summary: `429 Daily total request limit exceeded (${quotaSubject})`,
+        detail: {
+          routeKind: route.kind,
+          limitKind: "daily-total",
+          retryAfterSec,
+          accessProfile,
+          ...(authUserId ? { userId: `tg:${authUserId}`, tier: authTier || undefined } : {}),
+          ...meta,
+        },
+      },
+      ctx,
+      true,
+    );
+    return jsonResponse(
+      429,
+      { code: 429, msg: "Daily total request limit exceeded; resets at 00:00 UTC" },
+      accessOrigin,
+      { "retry-after": String(retryAfterSec), "x-relay-limit-kind": "daily-total" },
+      corsOpts,
+    );
+  }
+
   const noCache = Boolean(route.noCache) || !route.cacheKey;
   const l1Key = noCache ? "" : scopedL1CacheKey(route.cacheKey, edgeMeta, route);
   const cacheRequest = l1Key ? new Request(l1Key, { method: "GET" }) : null;
@@ -1220,6 +1540,7 @@ export async function handleFetch(
         region: route.region,
         keyFormat: keyFmt || route.targetKeyFormat || "",
       });
+      recordEdgeQuotaTotalInIsolate(env, quotaSubject, ctx);
       const bodyText = method === "HEAD" ? null : await cached.text();
       const extraHeaders: Record<string, string> = {};
       if (keyFmt) extraHeaders["x-relay-key-format"] = keyFmt;

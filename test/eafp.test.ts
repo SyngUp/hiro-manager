@@ -54,7 +54,7 @@ test("EAFP load balancing passively cools down failing sources, fails over on ex
   const hits: string[] = [];
 
   const coordinator = new HiroManagerCoordinator(
-    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
     {
       sql: makeDoSqlAdapter(),
       now: () => now,
@@ -150,7 +150,7 @@ test("EAFP cross-region load balancing tries peers without pre-check and immedia
   const hits: string[] = [];
 
   const coordinator = new HiroManagerCoordinator(
-    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
     {
       sql: makeDoSqlAdapter(),
       now: () => now,
@@ -225,7 +225,7 @@ test("EAFP prefers least in-flight load over busy source", async () => {
   });
 
   const coordinator = new HiroManagerCoordinator(
-    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
     {
       sql: makeDoSqlAdapter(),
       fetchImpl: async (input) => {
@@ -276,7 +276,7 @@ test("bugfixes: lyrics syllable=false preserved, relay token clearing works, pro
   // 2. Relay token can be explicitly cleared when editing, while omitting token preserves it.
   let metaCalls = 0;
   const coordinator = new HiroManagerCoordinator(
-    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
     {
       sql: makeDoSqlAdapter(),
       fetchImpl: async (input) => {
@@ -382,7 +382,7 @@ test("per-source rate limits spill over via EAFP and return 429 when all sources
   const hits: string[] = [];
 
   const coordinator = new HiroManagerCoordinator(
-    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
     {
       sql: makeDoSqlAdapter(),
       now: () => now,
@@ -444,7 +444,7 @@ test("per-source rate limits spill over via EAFP and return 429 when all sources
 test("telemetry persists L1 edge hits, L2 DO hits, origin calls, endpoints, and source shares", async () => {
   const now = 1_760_000_000_000;
   const coordinator = new HiroManagerCoordinator(
-    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
     {
       sql: makeDoSqlAdapter(),
       now: () => now,
@@ -524,7 +524,7 @@ test("EAFP bounds retry attempts, enforces overall retry budget, and aborts hung
   // 1. 6 relay sources all returning 404 -> bounded to maxRetryAttempts (default 3).
   const hits: string[] = [];
   const coordinator = new HiroManagerCoordinator(
-    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
     {
       sql: makeDoSqlAdapter(),
       fetchImpl: async (input) => {
@@ -655,7 +655,7 @@ test("positive adamId affinity routes follow-up /key requests straight to the wi
   };
 
   const coordinator = new HiroManagerCoordinator(
-    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
     {
       sql: makeDoSqlAdapter(),
       fetchImpl: async (input) => {
@@ -741,7 +741,7 @@ test("probe-on-miss Apple Catalog lookup narrows multi-region /m3u8 retries, sho
   const fakeJwt = "eyJhbGciOiJFUzI1NiJ9.eyJleHAiOjQ3OTAwMDAwMDB9.sig";
 
   const coordinator = new HiroManagerCoordinator(
-    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
     {
       sql: makeDoSqlAdapter(),
       fetchImpl: async (input) => {
@@ -837,7 +837,7 @@ test("relay playback concurrency isolates /key and /m3u8 from /lyrics, spills ov
   };
 
   const coordinator = new HiroManagerCoordinator(
-    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
     {
       sql: makeDoSqlAdapter(),
       playbackSlotWaitMs: 60,
@@ -926,7 +926,7 @@ test("per-source weights drive smooth weighted round-robin, weighted load balanc
   const hits: string[] = [];
   const sql = makeDoSqlAdapter();
   const coordinator = new HiroManagerCoordinator(
-    { ALLOWED_ORIGINS: "https://demo.amdl.dev" },
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
     {
       sql,
       fetchImpl: async (input) => {
