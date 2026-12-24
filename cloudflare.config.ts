@@ -12,6 +12,9 @@ const logsR2Bucket = (process.env.HIRO_MANAGER_LOGS_R2_BUCKET || "").trim();
 const logsR2Jurisdiction = (process.env.HIRO_MANAGER_LOGS_R2_JURISDICTION || "").trim();
 const analyticsDataset = (process.env.HIRO_MANAGER_ANALYTICS_DATASET || "").trim();
 const enableTgBot = String(process.env.HIRO_MANAGER_ENABLE_TG_BOT || "").trim().toLowerCase() === "true";
+const allowCfAccess = String(process.env.ALLOW_CF_ACCESS || "false").trim().toLowerCase() === "true";
+const requireAdminPassword =
+  String(process.env.HIRO_MANAGER_REQUIRE_ADMIN_PASSWORD || "").trim().toLowerCase() === "true" || !allowCfAccess;
 
 export default defineConfig({
   worker: {
@@ -60,7 +63,7 @@ export default defineConfig({
           }
         : {}),
       LOG_BACKUP_PREFIX: bindings.text(process.env.LOG_BACKUP_PREFIX || "hiro-manager/logs"),
-      ADMIN_PASSWORD: bindings.secret(),
+      ...(requireAdminPassword ? { ADMIN_PASSWORD: bindings.secret() } : {}),
       ALLOW_CF_ACCESS: bindings.text(process.env.ALLOW_CF_ACCESS || "false"),
       ALLOWED_ORIGINS: bindings.text(
         process.env.ALLOWED_ORIGINS || "https://demo.amdl.dev",
