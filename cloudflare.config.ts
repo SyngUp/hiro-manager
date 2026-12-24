@@ -98,6 +98,7 @@ export default defineConfig({
         ? {
             TG_BOT_TOKEN: bindings.secret(),
             TG_WEBHOOK_SECRET: bindings.secret(),
+            TG_KEY_SECRET: bindings.secret(),
           }
         : {}),
     },
