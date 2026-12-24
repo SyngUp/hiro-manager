@@ -1326,9 +1326,19 @@ test("telemetry, WAE, logs, landing link, and admin UI capture caller identity, 
   assert.match(startText, /still count toward total &amp; QPS limits/);
   assert.doesNotMatch(startText, /cache hits are free/i);
 
-  // 2. Issue TG API key for @alice, make both DO origin hit and L1 EDGE-HIT, plus a Demo request.
+  // 2. Issue TG API key for @alice, verify ready-to-copy URL & Header in /newkey and /mykey, then make requests.
   await h.sendTgCommand("/newkey");
-  const key = /hm_[A-Za-z0-9_-]+/.exec(String(h.tgCalls.at(-1)?.body.text || ""))![0]!;
+  const newKeyText = String(h.tgCalls.at(-1)?.body.text || "");
+  const key = /hm_[A-Za-z0-9_-]+/.exec(newKeyText)![0]!;
+  assert.ok(newKeyText.includes(`https://${key}@hm.amdl.dev`));
+  assert.ok(newKeyText.includes(`Authorization: Bearer ${key}`));
+  assert.doesNotMatch(newKeyText, /&lt;key&gt;/);
+
+  await h.sendTgCommand("/mykey");
+  const myKeyText = String(h.tgCalls.at(-1)?.body.text || "");
+  assert.ok(myKeyText.includes(`https://${key}@hm.amdl.dev`));
+  assert.ok(myKeyText.includes(`Authorization: Bearer ${key}`));
+  assert.doesNotMatch(myKeyText, /&lt;key&gt;/);
 
   const demoRes = await handleFetch(
     new Request("https://demo.amdl.dev/m3u8?adamId=77001", {

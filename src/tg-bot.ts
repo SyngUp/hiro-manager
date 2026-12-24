@@ -364,6 +364,15 @@ export class TgBotController {
     return base.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
   }
 
+  private formatKeyCredentialsLines(apiKey: string, host: string): string[] {
+    const escapedKey = escapeHtml(apiKey);
+    return [
+      `Key: <tg-spoiler><code>${escapedKey}</code></tg-spoiler>`,
+      `URL: <tg-spoiler><code>https://${escapedKey}@${host}</code></tg-spoiler>`,
+      `Header: <tg-spoiler><code>Authorization: Bearer ${escapedKey}</code></tg-spoiler>`,
+    ];
+  }
+
   private buildHelpText(eff: EffectiveConfig): string {
     const host = escapeHtml(this.formatPublicHostDisplay(eff));
     const lim = eff.publicLimits;
@@ -549,18 +558,15 @@ export class TgBotController {
       detail: { tgUserId: ctx.tgUserId, tgUsername: ctx.tgUsername || undefined },
     });
 
-    const keyHtml = res.apiKey ? `<tg-spoiler><code>${escapeHtml(res.apiKey)}</code></tg-spoiler>` : "(unavailable)";
+    const credLines = res.apiKey
+      ? this.formatKeyCredentialsLines(res.apiKey, host)
+      : ["Key: (unavailable)"];
     await this.api.sendMessage(
       ctx.chatId,
       [
         "<b>Account created.</b>",
         "",
-        `Your API key: ${keyHtml}`,
-        "",
-        "Use as header:",
-        "<code>Authorization: Bearer &lt;key&gt;</code>",
-        "Or in URL:",
-        `<code>https://&lt;key&gt;@${host}</code>`,
+        ...credLines,
         "",
         "Send /quota to view your limits.",
       ].join("\n"),
@@ -600,10 +606,9 @@ export class TgBotController {
     await this.api.sendMessage(
       ctx.chatId,
       [
-        `Your API key: <tg-spoiler><code>${escapeHtml(plain)}</code></tg-spoiler>`,
+        "<b>Your API key</b>",
         "",
-        "Header: <code>Authorization: Bearer &lt;key&gt;</code>",
-        `URL: <code>https://&lt;key&gt;@${host}</code>`,
+        ...this.formatKeyCredentialsLines(plain, host),
       ].join("\n"),
     );
     return { ok: true, action: "tg.mykey", invalidateMeta: false };
@@ -649,8 +654,7 @@ export class TgBotController {
       [
         "<b>API key replaced.</b> Your previous key has been revoked immediately.",
         "",
-        `New API key: <tg-spoiler><code>${escapeHtml(revoked.apiKey)}</code></tg-spoiler>`,
-        `URL: <code>https://&lt;key&gt;@${host}</code>`,
+        ...this.formatKeyCredentialsLines(revoked.apiKey, host),
       ].join("\n"),
     );
     return { ok: true, action: "tg.revoke", invalidateMeta: true };
