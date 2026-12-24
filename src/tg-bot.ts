@@ -620,15 +620,19 @@ export class TgBotController {
       }
     }
 
+    const tierTag =
+      tier === "sponsor"
+        ? ` · ${limits.multiplier}x daily / ${limits.rateMultiplier}x rate`
+        : "";
     const lines = [
-      `<b>Your quota</b> (group <code>${escapeHtml(tier)}</code>${limits.multiplier > 1 ? ` · ${limits.multiplier}x` : ""})`,
+      `<b>Your quota</b> (group <code>${escapeHtml(tier)}</code>${tierTag})`,
       "",
       `Group: <code>${escapeHtml(tier)}</code>${user.banned ? " · <b>SUSPENDED</b>" : ""}`,
-      `Cache misses today (${escapeHtml(usage.utcDay)} UTC): <b>${usage.totalMiss}</b> / ${limits.perDay}`,
-      `Rate: ${limits.perMinute} miss/min, ${limits.concurrency} concurrent`,
-      "<i>L1/L2 cache hits and /status do not consume daily quota.</i>",
+      `Requests today (${escapeHtml(usage.utcDay)} UTC): <b>${usage.totalRequests}</b> / ${limits.totalPerDay}`,
+      `Origin misses (cache hits free): <b>${usage.totalMiss}</b> / ${limits.perDay}`,
+      `Rate: ${limits.edgeQps} req/s (${limits.originQps} origin/s, ${limits.perMinute} miss/min), ${limits.concurrency} concurrent`,
       "",
-      "<b>By endpoint (cache misses today)</b>",
+      "<b>By endpoint (today)</b>",
       ...epLines,
     ];
 

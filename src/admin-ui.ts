@@ -2291,20 +2291,20 @@ export function renderAdminHtml({
           </div>
 
           <div class="m3-item slab-pad">
-            <p class="sub-section-label" data-i18n="quotasSub">Global & per-IP origin-miss quotas (configure per-source limits in Sources)</p>
+            <p class="sub-section-label" data-i18n="quotasSub">Demo 4D per-IP limits & auto-scaling global caps (leave global blank for auto)</p>
             <div class="grid-3" style="margin-bottom:16px">
               <div class="field">
-                <label class="field-label" for="cfgIpMin" data-i18n="ipMinLabel">Per-IP per minute</label>
+                <label class="field-label" for="cfgIpEdgeQps" data-i18n="ipEdgeQpsLabel">Per-IP edge QPS (all)</label>
                 <div class="input-unit-wrap">
-                  <input id="cfgIpMin" class="num-input" type="number" min="1" />
-                  <span class="input-unit" data-i18n="unitRpm">req/m</span>
+                  <input id="cfgIpEdgeQps" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRps">req/s</span>
                 </div>
               </div>
               <div class="field">
-                <label class="field-label" for="cfgIpDay" data-i18n="ipDayLabel">Per-IP per day</label>
+                <label class="field-label" for="cfgIpOriginQps" data-i18n="ipOriginQpsLabel">Per-IP origin QPS</label>
                 <div class="input-unit-wrap">
-                  <input id="cfgIpDay" class="num-input" type="number" min="1" />
-                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
+                  <input id="cfgIpOriginQps" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRps">req/s</span>
                 </div>
               </div>
               <div class="field">
@@ -2315,18 +2315,43 @@ export function renderAdminHtml({
                 </div>
               </div>
             </div>
+            <div class="grid-3" style="margin-bottom:16px">
+              <div class="field">
+                <label class="field-label" for="cfgIpMin" data-i18n="ipMinLabel">Per-IP origin RPM</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgIpMin" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRpm">req/m</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgIpDay" data-i18n="ipDayLabel">Per-IP daily misses</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgIpDay" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgIpTotalDay" data-i18n="ipTotalDayLabel">Per-IP daily total</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgIpTotalDay" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
+                </div>
+              </div>
+            </div>
             <div class="grid-3">
               <div class="field">
                 <label class="field-label" for="cfgGlobalMin" data-i18n="globalMinLabel">Global per minute</label>
+                <p id="globalMinHint" class="field-help"></p>
                 <div class="input-unit-wrap">
-                  <input id="cfgGlobalMin" class="num-input" type="number" min="1" />
+                  <input id="cfgGlobalMin" class="num-input" type="number" min="1" data-i18n-placeholder="globalAutoPh" placeholder="Auto" />
                   <span class="input-unit" data-i18n="unitRpm">req/m</span>
                 </div>
               </div>
               <div class="field">
                 <label class="field-label" for="cfgGlobalConc" data-i18n="globalConcLabel">Global concurrency</label>
+                <p id="globalConcHint" class="field-help"></p>
                 <div class="input-unit-wrap">
-                  <input id="cfgGlobalConc" class="num-input" type="number" min="1" />
+                  <input id="cfgGlobalConc" class="num-input" type="number" min="1" data-i18n-placeholder="globalAutoPh" placeholder="Auto" />
                   <span class="input-unit" data-i18n="unitConc">conc</span>
                 </div>
               </div>
@@ -2355,28 +2380,19 @@ export function renderAdminHtml({
             </div>
             <div class="grid-3" style="margin-bottom:16px">
               <div class="field">
-                <label class="field-label" for="cfgPubMin" data-i18n="pubMinLabel">User base per minute</label>
+                <label class="field-label" for="cfgPubEdgeQps" data-i18n="pubEdgeQpsLabel">User base edge QPS</label>
                 <div class="input-unit-wrap">
-                  <input id="cfgPubMin" class="num-input" type="number" min="1" />
-                  <span class="input-unit" data-i18n="unitRpm">req/m</span>
+                  <input id="cfgPubEdgeQps" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRps">req/s</span>
                 </div>
               </div>
               <div class="field">
-                <label class="field-label" for="cfgPubDay" data-i18n="pubDayLabel">User base per day (misses)</label>
+                <label class="field-label" for="cfgPubOriginQps" data-i18n="pubOriginQpsLabel">User base origin QPS</label>
                 <div class="input-unit-wrap">
-                  <input id="cfgPubDay" class="num-input" type="number" min="1" />
-                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
+                  <input id="cfgPubOriginQps" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRps">req/s</span>
                 </div>
               </div>
-              <div class="field">
-                <label class="field-label" for="cfgPubLicDay" data-i18n="pubLicDayLabel">User /license per day</label>
-                <div class="input-unit-wrap">
-                  <input id="cfgPubLicDay" class="num-input" type="number" min="1" />
-                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
-                </div>
-              </div>
-            </div>
-            <div class="grid-3">
               <div class="field">
                 <label class="field-label" for="cfgPubConc" data-i18n="pubConcLabel">User base concurrency</label>
                 <div class="input-unit-wrap">
@@ -2384,11 +2400,43 @@ export function renderAdminHtml({
                   <span class="input-unit" data-i18n="unitConc">conc</span>
                 </div>
               </div>
+            </div>
+            <div class="grid-3" style="margin-bottom:16px">
               <div class="field">
-                <label class="field-label" for="cfgPubMult" data-i18n="pubMultLabel">Sponsor quota multiplier</label>
+                <label class="field-label" for="cfgPubMin" data-i18n="pubMinLabel">User base origin RPM</label>
                 <div class="input-unit-wrap">
-                  <input id="cfgPubMult" class="num-input" type="number" min="1" max="20" />
-                  <span class="input-unit">x</span>
+                  <input id="cfgPubMin" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRpm">req/m</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgPubDay" data-i18n="pubDayLabel">User base daily misses</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubDay" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgPubTotalDay" data-i18n="pubTotalDayLabel">User base daily total</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubTotalDay" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
+                </div>
+              </div>
+            </div>
+            <div class="grid-3" style="margin-bottom:16px">
+              <div class="field">
+                <label class="field-label" for="cfgPubLicDay" data-i18n="pubLicDayLabel">User /license per day</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubLicDay" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgPubInvalidQps" data-i18n="pubInvalidQpsLabel">Invalid-key IP QPS</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubInvalidQps" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRps">req/s</span>
                 </div>
               </div>
               <div class="field">
@@ -2398,6 +2446,23 @@ export function renderAdminHtml({
                   <span class="input-unit">#</span>
                 </div>
               </div>
+            </div>
+            <div class="grid-3">
+              <div class="field">
+                <label class="field-label" for="cfgPubMult" data-i18n="pubMultLabel">Sponsor daily multiplier</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubMult" class="num-input" type="number" min="1" max="20" />
+                  <span class="input-unit">x</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgPubRateMult" data-i18n="pubRateMultLabel">Sponsor rate multiplier</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubRateMult" class="num-input" type="number" min="1" max="20" />
+                  <span class="input-unit">x</span>
+                </div>
+              </div>
+              <div></div>
             </div>
           </div>
         </div>
@@ -2824,7 +2889,19 @@ const I18N = {
     pubDayLabel: "User base per day (misses)",
     pubLicDayLabel: "User /license per day",
     pubConcLabel: "User base concurrency",
-    pubMultLabel: "Sponsor quota multiplier",
+    pubMultLabel: "Sponsor daily multiplier",
+    pubRateMultLabel: "Sponsor rate multiplier",
+    pubEdgeQpsLabel: "User base edge QPS",
+    pubOriginQpsLabel: "User base origin QPS",
+    pubTotalDayLabel: "User base daily total",
+    pubInvalidQpsLabel: "Invalid-key IP QPS",
+    ipEdgeQpsLabel: "Per-IP edge QPS (all)",
+    ipOriginQpsLabel: "Per-IP origin QPS",
+    ipTotalDayLabel: "Per-IP daily total",
+    unitRps: "req/s",
+    globalAutoPh: "Auto",
+    globalAutoHint: "Auto: {val} ({n} enabled sources)",
+    globalManualHint: "Manual lock: {val} (auto: {auto})",
     pubMaxAccLabel: "Max accounts per user",
     tgWebhookTitle: "Telegram Bot & Webhook",
     tgWebhookSet: "Register Webhook",
@@ -3187,7 +3264,19 @@ const I18N = {
     pubDayLabel: "基础每日回源",
     pubLicDayLabel: "基础每日 /license",
     pubConcLabel: "基础并发上限",
-    pubMultLabel: "贡献账号倍率",
+    pubMultLabel: "贡献日配额倍率",
+    pubRateMultLabel: "贡献速率倍率",
+    pubEdgeQpsLabel: "基础全量 QPS",
+    pubOriginQpsLabel: "基础回源 QPS",
+    pubTotalDayLabel: "基础每日总请求",
+    pubInvalidQpsLabel: "无效 Key 防撞 QPS",
+    ipEdgeQpsLabel: "单 IP 全量 QPS",
+    ipOriginQpsLabel: "单 IP 回源 QPS",
+    ipTotalDayLabel: "单 IP 每日总请求",
+    unitRps: "次/秒",
+    globalAutoPh: "自动",
+    globalAutoHint: "自动：{val}（基于 {n} 个启用源）",
+    globalManualHint: "手动锁定：{val}（自动值 {auto}）",
     pubMaxAccLabel: "单人最多绑号",
     tgWebhookTitle: "Telegram 机器人与 Webhook",
     tgWebhookSet: "注册 Webhook",
@@ -3943,22 +4032,45 @@ function renderOverview(ov, opts = {}) {
     }
   }
 
+  const lim = ov.limits || {};
+  const enabledN = lim.enabledSourceCount ?? enabledSources.length;
+  if ($("globalMinHint")) {
+    $("globalMinHint").textContent =
+      lim.globalPerMinuteMode === "manual"
+        ? t("globalManualHint", { val: lim.globalPerMinute ?? 300, auto: lim.autoGlobalPerMinute ?? 300 })
+        : t("globalAutoHint", { val: lim.globalPerMinute ?? 300, n: enabledN });
+  }
+  if ($("globalConcHint")) {
+    $("globalConcHint").textContent =
+      lim.globalConcurrencyMode === "manual"
+        ? t("globalManualHint", { val: lim.globalConcurrency ?? 8, auto: lim.autoGlobalConcurrency ?? 8 })
+        : t("globalAutoHint", { val: lim.globalConcurrency ?? 8, n: enabledN });
+  }
+
   if (!opts.skipPolicyInputs) {
     $("cfgOrigins").value = ov.overrides?.allowedOrigins || ov.access?.allowedOrigins || "";
     $("cfgEnforceOrigin").checked = Boolean(ov.access?.enforceOrigin);
-    $("cfgIpMin").value = ov.limits?.ipPerMinute ?? 60;
-    $("cfgIpDay").value = ov.limits?.ipPerDay ?? 1000;
-    $("cfgIpConc").value = ov.limits?.ipConcurrency ?? 4;
-    $("cfgGlobalConc").value = ov.limits?.globalConcurrency ?? 12;
-    $("cfgGlobalMin").value = ov.limits?.globalPerMinute ?? 600;
+    $("cfgIpEdgeQps").value = lim.ipEdgeQps ?? 20;
+    $("cfgIpOriginQps").value = lim.ipOriginQps ?? 10;
+    $("cfgIpMin").value = lim.ipPerMinute ?? 120;
+    $("cfgIpDay").value = lim.ipPerDay ?? 2000;
+    $("cfgIpTotalDay").value = lim.ipTotalPerDay ?? 10000;
+    $("cfgIpConc").value = lim.ipConcurrency ?? 6;
+    $("cfgGlobalConc").value = lim.globalConcurrencyMode === "manual" ? String(lim.globalConcurrency ?? "") : "";
+    $("cfgGlobalMin").value = lim.globalPerMinuteMode === "manual" ? String(lim.globalPerMinute ?? "") : "";
     $("cfgPublicHosts").value = ov.overrides?.publicApiHosts || ov.access?.publicApiHosts || "";
     $("cfgPublicBaseUrl").value = ov.overrides?.publicApiBaseUrl || ov.access?.publicApiBaseUrl || "";
     $("cfgTgBotUser").value = ov.overrides?.tgBotUsername || ov.access?.tgBotUsername || "";
-    $("cfgPubMin").value = ov.publicLimits?.userPerMinute ?? 60;
-    $("cfgPubDay").value = ov.publicLimits?.userPerDay ?? 1000;
+    $("cfgPubEdgeQps").value = ov.publicLimits?.userEdgeQps ?? 20;
+    $("cfgPubOriginQps").value = ov.publicLimits?.userOriginQps ?? 10;
+    $("cfgPubMin").value = ov.publicLimits?.userPerMinute ?? 120;
+    $("cfgPubDay").value = ov.publicLimits?.userPerDay ?? 2000;
+    $("cfgPubTotalDay").value = ov.publicLimits?.userTotalPerDay ?? 10000;
     $("cfgPubLicDay").value = ov.publicLimits?.userLicensePerDay ?? 300;
-    $("cfgPubConc").value = ov.publicLimits?.userConcurrency ?? 4;
+    $("cfgPubConc").value = ov.publicLimits?.userConcurrency ?? 8;
+    $("cfgPubInvalidQps").value = ov.publicLimits?.invalidKeyQps ?? 5;
     $("cfgPubMult").value = ov.publicLimits?.sponsorMultiplier ?? 3;
+    $("cfgPubRateMult").value = ov.publicLimits?.sponsorRateMultiplier ?? 2;
     $("cfgPubMaxAcc").value = ov.publicLimits?.maxAccountsPerUser ?? 3;
   }
 
@@ -4629,7 +4741,8 @@ function renderTgUsers() {
     const metaParts = [
       "ID " + u.tgUserId,
       u.apiKeyPrefix || "-",
-      "Miss " + (u.usageToday?.totalMiss ?? 0) + "/" + (u.limits?.perDay ?? 1000),
+      "Miss " + (u.usageToday?.totalMiss ?? 0) + "/" + (u.limits?.perDay ?? 2000),
+      "Total " + (u.usageToday?.totalRequests ?? 0) + "/" + (u.limits?.totalPerDay ?? 10000),
       "License " + (u.usageToday?.licenseCount ?? 0) + "/" + (u.limits?.licensePerDay ?? 300),
     ];
     if (linked) metaParts.push(linked);
@@ -5627,22 +5740,36 @@ function wireEvents() {
 
   $("policyForm").addEventListener("submit", (e) => {
     e.preventDefault();
+    const parseOptPos = (elId) => {
+      const v = $(elId).value.trim();
+      if (!v) return null;
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 1 ? Math.floor(n) : null;
+    };
     const payload = {
       allowedOrigins: $("cfgOrigins").value.trim(),
       enforceOrigin: $("cfgEnforceOrigin").checked,
-      ipPerMinute: Number($("cfgIpMin").value) || 60,
-      ipPerDay: Number($("cfgIpDay").value) || 1000,
-      ipConcurrency: Number($("cfgIpConc").value) || 4,
-      globalConcurrency: Number($("cfgGlobalConc").value) || 12,
-      globalPerMinute: Number($("cfgGlobalMin").value) || 600,
+      ipEdgeQps: Number($("cfgIpEdgeQps").value) || 20,
+      ipOriginQps: Number($("cfgIpOriginQps").value) || 10,
+      ipPerMinute: Number($("cfgIpMin").value) || 120,
+      ipPerDay: Number($("cfgIpDay").value) || 2000,
+      ipTotalPerDay: Number($("cfgIpTotalDay").value) || 10000,
+      ipConcurrency: Number($("cfgIpConc").value) || 6,
+      globalConcurrency: parseOptPos("cfgGlobalConc"),
+      globalPerMinute: parseOptPos("cfgGlobalMin"),
       publicApiHosts: $("cfgPublicHosts").value.trim(),
       publicApiBaseUrl: $("cfgPublicBaseUrl").value.trim(),
       tgBotUsername: $("cfgTgBotUser").value.trim(),
-      publicUserPerMinute: Number($("cfgPubMin").value) || 60,
-      publicUserPerDay: Number($("cfgPubDay").value) || 1000,
+      publicUserEdgeQps: Number($("cfgPubEdgeQps").value) || 20,
+      publicUserOriginQps: Number($("cfgPubOriginQps").value) || 10,
+      publicUserPerMinute: Number($("cfgPubMin").value) || 120,
+      publicUserPerDay: Number($("cfgPubDay").value) || 2000,
+      publicUserTotalPerDay: Number($("cfgPubTotalDay").value) || 10000,
       publicUserLicensePerDay: Number($("cfgPubLicDay").value) || 300,
-      publicUserConcurrency: Number($("cfgPubConc").value) || 4,
+      publicUserConcurrency: Number($("cfgPubConc").value) || 8,
+      publicInvalidKeyQps: Number($("cfgPubInvalidQps").value) || 5,
       publicSponsorMultiplier: Number($("cfgPubMult").value) || 3,
+      publicSponsorRateMultiplier: Number($("cfgPubRateMult").value) || 2,
       publicMaxAccountsPerUser: Number($("cfgPubMaxAcc").value) || 3,
     };
     optimisticMutate({
@@ -5656,19 +5783,32 @@ function wireEvents() {
           tgBotUsername: payload.tgBotUsername,
         };
         ov.overrides = { ...ov.overrides, ...payload };
+        const autoConc = ov.limits?.autoGlobalConcurrency ?? 8;
+        const autoRpm = ov.limits?.autoGlobalPerMinute ?? 300;
         ov.limits = {
+          ...ov.limits,
+          ipEdgeQps: payload.ipEdgeQps,
+          ipOriginQps: payload.ipOriginQps,
           ipPerMinute: payload.ipPerMinute,
           ipPerDay: payload.ipPerDay,
+          ipTotalPerDay: payload.ipTotalPerDay,
           ipConcurrency: payload.ipConcurrency,
-          globalConcurrency: payload.globalConcurrency,
-          globalPerMinute: payload.globalPerMinute,
+          globalConcurrency: payload.globalConcurrency ?? autoConc,
+          globalPerMinute: payload.globalPerMinute ?? autoRpm,
+          globalConcurrencyMode: payload.globalConcurrency !== null ? "manual" : "auto",
+          globalPerMinuteMode: payload.globalPerMinute !== null ? "manual" : "auto",
         };
         ov.publicLimits = {
+          userEdgeQps: payload.publicUserEdgeQps,
+          userOriginQps: payload.publicUserOriginQps,
           userPerMinute: payload.publicUserPerMinute,
           userPerDay: payload.publicUserPerDay,
+          userTotalPerDay: payload.publicUserTotalPerDay,
           userLicensePerDay: payload.publicUserLicensePerDay,
           userConcurrency: payload.publicUserConcurrency,
+          invalidKeyQps: payload.publicInvalidKeyQps,
           sponsorMultiplier: payload.publicSponsorMultiplier,
+          sponsorRateMultiplier: payload.publicSponsorRateMultiplier,
           maxAccountsPerUser: payload.publicMaxAccountsPerUser,
         };
       },
