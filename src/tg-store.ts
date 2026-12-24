@@ -215,7 +215,7 @@ export function computeEffectiveUserLimits(
     originQps: Math.max(1, publicLimits.userOriginQps * rateMultiplier),
     perMinute: Math.max(1, publicLimits.userPerMinute * rateMultiplier),
     perDay: Math.max(1, publicLimits.userPerDay * multiplier),
-    licensePerDay: Math.max(1, publicLimits.userLicensePerDay * rateMultiplier),
+    licensePerDay: Math.max(1, publicLimits.userLicensePerDay * multiplier),
     totalPerDay: Math.max(1, publicLimits.userTotalPerDay * multiplier),
     concurrency,
   };

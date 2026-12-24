@@ -29,10 +29,10 @@ export const CACHE_TTLS = Object.freeze({
   lyricsDO: 7 * 86400,
   lyricsNotFoundEdge: 3600,
   lyricsNotFoundDO: 3600,
-  keyEdge: 24 * 3600,
-  keyDO: 30 * 86400,
-  prefetchKeyEdge: 7 * 86400,
-  prefetchKeyDO: 30 * 86400,
+  keyEdge: 7 * 86400,
+  keyDO: 365 * 86400,
+  prefetchKeyEdge: 30 * 86400,
+  prefetchKeyDO: 365 * 86400,
 });
 
 export type WrapperRouteKind =
@@ -525,7 +525,7 @@ export function parseWrapperRoute(
         cacheKey: `${CACHE_KEY_ORIGIN}/mv-key?${qs}${scope}`,
         edgeTTL: CACHE_TTLS.keyEdge,
         doTTL: CACHE_TTLS.keyDO,
-        browserTTL: 21600,
+        browserTTL: 86400,
         quotaExempt: false,
         nativeOnly: true,
       };
@@ -559,7 +559,7 @@ export function parseWrapperRoute(
       cacheKey: `${CACHE_KEY_ORIGIN}/key?${qs}${scope}`,
       edgeTTL: isPrefetch ? CACHE_TTLS.prefetchKeyEdge : CACHE_TTLS.keyEdge,
       doTTL: isPrefetch ? CACHE_TTLS.prefetchKeyDO : CACHE_TTLS.keyDO,
-      browserTTL: isPrefetch ? 86400 : 21600,
+      browserTTL: 86400,
       quotaExempt: isPrefetch,
     };
   }

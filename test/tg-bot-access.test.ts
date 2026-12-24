@@ -5,7 +5,7 @@ import { renderAdminHtml } from "../src/admin-ui.ts";
 import { computeAutoGlobalLimits, resolveEffectiveConfig } from "../src/do-store.ts";
 import { HiroManagerCoordinator } from "../src/manager-do.ts";
 import type { NativeEngineLike, NativeLoginInput, NativeLoginResult, NativeWrapperResponse } from "../src/native-engine.ts";
-import { extractApiKeyFromRequest, parsePublicApiHosts, resolveAccessProfile, type WrapperRouteKind } from "../src/policy.ts";
+import { extractApiKeyFromRequest, parsePublicApiHosts, parseWrapperRoute, resolveAccessProfile, type WrapperRouteKind } from "../src/policy.ts";
 import { computeEffectiveUserLimits } from "../src/tg-store.ts";
 import type { CacheLike, DurableObjectNamespaceLike, NativeAccountView, SqlStorageLike, WorkerEnv } from "../src/types.ts";
 import { handleFetch } from "../src/worker.ts";
@@ -638,13 +638,13 @@ test("TG Bot webhook enforces secret, deletes /login passwords, completes 2FA + 
   // Original owner's account must remain intact!
   assert.equal(native.accounts.has("acc-200001"), true);
 
-  // Check /quota displays sponsor limits (3 * 3 = 9 misses/day, 2 * 2 = 4 license/day)
+  // Check /quota displays sponsor 3x limits (3 * 3 = 9 misses/day, 2 * 3 = 6 license/day)
   tgCalls.length = 0;
   await sendTgCommand("/quota");
   const quotaMsg = String(tgCalls.at(-1)?.body.text || "");
   assert.match(quotaMsg, /sponsor/i);
   assert.match(quotaMsg, /\/ 9/);
-  assert.match(quotaMsg, /\/license: <b>0<\/b> \/ 4/);
+  assert.match(quotaMsg, /\/license: <b>0<\/b> \/ 6/);
 
   // Verify daily quota enforcement: base user Bob (3/day, 2 license/day) hits 429 on 3rd license
   const bobKey = await coord.tgStore.getDecryptedKey("99", "super-admin-password");
@@ -853,7 +853,7 @@ test("global auto-scaling computes dynamic caps from enabled sources, clamps bou
   assert.equal(defEff.limits.ipConcurrency, 6);
   assert.equal(defEff.limits.globalConcurrencyMode, "auto");
   assert.equal(defEff.publicLimits.userPerDay, 2000);
-  assert.equal(defEff.publicLimits.userLicensePerDay, 400);
+  assert.equal(defEff.publicLimits.userLicensePerDay, 200);
   assert.equal(defEff.publicLimits.userTotalPerDay, 10000);
   assert.equal(defEff.publicLimits.userConcurrency, 8);
   assert.equal(defEff.publicLimits.invalidKeyQps, 5);
@@ -1656,7 +1656,7 @@ test("auto-ban escalates 24h -> 7d on sustained 429 bursts, rejects with 403 at 
   assert.match(uiHtml, /data-ban-key/);
 });
 
-test("admin can assign unlimited tier to TG users (bypasses per-user limits while tracking usage) and default /license is 400 user / 800 sponsor", async () => {
+test("admin can assign unlimited tier to TG users (bypasses per-user limits while tracking usage) and default /license is 200 user / 600 sponsor", async () => {
   const h = makeHarness({
     envOverrides: {
       PUBLIC_USER_EDGE_QPS: "1",
@@ -1664,15 +1664,15 @@ test("admin can assign unlimited tier to TG users (bypasses per-user limits whil
       PUBLIC_USER_PER_MINUTE: "1",
       PUBLIC_USER_PER_DAY: "1",
       PUBLIC_USER_TOTAL_PER_DAY: "1",
-      PUBLIC_USER_LICENSE_PER_DAY: "400",
+      PUBLIC_USER_LICENSE_PER_DAY: "200",
     },
   });
   const adminHeaders = { authorization: "Bearer super-admin-password", "content-type": "application/json" };
 
-  // 1. Default /license limits: user = 400, sponsor = 800 (2x rate multiplier).
+  // 1. Default /license limits: user = 200, sponsor = 600 (3x multiplier).
   const eff = h.coord.effectiveConfig();
-  assert.equal(computeEffectiveUserLimits("user", eff.publicLimits, 24).licensePerDay, 400);
-  assert.equal(computeEffectiveUserLimits("sponsor", eff.publicLimits, 24).licensePerDay, 800);
+  assert.equal(computeEffectiveUserLimits("user", eff.publicLimits, 24).licensePerDay, 200);
+  assert.equal(computeEffectiveUserLimits("sponsor", eff.publicLimits, 24).licensePerDay, 600);
   assert.equal(computeEffectiveUserLimits("unlimited", eff.publicLimits, 24).unlimited, true);
 
   // 2. Create user key -> set tierOverride to "unlimited" via admin API.
@@ -1729,4 +1729,110 @@ test("admin can assign unlimited tier to TG users (bypasses per-user limits whil
   const uiHtml = await uiRes.text();
   assert.match(uiHtml, /value="unlimited"/);
   assert.match(uiHtml, /tgTierUnlimited/);
+});
+
+test("media cache survives source pool / statusEpoch changes, uses 365d /key L2 & 100k L2 capacity, and sweeps stale-epoch zombies", async () => {
+  const sql = makeSql();
+  const h = makeHarness({ sql });
+  const adminHeaders = { authorization: "Bearer super-admin-password", "content-type": "application/json" };
+  const demoHeaders = { origin: "https://demo.amdl.dev" };
+
+  // 1. Verify expanded L2 capacity (2048 mem / 100000 SQLite) and 365d /key TTL.
+  const stats = h.coord.l2.stats();
+  assert.equal(stats.maxMemoryEntries, 2_048);
+  assert.equal(stats.maxSqliteEntries, 100_000);
+
+  const keyRoute = parseWrapperRoute(
+    new URL("https://demo.amdl.dev/key?adamId=55555&uri=skd://itunes.apple.com/P55555/s1/e1&format=aes128cbc"),
+  );
+  assert.equal(keyRoute.ok, true);
+  if (keyRoute.ok) {
+    assert.equal(keyRoute.doTTL, 365 * 86400);
+    assert.equal(keyRoute.edgeTTL, 7 * 86400);
+    assert.equal(keyRoute.browserTTL, 86400);
+  }
+
+  // 2. Warm both /key and /status in L2 & L1.
+  const k1 = await handleFetch(
+    new Request("https://demo.amdl.dev/key?adamId=55555&uri=skd://itunes.apple.com/P55555/s1/e1&format=aes128cbc", {
+      headers: demoHeaders,
+    }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(k1.status, 200);
+  const s1 = await handleFetch(
+    new Request("https://demo.amdl.dev/status", { headers: demoHeaders }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(s1.status, 200);
+  const prevCacheEpoch = h.coord.effectiveConfig().cacheEpoch;
+  const prevStatusEpoch = h.coord.effectiveConfig().statusEpoch;
+
+  // 3. Adding a new relay source bumps statusEpoch ONLY (media cacheEpoch stays unchanged!).
+  const addRelay = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/relays/save", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "Extra Relay", url: "https://extra.example", regions: ["gb"] }),
+    }),
+    h.env,
+  );
+  assert.equal(addRelay.status, 200);
+  assert.equal(h.coord.effectiveConfig().cacheEpoch, prevCacheEpoch);
+  assert.equal(h.coord.effectiveConfig().statusEpoch, prevStatusEpoch + 1);
+
+  // /key still hits L1 (and L2) with ZERO origin miss, while /status refreshes with new statusEpoch!
+  const k2 = await handleFetch(
+    new Request("https://demo.amdl.dev/key?adamId=55555&uri=skd://itunes.apple.com/P55555/s1/e1&format=aes128cbc", {
+      headers: demoHeaders,
+    }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(k2.status, 200);
+  assert.equal(k2.headers.get("x-relay-cache"), "EDGE-HIT");
+
+  const k2Do = await handleFetch(
+    new Request("https://demo.amdl.dev/key?adamId=55555&uri=skd://itunes.apple.com/P55555/s1/e1&format=aes128cbc", {
+      headers: demoHeaders,
+    }),
+    h.env,
+    null,
+    { cache: null },
+  );
+  assert.equal(k2Do.status, 200);
+  assert.equal(k2Do.headers.get("x-relay-cache"), "DO-HIT");
+
+  const s2 = await handleFetch(
+    new Request("https://demo.amdl.dev/status", { headers: demoHeaders }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(s2.status, 200);
+  assert.equal(s2.headers.get("x-relay-cache"), "MISS");
+
+  // 4. Stale-epoch zombie rows in L2 SQLite are automatically removed by sweep().
+  const now = Date.now();
+  h.coord.l2.set("e999:https://hiro-manager-cache.internal/v1/key?adamId=old", { status: 200, bodyText: "{}" }, 86400, now);
+  h.coord.l2.set("s0:https://hiro-manager-cache.internal/v1/status", { status: 200, bodyText: "{}" }, 86400, now);
+  const curCfg = h.coord.effectiveConfig();
+  h.coord.l2.sweep(now, { mediaEpoch: curCfg.cacheEpoch, statusEpoch: curCfg.statusEpoch });
+  assert.equal(h.coord.l2.get("e999:https://hiro-manager-cache.internal/v1/key?adamId=old", now), null);
+  assert.equal(h.coord.l2.get("s0:https://hiro-manager-cache.internal/v1/status", now), null);
+  assert.ok(h.coord.l2.stats(now).sqliteEntries >= 1);
+
+  // 5. Explicit /_admin/cache/purge bumps cacheEpoch and clears media cache.
+  const purge = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/cache/purge", { method: "POST", headers: adminHeaders, body: "{}" }),
+    h.env,
+  );
+  assert.equal(purge.status, 200);
+  assert.equal(h.coord.effectiveConfig().cacheEpoch, prevCacheEpoch + 1);
+  assert.equal(h.coord.l2.stats().sqliteEntries, 0);
 });

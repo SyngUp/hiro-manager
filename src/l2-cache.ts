@@ -1,8 +1,8 @@
 import type { SqlStorageLike } from "./types.ts";
 
-const DEFAULT_MAX_MEMORY_ENTRIES = 512;
-const DEFAULT_MAX_SQLITE_ENTRIES = 10_000;
-const SQLITE_TRIM_BATCH = 256;
+const DEFAULT_MAX_MEMORY_ENTRIES = 2_048;
+const DEFAULT_MAX_SQLITE_ENTRIES = 100_000;
+const SQLITE_TRIM_BATCH = 512;
 
 export interface L2CacheEntry {
   status: number;
@@ -167,13 +167,29 @@ export class L2Cache {
     }
   }
 
-  sweep(nowMs: number): void {
+  sweep(nowMs: number, activeEpochs?: { mediaEpoch: number; statusEpoch: number }): void {
+    const mediaPrefix = activeEpochs ? `e${activeEpochs.mediaEpoch}:` : "";
+    const statusPrefix = activeEpochs ? `s${activeEpochs.statusEpoch}:` : "";
+    const isStaleEpoch = (key: string): boolean => {
+      if (!activeEpochs) return false;
+      if (key.startsWith("e")) return !key.startsWith(mediaPrefix);
+      if (key.startsWith("s")) return !key.startsWith(statusPrefix);
+      return false;
+    };
+
     for (const [key, entry] of this.mem) {
-      if (entry.expiresAt <= nowMs) this.mem.delete(key);
+      if (entry.expiresAt <= nowMs || isStaleEpoch(key)) this.mem.delete(key);
     }
     if (!this.sql) return;
     try {
       this.sql.exec("DELETE FROM relay_cache WHERE expires_at <= ?", nowMs);
+      if (activeEpochs) {
+        this.sql.exec(
+          "DELETE FROM relay_cache WHERE (cache_key LIKE 'e%:%' AND cache_key NOT LIKE ?) OR (cache_key LIKE 's%:%' AND cache_key NOT LIKE ?)",
+          `${mediaPrefix}%`,
+          `${statusPrefix}%`,
+        );
+      }
       let total = 0;
       for (const r of this.sql.exec("SELECT COUNT(*) AS n FROM relay_cache")) {
         total = Number(r.n) || 0;

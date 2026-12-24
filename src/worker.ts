@@ -997,7 +997,13 @@ function scopedL1CacheKey(
   route: Extract<ParsedWrapperRoute, { ok: true }>,
 ): string {
   const u = new URL(baseKey);
-  if (edgeMeta) u.searchParams.set("__e", String(edgeMeta.cacheEpoch));
+  if (edgeMeta) {
+    const epochTag =
+      route.kind === "status"
+        ? `s${edgeMeta.statusEpoch ?? edgeMeta.cacheEpoch}`
+        : String(edgeMeta.cacheEpoch);
+    u.searchParams.set("__e", epochTag);
+  }
   if (route.targetKeyFormat) u.searchParams.set("__fmt", route.targetKeyFormat);
   return u.toString();
 }

@@ -342,7 +342,7 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 
 ### 2. L2 Durable Object 缓存（内存 LRU + DO SQLite）
 
-- 由内存 LRU（最多 `512` 条）叠加 DO SQLite `relay_cache` 表（最多 `10,000` 条，自动清理过期与最久未访问条目）构成。
+- 由内存 LRU（最多 `2,048` 条）叠加 DO SQLite `relay_cache` 表（最多 `100,000` 条，自动清理过期、旧版本僵尸行与最久未访问条目）构成；源池与能力开关变动仅递增 `statusEpoch`（只刷新 `/status`），不误杀已缓存的 `/key`（L2 365 天 / L1 7 天）、`/lyrics` 与 `/m3u8` 媒体缓存。
 - **紧凑规范存储**：`/key` 在 L2 中**永远只存 ~115 B `aes128cbc` 载荷**（体积较存储 55 KB 白盒模板缩小约 500 倍）。冷 PoP 收到 `x86` 请求时直接命中 `DO-HIT` 并在 ~0.12 ms 内实时合成 —— **一次上游/原生回源即可同时服务 `aes128cbc` 与 `x86` 两类客户端**。
 - 冷 PoP 穿透或 DO 重启命中 `DO-HIT` 时**不消耗任何回源配额**，并按剩余 L2 TTL（`x-relay-l2-remaining`）回填当前 PoP 的 L1 缓存。
 
@@ -377,8 +377,8 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 - **Edge + DO 双层四维限流**：
   - **Demo 入口（同源免 Key，按 IPv4 / IPv6 `/48` 归户）**：Edge 全量 QPS `20 req/s`（含 L1/L2 与 `/status`）、DO 回源 QPS `10 req/s`、并发 `6`（排队上限 `8`）、分钟回源 `120 / min`、每日回源 `2000 / day`（SQLite UTC 日桶持久化）、每日总请求 `10000 / day`（L1 命中异步批量上报，不增加同步 DO 开销）。
   - **独立 API 入口（`hm.amdl.dev`，按 TG 用户 ID 归户，换 Key 不重置当日配额）**：
-    - `user`（默认组）：全量 QPS `20 req/s`、回源 QPS `10 req/s`、并发 `8`、分钟回源 `120 / min`、每日回源 `2000 / day`（`POST /license` 独立上限 `400 / day`，其他端点共享回源池）、每日总请求 `10000 / day`。
-    - `sponsor`（贡献有效订阅账号）：每日回源 `6000 / day`（3x，`POST /license` `800 / day` 2x）、每日总请求 `30000 / day`（3x）、全量 QPS `40 req/s`（2x）、回源 QPS `20 req/s`（2x）、分钟回源 `240 / min`（2x）、并发最高 `16`（按 `min(16, max(8, floor(globalConcurrency * 0.5)))` 且不超过全局并发动态钳制）。
+    - `user`（默认组）：全量 QPS `20 req/s`、回源 QPS `10 req/s`、并发 `8`、分钟回源 `120 / min`、每日回源 `2000 / day`（`POST /license` 独立上限 `200 / day`，其他端点共享回源池）、每日总请求 `10000 / day`。
+    - `sponsor`（贡献有效订阅账号）：每日回源 `6000 / day`（3x，`POST /license` `600 / day` 3x）、每日总请求 `30000 / day`（3x）、全量 QPS `40 req/s`（2x）、回源 QPS `20 req/s`（2x）、分钟回源 `240 / min`（2x）、并发最高 `16`（按 `min(16, max(8, floor(globalConcurrency * 0.5)))` 且不超过全局并发动态钳制）。
     - `unlimited`（管理员在 `/admin` 用户页手动指定）：豁免全部单用户 QPS / RPM / 并发 / 日配额限制，同时保留用量统计与全局池安全兜底。
     - **无效/缺失 Key 边缘防撞**：按 IP 施加 `5 req/s` QPS 限流（`invalid-key-qps`），防撞库打穿鉴权。
   - **全局自动弹性拓展**：未手动锁定 `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` 时，按当前已启用源实时计算：每个原生账号贡献 `+4` 并发 / `+180/min`（有单源上限取较小值），每个中继桥接贡献 `+2` 并发 / `+90/min`，结果分别钳在 `[8, 48]` 与 `[300, 2400]`；源增删、启停或贡献号失效时即时同步。
@@ -432,7 +432,7 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 | `TG_BOT_TOKEN` / `TG_WEBHOOK_SECRET` | Secret | *（启用 TG Bot 必填）* | Telegram Bot API Token 与 `X-Telegram-Bot-Api-Secret-Token` Webhook 验签密钥 |
 | `PUBLIC_API_HOSTS` | Text | *（留空 / 关闭）* | 逗号分隔的独立 API Key 鉴权域名（如 `hm.amdl.dev`）；隐藏 `/admin`、根路径返回 API 说明，并与 Demo 入口拥有独立能力开关 |
 | `PUBLIC_API_BASE_URL` / `TG_BOT_USERNAME` | Text | *（留空）* | 用于 TG Bot 帮助文案与独立域首页引导链接（可在 `/admin` 实时编辑） |
-| `PUBLIC_USER_EDGE_QPS` / `PUBLIC_USER_ORIGIN_QPS` / `PUBLIC_USER_PER_MINUTE` / `PUBLIC_USER_PER_DAY` / `PUBLIC_USER_LICENSE_PER_DAY` / `PUBLIC_USER_TOTAL_PER_DAY` / `PUBLIC_USER_CONCURRENCY` | Text | `20` / `10` / `120` / `2000` / `400` / `10000` / `8` | 独立域默认组（`user`）四维限流与 `/license` 专项上限（可在 `/admin` 热调） |
+| `PUBLIC_USER_EDGE_QPS` / `PUBLIC_USER_ORIGIN_QPS` / `PUBLIC_USER_PER_MINUTE` / `PUBLIC_USER_PER_DAY` / `PUBLIC_USER_LICENSE_PER_DAY` / `PUBLIC_USER_TOTAL_PER_DAY` / `PUBLIC_USER_CONCURRENCY` | Text | `20` / `10` / `120` / `2000` / `200` / `10000` / `8` | 独立域默认组（`user`）四维限流与 `/license` 专项上限（可在 `/admin` 热调） |
 | `PUBLIC_INVALID_KEY_QPS` / `PUBLIC_SPONSOR_MULTIPLIER` / `PUBLIC_SPONSOR_RATE_MULTIPLIER` / `PUBLIC_MAX_ACCOUNTS_PER_USER` | Text | `5` / `3` / `2` / `3` | 无效 Key 防撞 QPS、Sponsor 日配额倍率（3x）、速率/并发倍率（2x）与单人绑号上限 |
 | `HIRO_MANAGER_LOGS_R2_BUCKET` | 构建变量 | *（留空 / 关闭）* | 可选 R2 存储桶名称，配置后启用每日（`00:05 UTC`）及截断前 `.ndjson.gz` 自动归档 |
 | `HIRO_MANAGER_LOGS_R2_JURISDICTION` | 构建变量 | *（留空）* | 可选 R2 区域管辖参数（如 `eu`） |

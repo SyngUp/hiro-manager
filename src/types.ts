@@ -239,6 +239,7 @@ export interface StoredRuntimeConfig {
   publicSponsorRateMultiplier: number | null;
   publicMaxAccountsPerUser: number | null;
   cacheEpoch: number;
+  statusEpoch: number;
   authEpoch: number;
 }
 
@@ -248,6 +249,7 @@ export interface EffectiveConfig {
   output: OutputCapabilitiesConfig;
   publicOutput: OutputCapabilitiesConfig;
   cacheEpoch: number;
+  statusEpoch: number;
   authEpoch: number;
   allowedOrigins: string;
   enforceOrigin: boolean;
@@ -326,6 +328,7 @@ export interface IpBanRecord {
 
 export interface EdgeMeta {
   cacheEpoch: number;
+  statusEpoch?: number;
   authEpoch?: number;
   allowedOrigins: string;
   enforceOrigin: boolean;

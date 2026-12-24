@@ -342,7 +342,7 @@ Input sources and output key formats are completely independent:
 
 ### 2. L2 Durable Object Cache (In-Memory LRU + DO SQLite)
 
-- Backed by an in-memory LRU (`max 512 entries`) layered over DO SQLite table `relay_cache` (`max 10,000 entries`, automatic expiry sweep and oldest-touched trimming).
+- Backed by an in-memory LRU (`max 2,048 entries`) layered over DO SQLite table `relay_cache` (`max 100,000 entries`, automatic expiry sweep, stale-epoch zombie cleanup, and oldest-touched trimming). Source pool and capability changes bump `statusEpoch` (refreshing `/status` only) without evicting cached `/key` (365d L2 / 7d L1), `/lyrics`, or `/m3u8` media entries.
 - **Compact canonical key storage**: for `/key`, L2 **always stores only the ~115 B `aes128cbc` envelope** (~500× smaller than storing 55 KB white-box templates). When a client requests `x86` on a cold PoP, the DO serves `DO-HIT` from SQLite and synthesizes the `x86` template in ~0.12 ms — **one single upstream/native fetch serves both `aes128cbc` and `x86` clients**.
 - Cold PoP misses and DO restarts hit `DO-HIT` without calling Apple or upstream bridges, **spend zero origin-miss quota**, and backfill the caller PoP's L1 cache capped to the remaining L2 TTL (`x-relay-l2-remaining`).
 
@@ -377,8 +377,8 @@ Input sources and output key formats are completely independent:
 - **Dual-layer Edge + DO 4D rate limits**:
   - **Demo profile (same-origin, per IPv4 / IPv6 `/48`)**: Edge full QPS `20 req/s` (incl. L1/L2 & `/status`), DO origin QPS `10 req/s`, concurrency `6` (`max 8` waiters), origin RPM `120 / min`, persistent SQLite UTC daily misses `2000 / day`, daily total requests `10000 / day` (L1 hits flushed asynchronously in batches with zero synchronous DO overhead).
   - **Standalone API profile (`hm.amdl.dev`, keyed by Telegram user ID; key rotation preserves daily usage)**:
-    - `user` (default): `20 req/s` edge QPS, `10 req/s` origin QPS, `8` concurrent, `120 / min` origin RPM, `2000 / day` origin misses (`POST /license` capped at `400 / day`, other endpoints share the miss pool), `10000 / day` total requests.
-    - `sponsor` (active linked Apple Music account): `6000 / day` origin misses (3x; `POST /license` `800 / day`, 2x), `30000 / day` total requests (3x), `40 req/s` edge QPS (2x), `20 req/s` origin QPS (2x), `240 / min` origin RPM (2x), and up to `16` concurrent dynamically clamped to `min(16, max(8, floor(globalConcurrency * 0.5)))` within `globalConcurrency`.
+    - `user` (default): `20 req/s` edge QPS, `10 req/s` origin QPS, `8` concurrent, `120 / min` origin RPM, `2000 / day` origin misses (`POST /license` capped at `200 / day`, other endpoints share the miss pool), `10000 / day` total requests.
+    - `sponsor` (active linked Apple Music account): `6000 / day` origin misses (3x; `POST /license` `600 / day`, 3x), `30000 / day` total requests (3x), `40 req/s` edge QPS (2x), `20 req/s` origin QPS (2x), `240 / min` origin RPM (2x), and up to `16` concurrent dynamically clamped to `min(16, max(8, floor(globalConcurrency * 0.5)))` within `globalConcurrency`.
     - `unlimited` (admin manual override in `/admin` Users tab): bypasses all per-user QPS/RPM/concurrency/daily caps while still recording usage metrics and respecting global pool safety bounds.
     - **Invalid/missing key shield**: `5 req/s` per-IP Edge limit (`invalid-key-qps`) prevents brute-force auth probing from reaching the DO.
   - **Auto-scaling global caps**: when `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` are left blank, effective caps dynamically scale from currently enabled sources (`+4 conc / +180 rpm` per native account, `+2 conc / +90 rpm` per relay bridge, respecting stricter per-source caps), clamped to `[8, 48]` and `[300, 2400]`; manual positive integers lock static values.
@@ -432,7 +432,7 @@ Only **one** Worker Secret (`ADMIN_PASSWORD`) is required to deploy; all native 
 | `TG_BOT_TOKEN` / `TG_WEBHOOK_SECRET` | Secret | *(required for TG Bot)* | Telegram Bot API token and `X-Telegram-Bot-Api-Secret-Token` webhook secret |
 | `PUBLIC_API_HOSTS` | Text | *(empty / off)* | Comma-separated standalone hosts requiring API keys (e.g. `hm.amdl.dev`); hides `/admin`, serves an API landing page at `/`, and uses an independent capability profile |
 | `PUBLIC_API_BASE_URL` / `TG_BOT_USERNAME` | Text | *(empty)* | Displayed in Telegram Bot help and linked from the public landing page (editable in `/admin`) |
-| `PUBLIC_USER_EDGE_QPS` / `PUBLIC_USER_ORIGIN_QPS` / `PUBLIC_USER_PER_MINUTE` / `PUBLIC_USER_PER_DAY` / `PUBLIC_USER_LICENSE_PER_DAY` / `PUBLIC_USER_TOTAL_PER_DAY` / `PUBLIC_USER_CONCURRENCY` | Text | `20` / `10` / `120` / `2000` / `400` / `10000` / `8` | Default (`user`) 4D limits and daily `/license` cap for standalone API keys |
+| `PUBLIC_USER_EDGE_QPS` / `PUBLIC_USER_ORIGIN_QPS` / `PUBLIC_USER_PER_MINUTE` / `PUBLIC_USER_PER_DAY` / `PUBLIC_USER_LICENSE_PER_DAY` / `PUBLIC_USER_TOTAL_PER_DAY` / `PUBLIC_USER_CONCURRENCY` | Text | `20` / `10` / `120` / `2000` / `200` / `10000` / `8` | Default (`user`) 4D limits and daily `/license` cap for standalone API keys |
 | `PUBLIC_INVALID_KEY_QPS` / `PUBLIC_SPONSOR_MULTIPLIER` / `PUBLIC_SPONSOR_RATE_MULTIPLIER` / `PUBLIC_MAX_ACCOUNTS_PER_USER` | Text | `5` / `3` / `2` / `3` | Invalid-key per-IP QPS shield, Sponsor daily multiplier (3x), rate/concurrency multiplier (2x), and linked-account cap |
 | `HIRO_MANAGER_LOGS_R2_BUCKET` | Build env | *(empty / disabled)* | Optional R2 bucket name to enable daily (`00:05 UTC`) & pre-truncation `.ndjson.gz` log backups |
 | `HIRO_MANAGER_LOGS_R2_JURISDICTION` | Build env | *(empty)* | Optional R2 bucket jurisdiction (`eu` / `fedramp`) |

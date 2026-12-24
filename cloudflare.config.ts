@@ -88,7 +88,7 @@ export default defineConfig({
       PUBLIC_USER_ORIGIN_QPS: bindings.text(process.env.PUBLIC_USER_ORIGIN_QPS || "10"),
       PUBLIC_USER_PER_MINUTE: bindings.text(process.env.PUBLIC_USER_PER_MINUTE || "120"),
       PUBLIC_USER_PER_DAY: bindings.text(process.env.PUBLIC_USER_PER_DAY || "2000"),
-      PUBLIC_USER_LICENSE_PER_DAY: bindings.text(process.env.PUBLIC_USER_LICENSE_PER_DAY || "400"),
+      PUBLIC_USER_LICENSE_PER_DAY: bindings.text(process.env.PUBLIC_USER_LICENSE_PER_DAY || "200"),
       PUBLIC_USER_TOTAL_PER_DAY: bindings.text(process.env.PUBLIC_USER_TOTAL_PER_DAY || "10000"),
       PUBLIC_USER_CONCURRENCY: bindings.text(process.env.PUBLIC_USER_CONCURRENCY || "8"),
       PUBLIC_INVALID_KEY_QPS: bindings.text(process.env.PUBLIC_INVALID_KEY_QPS || "5"),

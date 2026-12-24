@@ -4195,7 +4195,7 @@ function renderOverview(ov, opts = {}) {
     $("cfgPubMin").value = ov.publicLimits?.userPerMinute ?? 120;
     $("cfgPubDay").value = ov.publicLimits?.userPerDay ?? 2000;
     $("cfgPubTotalDay").value = ov.publicLimits?.userTotalPerDay ?? 10000;
-    $("cfgPubLicDay").value = ov.publicLimits?.userLicensePerDay ?? 400;
+    $("cfgPubLicDay").value = ov.publicLimits?.userLicensePerDay ?? 200;
     $("cfgPubConc").value = ov.publicLimits?.userConcurrency ?? 8;
     $("cfgPubInvalidQps").value = ov.publicLimits?.invalidKeyQps ?? 5;
     $("cfgPubMult").value = ov.publicLimits?.sponsorMultiplier ?? 3;
@@ -4655,7 +4655,6 @@ function wireSourceListEvents(container) {
           }
           const currentDef = (ov.sources || []).find((s) => s.isDefault)?.id || "";
           recomputeDefaultFlag(ov, currentDef);
-          ov.cacheEpoch = (ov.cacheEpoch || 1) + 1;
         },
         request: () => api("/_admin/sources/toggle", { method: "POST", body: JSON.stringify({ id, enabled }) }),
         successMsg: enabled ? t("toggleEnabled") : t("toggleDisabled"),
@@ -4693,7 +4692,6 @@ async function handleSourceAction(act, id, btn) {
       statusId: "poolStatus",
       apply(ov) {
         recomputeDefaultFlag(ov, id);
-        ov.cacheEpoch = (ov.cacheEpoch || 1) + 1;
       },
       request: () => api("/_admin/sources/default", { method: "POST", body: JSON.stringify({ id }) }),
       successMsg: t("defaultSet"),
@@ -4740,7 +4738,6 @@ async function handleSourceAction(act, id, btn) {
         ov.sources = (ov.sources || []).filter((s) => s.id !== id);
         const currentDef = (ov.sources || []).find((s) => s.isDefault)?.id || "";
         recomputeDefaultFlag(ov, currentDef);
-        ov.cacheEpoch = (ov.cacheEpoch || 1) + 1;
       },
       request: () => api(endpoint, { method: "POST", body: JSON.stringify({ id }) }),
       successMsg: kind === "native" ? t("removedNative") : t("removedRelay"),
@@ -4880,7 +4877,6 @@ function saveOutputConfigOptimistic(patch) {
       };
       if (isPub) ov.publicOutput = nextCap;
       else ov.output = nextCap;
-      ov.cacheEpoch = (ov.cacheEpoch || 1) + 1;
     },
     request: () =>
       api("/_admin/config", {
@@ -4977,7 +4973,7 @@ function renderTgUsers() {
       u.apiKeyPrefix || "-",
       "Miss " + (u.usageToday?.totalMiss ?? 0) + "/" + (isUnlim ? "∞" : (u.limits?.perDay ?? 2000)),
       "Total " + (u.usageToday?.totalRequests ?? 0) + "/" + (isUnlim ? "∞" : (u.limits?.totalPerDay ?? 10000)),
-      "License " + (u.usageToday?.licenseCount ?? 0) + "/" + (isUnlim ? "∞" : (u.limits?.licensePerDay ?? 400)),
+      "License " + (u.usageToday?.licenseCount ?? 0) + "/" + (isUnlim ? "∞" : (u.limits?.licensePerDay ?? 200)),
     ];
     if (linked) metaParts.push(linked);
     return '<div class="m3-item source-item' + (u.banned ? " disabled" : "") + '">' +

@@ -90,6 +90,7 @@ export const DEFAULT_RUNTIME_CONFIG: Readonly<StoredRuntimeConfig> = Object.free
   publicSponsorRateMultiplier: null,
   publicMaxAccountsPerUser: null,
   cacheEpoch: 1,
+  statusEpoch: 1,
   authEpoch: 1,
 });
 
@@ -308,6 +309,8 @@ export function sanitizeRuntimeConfig(
 
   const epochRaw = Number.parseInt(String(input.cacheEpoch ?? base.cacheEpoch ?? 1), 10);
   const cacheEpoch = Number.isFinite(epochRaw) && epochRaw >= 1 ? epochRaw : 1;
+  const statusEpochRaw = Number.parseInt(String(input.statusEpoch ?? base.statusEpoch ?? 1), 10);
+  const statusEpoch = Number.isFinite(statusEpochRaw) && statusEpochRaw >= 1 ? statusEpochRaw : 1;
   const authEpochRaw = Number.parseInt(String(input.authEpoch ?? base.authEpoch ?? 1), 10);
   const authEpoch = Number.isFinite(authEpochRaw) && authEpochRaw >= 1 ? authEpochRaw : 1;
 
@@ -354,6 +357,7 @@ export function sanitizeRuntimeConfig(
     publicSponsorRateMultiplier,
     publicMaxAccountsPerUser,
     cacheEpoch,
+    statusEpoch,
     authEpoch,
   };
 }
@@ -475,6 +479,7 @@ export function resolveEffectiveConfig(
       classic: cfg.publicEnableClassic,
     },
     cacheEpoch: cfg.cacheEpoch,
+    statusEpoch: cfg.statusEpoch,
     authEpoch: cfg.authEpoch,
     allowedOrigins: cfg.allowedOrigins || String(env?.ALLOWED_ORIGINS || "https://demo.amdl.dev"),
     enforceOrigin:
@@ -505,7 +510,7 @@ export function resolveEffectiveConfig(
       userOriginQps: cfg.publicUserOriginQps ?? envInt("PUBLIC_USER_ORIGIN_QPS", 10),
       userPerMinute: cfg.publicUserPerMinute ?? envInt("PUBLIC_USER_PER_MINUTE", 120),
       userPerDay: cfg.publicUserPerDay ?? envInt("PUBLIC_USER_PER_DAY", 2000),
-      userLicensePerDay: cfg.publicUserLicensePerDay ?? envInt("PUBLIC_USER_LICENSE_PER_DAY", 400),
+      userLicensePerDay: cfg.publicUserLicensePerDay ?? envInt("PUBLIC_USER_LICENSE_PER_DAY", 200),
       userTotalPerDay: cfg.publicUserTotalPerDay ?? envInt("PUBLIC_USER_TOTAL_PER_DAY", 10000),
       userConcurrency: cfg.publicUserConcurrency ?? envInt("PUBLIC_USER_CONCURRENCY", 8),
       invalidKeyQps: cfg.publicInvalidKeyQps ?? envInt("PUBLIC_INVALID_KEY_QPS", 5),
@@ -930,7 +935,15 @@ export class RuntimeConfigStore {
 
   bumpCacheEpoch(): StoredRuntimeConfig {
     const current = this.load();
-    return this.save({ cacheEpoch: current.cacheEpoch + 1 });
+    return this.save({
+      cacheEpoch: current.cacheEpoch + 1,
+      statusEpoch: current.statusEpoch + 1,
+    });
+  }
+
+  bumpStatusEpoch(): StoredRuntimeConfig {
+    const current = this.load();
+    return this.save({ statusEpoch: current.statusEpoch + 1 });
   }
 
   bumpAuthEpoch(): StoredRuntimeConfig {

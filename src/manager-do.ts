@@ -611,7 +611,7 @@ export class HiroManagerCoordinator {
         this.configStore.bumpAuthEpoch();
       },
       onCacheChanged: () => {
-        this.configStore.bumpCacheEpoch();
+        this.configStore.bumpStatusEpoch();
       },
       logEvent: (entry) => {
         const ts = this.now();
@@ -730,6 +730,7 @@ export class HiroManagerCoordinator {
       ok: true,
       routingStrategy: eff.routingStrategy,
       cacheEpoch: eff.cacheEpoch,
+      statusEpoch: eff.statusEpoch,
       authEpoch: eff.authEpoch,
       output: eff.output,
       publicOutput: eff.publicOutput,
@@ -968,6 +969,7 @@ export class HiroManagerCoordinator {
     const bannedClients = this.tgStore.listActiveBanKeys(now);
     return jsonReply(200, {
       cacheEpoch: eff.cacheEpoch,
+      statusEpoch: eff.statusEpoch,
       authEpoch: eff.authEpoch,
       allowedOrigins: eff.allowedOrigins,
       enforceOrigin: eff.enforceOrigin,
@@ -1303,7 +1305,11 @@ export class HiroManagerCoordinator {
       }
     };
 
-    const scopedFlightKey = noCache ? "" : `e${eff.cacheEpoch}:${flightKey}`;
+    const scopedFlightKey = noCache
+      ? ""
+      : routeKind === "status"
+        ? `s${eff.statusEpoch}:${flightKey}`
+        : `e${eff.cacheEpoch}:${flightKey}`;
 
     const respondDoHit = (hit: { status: number; contentType: string; bodyText: string; keyFormat: string; remainingSec: number }): Response => {
       recordTotalHit();
@@ -2914,7 +2920,7 @@ export class HiroManagerCoordinator {
         nextPreview.publicEnableLicense !== prev.publicEnableLicense ||
         nextPreview.publicEnableMvFairPlayKey !== prev.publicEnableMvFairPlayKey ||
         nextPreview.publicEnableClassic !== prev.publicEnableClassic;
-      if (cacheSensitiveChanged) patch.cacheEpoch = prev.cacheEpoch + 1;
+      if (cacheSensitiveChanged) patch.statusEpoch = prev.statusEpoch + 1;
       const authSensitiveChanged =
         nextPreview.publicApiHosts !== prev.publicApiHosts ||
         nextPreview.publicSponsorMultiplier !== prev.publicSponsorMultiplier ||
@@ -2936,9 +2942,15 @@ export class HiroManagerCoordinator {
         action: "admin.config.update",
         status: 200,
         summary: changedKeys.length > 0
-          ? `Updated config: ${changedKeys.join(", ")}${cacheSensitiveChanged ? ` (Epoch #${eff.cacheEpoch})` : ""}`
+          ? `Updated config: ${changedKeys.join(", ")}${cacheSensitiveChanged ? ` (Status #${eff.statusEpoch})` : ""}`
           : "Saved config (no changes)",
-        detail: { changedKeys, changes, cacheInvalidated: cacheSensitiveChanged, cacheEpoch: eff.cacheEpoch },
+        detail: {
+          changedKeys,
+          changes,
+          statusInvalidated: cacheSensitiveChanged,
+          statusEpoch: eff.statusEpoch,
+          cacheEpoch: eff.cacheEpoch,
+        },
       });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, {
@@ -2946,6 +2958,7 @@ export class HiroManagerCoordinator {
         routingStrategy: eff.routingStrategy,
         output: eff.output,
         cacheEpoch: eff.cacheEpoch,
+        statusEpoch: eff.statusEpoch,
         cacheInvalidated: cacheSensitiveChanged,
         overview,
       });
@@ -2972,14 +2985,14 @@ export class HiroManagerCoordinator {
       const target = sources.find((s) => s.id === id);
       if (!target) return jsonReply(404, { ok: false, msg: "Source not found" });
       if (target.kind === "native") await this.nativeEngine.setDefaultAccount(id);
-      const next = this.configStore.save({ defaultSourceId: id, cacheEpoch: this.configStore.load().cacheEpoch + 1 });
+      const next = this.configStore.save({ defaultSourceId: id, statusEpoch: this.configStore.load().statusEpoch + 1 });
       logAdmin({
         action: "admin.source.default",
         status: 200,
         sourceId: id,
         region: target.regions[0] || "",
         summary: `Set default source → ${target.name} (${target.kind})`,
-        detail: { id, name: target.name, kind: target.kind, regions: target.regions, cacheEpoch: next.cacheEpoch },
+        detail: { id, name: target.name, kind: target.kind, regions: target.regions, statusEpoch: next.statusEpoch },
       });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, { ok: true, defaultSourceId: id, overview });
@@ -3007,13 +3020,13 @@ export class HiroManagerCoordinator {
         }
       }
       if (enabled) this.eafp.resetSource(id);
-      const next = this.configStore.bumpCacheEpoch();
+      const next = this.configStore.bumpStatusEpoch();
       logAdmin({
         action: "admin.source.toggle",
         status: 200,
         sourceId: id,
         summary: `${enabled ? "Enabled" : "Disabled"} source ${id}`,
-        detail: { id, enabled, cacheEpoch: next.cacheEpoch },
+        detail: { id, enabled, statusEpoch: next.statusEpoch },
       });
       const overview = await this.buildOverviewPayload();
       return jsonReply(200, { ok: true, id, enabled, overview });
@@ -3131,9 +3144,9 @@ export class HiroManagerCoordinator {
           }
         }
         if (body.setDefault) {
-          this.configStore.save({ defaultSourceId: saved.id, cacheEpoch: this.configStore.load().cacheEpoch + 1 });
+          this.configStore.save({ defaultSourceId: saved.id, statusEpoch: this.configStore.load().statusEpoch + 1 });
         } else {
-          this.configStore.bumpCacheEpoch();
+          this.configStore.bumpStatusEpoch();
         }
         logAdmin({
           action: "admin.relay.save",
@@ -3218,9 +3231,9 @@ export class HiroManagerCoordinator {
       this.telemetry.deleteSource(id);
       const cfg = this.configStore.load();
       if (cfg.defaultSourceId === id) {
-        this.configStore.save({ defaultSourceId: "", cacheEpoch: cfg.cacheEpoch + 1 });
+        this.configStore.save({ defaultSourceId: "", statusEpoch: cfg.statusEpoch + 1 });
       } else {
-        this.configStore.bumpCacheEpoch();
+        this.configStore.bumpStatusEpoch();
       }
       logAdmin({
         action: "admin.relay.delete",
@@ -3291,7 +3304,11 @@ export class HiroManagerCoordinator {
       const isKeyRoute = route.kind === "key" || route.kind === "prefetch-key";
       const noCache = Boolean(route.noCache);
       const bypassCache = noCache || Boolean(body.bypassCache);
-      const scopedKey = noCache ? "" : `e${eff.cacheEpoch}:${route.cacheKey}`;
+      const scopedKey = noCache
+        ? ""
+        : route.kind === "status"
+          ? `s${eff.statusEpoch}:${route.cacheKey}`
+          : `e${eff.cacheEpoch}:${route.cacheKey}`;
       const t0 = this.now();
       const adamId = probeAdamId;
 
@@ -3453,10 +3470,10 @@ export class HiroManagerCoordinator {
         if (body.setDefault) {
           this.configStore.save({
             defaultSourceId: result.account.id,
-            cacheEpoch: this.configStore.load().cacheEpoch + 1,
+            statusEpoch: this.configStore.load().statusEpoch + 1,
           });
         } else {
-          this.configStore.bumpCacheEpoch();
+          this.configStore.bumpStatusEpoch();
         }
         logAdmin({
           action: "admin.account.login",
@@ -3501,10 +3518,10 @@ export class HiroManagerCoordinator {
         if (body.setDefault) {
           this.configStore.save({
             defaultSourceId: result.account.id,
-            cacheEpoch: this.configStore.load().cacheEpoch + 1,
+            statusEpoch: this.configStore.load().statusEpoch + 1,
           });
         } else {
-          this.configStore.bumpCacheEpoch();
+          this.configStore.bumpStatusEpoch();
         }
         logAdmin({
           action: "admin.account.import",
@@ -3775,7 +3792,7 @@ export class HiroManagerCoordinator {
         }
         const deleted = this.tgStore.deleteUser(tgUserId);
         if (!deleted) return jsonReply(404, { ok: false, msg: "TG user not found" });
-        if (owned.length > 0) this.configStore.bumpCacheEpoch();
+        if (owned.length > 0) this.configStore.bumpStatusEpoch();
         this.configStore.bumpAuthEpoch();
         summary = `Deleted TG user ${tgUserId}${owned.length ? ` and ${owned.length} linked account(s)` : ""}`;
       } else {
@@ -4012,7 +4029,8 @@ export class HiroManagerCoordinator {
     } else {
       this.eventLogs.sweep(now);
     }
-    this.l2.sweep(now);
+    const cfg = this.configStore.load();
+    this.l2.sweep(now, { mediaEpoch: cfg.cacheEpoch, statusEpoch: cfg.statusEpoch });
   }
 }
 
