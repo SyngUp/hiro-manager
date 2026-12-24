@@ -444,9 +444,15 @@ export class TgBotController {
   private formatKeyCredentialsLines(apiKey: string, host: string): string[] {
     const escapedKey = escapeHtml(apiKey);
     return [
-      `Key: <tg-spoiler><code>${escapedKey}</code></tg-spoiler>`,
-      `URL: <tg-spoiler><code>https://${escapedKey}@${host}</code></tg-spoiler>`,
-      `Header: <tg-spoiler><code>Authorization: Bearer ${escapedKey}</code></tg-spoiler>`,
+      "Your API key:",
+      "",
+      `<code>${escapedKey}</code>`,
+      "",
+      "Use this URL to access the service:",
+      `<code>https://${escapedKey}@${host}</code>`,
+      "",
+      "Or send it as a header:",
+      `<code>Authorization: Bearer ${escapedKey}</code>`,
     ];
   }
 
@@ -687,8 +693,6 @@ export class TgBotController {
     await this.api.sendMessage(
       ctx.chatId,
       [
-        "<b>Your API key</b>",
-        "",
         ...this.formatKeyCredentialsLines(plain, host),
         ...(connectBtn ? ["", this.formatConnectHintLine(connectBtn)] : []),
       ].join("\n"),
@@ -1522,7 +1526,7 @@ export class TgBotController {
       "Send /quota to see your updated limits.",
     ];
     if (ctx.createdKey) {
-      lines.push("", `Your API key: <tg-spoiler><code>${escapeHtml(ctx.createdKey)}</code></tg-spoiler>`);
+      lines.push("", "Your API key:", "", `<code>${escapeHtml(ctx.createdKey)}</code>`);
     }
     await this.api.sendMessage(ctx.chatId, lines.join("\n") + ctx.deleteWarn);
     return { action: "tg.login.linked", invalidateMeta: true };
