@@ -3,6 +3,7 @@ import { parseBridgeUrl } from "./policy.ts";
 import type {
   EffectiveConfig,
   KeyFormat,
+  OutputCapabilitiesConfig,
   RelaySourceRecord,
   RoutingStrategy,
   SourceRateLimit,
@@ -21,6 +22,16 @@ export const DEFAULT_RUNTIME_CONFIG: Readonly<StoredRuntimeConfig> = Object.free
   enableLicense: true,
   enableMvFairPlayKey: true,
   enableClassic: true,
+  publicOutputAes128Cbc: true,
+  publicOutputX86Whitebox: true,
+  publicDefaultKeyFormat: "x86",
+  publicEnableWebPlayback: true,
+  publicEnableLicense: true,
+  publicEnableMvFairPlayKey: true,
+  publicEnableClassic: true,
+  publicApiHosts: "",
+  publicApiBaseUrl: "",
+  tgBotUsername: "",
   allowedOrigins: "",
   enforceOrigin: null,
   ipPerMinute: null,
@@ -28,7 +39,14 @@ export const DEFAULT_RUNTIME_CONFIG: Readonly<StoredRuntimeConfig> = Object.free
   ipConcurrency: null,
   globalConcurrency: null,
   globalPerMinute: null,
+  publicUserPerMinute: null,
+  publicUserPerDay: null,
+  publicUserLicensePerDay: null,
+  publicUserConcurrency: null,
+  publicSponsorMultiplier: null,
+  publicMaxAccountsPerUser: null,
   cacheEpoch: 1,
+  authEpoch: 1,
 });
 
 function parseOptionalPosInt(value: unknown): number | null {
@@ -95,6 +113,50 @@ export function sanitizeRuntimeConfig(
   const enableClassic =
     "enableClassic" in input ? Boolean(input.enableClassic) : Boolean(base.enableClassic ?? true);
 
+  const publicOutputAes128Cbc =
+    "publicOutputAes128Cbc" in input
+      ? Boolean(input.publicOutputAes128Cbc)
+      : Boolean(base.publicOutputAes128Cbc ?? true);
+  const publicOutputX86Whitebox =
+    "publicOutputX86Whitebox" in input
+      ? Boolean(input.publicOutputX86Whitebox)
+      : Boolean(base.publicOutputX86Whitebox ?? true);
+  const finalPublicAes = !publicOutputAes128Cbc && !publicOutputX86Whitebox ? true : publicOutputAes128Cbc;
+
+  const publicDefFmtRaw =
+    typeof input.publicDefaultKeyFormat === "string"
+      ? input.publicDefaultKeyFormat.trim().toLowerCase()
+      : String(base.publicDefaultKeyFormat || "x86").toLowerCase();
+  const publicDefaultKeyFormat: KeyFormat = publicDefFmtRaw === "aes128cbc" ? "aes128cbc" : "x86";
+
+  const publicEnableWebPlayback =
+    "publicEnableWebPlayback" in input
+      ? Boolean(input.publicEnableWebPlayback)
+      : Boolean(base.publicEnableWebPlayback ?? true);
+  const publicEnableLicense =
+    "publicEnableLicense" in input
+      ? Boolean(input.publicEnableLicense)
+      : Boolean(base.publicEnableLicense ?? true);
+  const publicEnableMvFairPlayKey =
+    "publicEnableMvFairPlayKey" in input
+      ? Boolean(input.publicEnableMvFairPlayKey)
+      : Boolean(base.publicEnableMvFairPlayKey ?? true);
+  const publicEnableClassic =
+    "publicEnableClassic" in input
+      ? Boolean(input.publicEnableClassic)
+      : Boolean(base.publicEnableClassic ?? true);
+
+  const publicApiHosts =
+    typeof input.publicApiHosts === "string" ? input.publicApiHosts.trim() : (base.publicApiHosts || "");
+  const publicApiBaseUrl =
+    typeof input.publicApiBaseUrl === "string"
+      ? input.publicApiBaseUrl.trim().replace(/\/+$/, "")
+      : (base.publicApiBaseUrl || "");
+  const tgBotUsername =
+    typeof input.tgBotUsername === "string"
+      ? input.tgBotUsername.trim().replace(/^@+/, "")
+      : (base.tgBotUsername || "");
+
   const stratRaw =
     typeof input.routingStrategy === "string"
       ? input.routingStrategy.trim().toLowerCase()
@@ -122,8 +184,39 @@ export function sanitizeRuntimeConfig(
   const globalPerMinute =
     "globalPerMinute" in input ? parseOptionalPosInt(input.globalPerMinute) : (base.globalPerMinute ?? null);
 
+  const publicUserPerMinute =
+    "publicUserPerMinute" in input
+      ? parseOptionalPosInt(input.publicUserPerMinute)
+      : (base.publicUserPerMinute ?? null);
+  const publicUserPerDay =
+    "publicUserPerDay" in input
+      ? parseOptionalPosInt(input.publicUserPerDay)
+      : (base.publicUserPerDay ?? null);
+  const publicUserLicensePerDay =
+    "publicUserLicensePerDay" in input
+      ? parseOptionalPosInt(input.publicUserLicensePerDay)
+      : (base.publicUserLicensePerDay ?? null);
+  const publicUserConcurrency =
+    "publicUserConcurrency" in input
+      ? parseOptionalPosInt(input.publicUserConcurrency)
+      : (base.publicUserConcurrency ?? null);
+  const publicSponsorMultiplierRaw =
+    "publicSponsorMultiplier" in input
+      ? parseOptionalPosInt(input.publicSponsorMultiplier)
+      : (base.publicSponsorMultiplier ?? null);
+  const publicSponsorMultiplier =
+    publicSponsorMultiplierRaw !== null ? Math.min(20, publicSponsorMultiplierRaw) : null;
+  const publicMaxAccountsRaw =
+    "publicMaxAccountsPerUser" in input
+      ? parseOptionalPosInt(input.publicMaxAccountsPerUser)
+      : (base.publicMaxAccountsPerUser ?? null);
+  const publicMaxAccountsPerUser =
+    publicMaxAccountsRaw !== null ? Math.min(20, publicMaxAccountsRaw) : null;
+
   const epochRaw = Number.parseInt(String(input.cacheEpoch ?? base.cacheEpoch ?? 1), 10);
   const cacheEpoch = Number.isFinite(epochRaw) && epochRaw >= 1 ? epochRaw : 1;
+  const authEpochRaw = Number.parseInt(String(input.authEpoch ?? base.authEpoch ?? 1), 10);
+  const authEpoch = Number.isFinite(authEpochRaw) && authEpochRaw >= 1 ? authEpochRaw : 1;
 
   return {
     routingStrategy,
@@ -135,6 +228,16 @@ export function sanitizeRuntimeConfig(
     enableLicense,
     enableMvFairPlayKey,
     enableClassic,
+    publicOutputAes128Cbc: finalPublicAes,
+    publicOutputX86Whitebox,
+    publicDefaultKeyFormat,
+    publicEnableWebPlayback,
+    publicEnableLicense,
+    publicEnableMvFairPlayKey,
+    publicEnableClassic,
+    publicApiHosts,
+    publicApiBaseUrl,
+    tgBotUsername,
     allowedOrigins,
     enforceOrigin,
     ipPerMinute,
@@ -142,30 +245,40 @@ export function sanitizeRuntimeConfig(
     ipConcurrency,
     globalConcurrency,
     globalPerMinute,
+    publicUserPerMinute,
+    publicUserPerDay,
+    publicUserLicensePerDay,
+    publicUserConcurrency,
+    publicSponsorMultiplier,
+    publicMaxAccountsPerUser,
     cacheEpoch,
+    authEpoch,
   };
 }
 
-export function enabledKeyFormatsList(cfg: StoredRuntimeConfig): KeyFormat[] {
+export function enabledKeyFormatsList(cfg: {
+  outputAes128Cbc: boolean;
+  outputX86Whitebox: boolean;
+}): KeyFormat[] {
   const list: KeyFormat[] = [];
   if (cfg.outputAes128Cbc) list.push("aes128cbc");
   if (cfg.outputX86Whitebox) list.push("x86");
   return list.length > 0 ? list : ["aes128cbc"];
 }
 
-export function resolveTargetKeyFormat(
+export function resolveTargetKeyFormatForOutput(
   requestedFormat: string,
-  cfg: StoredRuntimeConfig,
+  output: Pick<OutputCapabilitiesConfig, "aes128cbc" | "x86" | "defaultKeyFormat">,
 ): { ok: true; format: KeyFormat } | { ok: false; status: number; msg: string } {
   const req = String(requestedFormat || "").trim().toLowerCase();
   if (req === "aes128cbc") {
-    if (!cfg.outputAes128Cbc) {
+    if (!output.aes128cbc) {
       return { ok: false, status: 400, msg: "aes128cbc key output is disabled on this wrapper" };
     }
     return { ok: true, format: "aes128cbc" };
   }
   if (req === "x86" || req === "x86_64" || req === "amd64") {
-    if (!cfg.outputX86Whitebox) {
+    if (!output.x86) {
       return { ok: false, status: 400, msg: "x86 white-box key output is disabled on this wrapper" };
     }
     return { ok: true, format: "x86" };
@@ -173,10 +286,21 @@ export function resolveTargetKeyFormat(
   if (req) {
     return { ok: false, status: 400, msg: "Unsupported key format; use aes128cbc or x86" };
   }
-  if (cfg.outputAes128Cbc && cfg.outputX86Whitebox) {
-    return { ok: true, format: cfg.defaultKeyFormat === "aes128cbc" ? "aes128cbc" : "x86" };
+  if (output.aes128cbc && output.x86) {
+    return { ok: true, format: output.defaultKeyFormat === "aes128cbc" ? "aes128cbc" : "x86" };
   }
-  return { ok: true, format: cfg.outputX86Whitebox ? "x86" : "aes128cbc" };
+  return { ok: true, format: output.x86 ? "x86" : "aes128cbc" };
+}
+
+export function resolveTargetKeyFormat(
+  requestedFormat: string,
+  cfg: StoredRuntimeConfig,
+): { ok: true; format: KeyFormat } | { ok: false; status: number; msg: string } {
+  return resolveTargetKeyFormatForOutput(requestedFormat, {
+    aes128cbc: cfg.outputAes128Cbc,
+    x86: cfg.outputX86Whitebox,
+    defaultKeyFormat: cfg.defaultKeyFormat,
+  });
 }
 
 export function resolveEffectiveConfig(
@@ -189,6 +313,22 @@ export function resolveEffectiveConfig(
     const n = Number.parseInt(String(env?.[key] ?? ""), 10);
     return Number.isFinite(n) && n > 0 ? n : fallback;
   };
+
+  const publicApiHosts = cfg.publicApiHosts || String(env?.PUBLIC_API_HOSTS || "").trim();
+  const firstPublicHost = publicApiHosts
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .find(Boolean) || "";
+  const derivedPublicBase = firstPublicHost
+    ? (firstPublicHost.includes("://") ? firstPublicHost.replace(/\/+$/, "") : `https://${firstPublicHost}`)
+    : "";
+  const publicApiBaseUrl =
+    cfg.publicApiBaseUrl ||
+    String(env?.PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "") ||
+    derivedPublicBase;
+  const tgBotUsername =
+    cfg.tgBotUsername ||
+    String(env?.TG_BOT_USERNAME || "").trim().replace(/^@+/, "");
 
   return {
     routingStrategy: cfg.routingStrategy,
@@ -203,18 +343,43 @@ export function resolveEffectiveConfig(
       mvFairPlayKey: cfg.enableMvFairPlayKey,
       classic: cfg.enableClassic,
     },
+    publicOutput: {
+      aes128cbc: cfg.publicOutputAes128Cbc,
+      x86: cfg.publicOutputX86Whitebox,
+      defaultKeyFormat: cfg.publicDefaultKeyFormat,
+      keyFormats: enabledKeyFormatsList({
+        outputAes128Cbc: cfg.publicOutputAes128Cbc,
+        outputX86Whitebox: cfg.publicOutputX86Whitebox,
+      }),
+      webPlayback: cfg.publicEnableWebPlayback,
+      license: cfg.publicEnableLicense,
+      mvFairPlayKey: cfg.publicEnableMvFairPlayKey,
+      classic: cfg.publicEnableClassic,
+    },
     cacheEpoch: cfg.cacheEpoch,
+    authEpoch: cfg.authEpoch,
     allowedOrigins: cfg.allowedOrigins || String(env?.ALLOWED_ORIGINS || "https://demo.amdl.dev"),
     enforceOrigin:
       cfg.enforceOrigin !== null
         ? cfg.enforceOrigin
         : String(env?.ENFORCE_ORIGIN ?? "true").trim().toLowerCase() !== "false",
+    publicApiHosts,
+    publicApiBaseUrl,
+    tgBotUsername,
     limits: {
       ipPerMinute: cfg.ipPerMinute ?? envInt("IP_PER_MINUTE", 60),
       ipPerDay: cfg.ipPerDay ?? envInt("IP_PER_DAY", 1000),
       ipConcurrency: cfg.ipConcurrency ?? envInt("IP_CONCURRENCY", 4),
       globalConcurrency: cfg.globalConcurrency ?? envInt("GLOBAL_CONCURRENCY", 12),
       globalPerMinute: cfg.globalPerMinute ?? envInt("GLOBAL_PER_MINUTE", 600),
+    },
+    publicLimits: {
+      userPerMinute: cfg.publicUserPerMinute ?? envInt("PUBLIC_USER_PER_MINUTE", 60),
+      userPerDay: cfg.publicUserPerDay ?? envInt("PUBLIC_USER_PER_DAY", 1000),
+      userLicensePerDay: cfg.publicUserLicensePerDay ?? envInt("PUBLIC_USER_LICENSE_PER_DAY", 300),
+      userConcurrency: cfg.publicUserConcurrency ?? envInt("PUBLIC_USER_CONCURRENCY", 4),
+      sponsorMultiplier: Math.min(20, cfg.publicSponsorMultiplier ?? envInt("PUBLIC_SPONSOR_MULTIPLIER", 3)),
+      maxAccountsPerUser: Math.min(20, cfg.publicMaxAccountsPerUser ?? envInt("PUBLIC_MAX_ACCOUNTS_PER_USER", 3)),
     },
     stored: cfg,
   };
@@ -634,5 +799,10 @@ export class RuntimeConfigStore {
   bumpCacheEpoch(): StoredRuntimeConfig {
     const current = this.load();
     return this.save({ cacheEpoch: current.cacheEpoch + 1 });
+  }
+
+  bumpAuthEpoch(): StoredRuntimeConfig {
+    const current = this.load();
+    return this.save({ authEpoch: current.authEpoch + 1 });
   }
 }

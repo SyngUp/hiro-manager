@@ -2,6 +2,8 @@ export type KeyFormat = "aes128cbc" | "x86";
 export type SourceKind = "native" | "relay";
 export type RoutingStrategy = "round-robin" | "failover";
 export type SourceHealthStatus = "healthy" | "cooldown" | "degraded";
+export type AccessProfile = "demo" | "public";
+export type TgUserTier = "user" | "sponsor";
 
 export interface SourceRateLimit {
   maxPerMinute: number | null;
@@ -117,6 +119,18 @@ export interface WorkerEnv {
   IP_CONCURRENCY?: string;
   GLOBAL_CONCURRENCY?: string;
   GLOBAL_PER_MINUTE?: string;
+  PUBLIC_API_HOSTS?: string;
+  PUBLIC_API_BASE_URL?: string;
+  TG_BOT_TOKEN?: string;
+  TG_WEBHOOK_SECRET?: string;
+  TG_BOT_USERNAME?: string;
+  TG_KEY_SECRET?: string;
+  PUBLIC_USER_PER_MINUTE?: string;
+  PUBLIC_USER_PER_DAY?: string;
+  PUBLIC_USER_LICENSE_PER_DAY?: string;
+  PUBLIC_USER_CONCURRENCY?: string;
+  PUBLIC_SPONSOR_MULTIPLIER?: string;
+  PUBLIC_MAX_ACCOUNTS_PER_USER?: string;
 }
 
 export interface UpstreamConfig {
@@ -143,6 +157,15 @@ export interface RateLimitsConfig {
   globalPerMinute: number;
 }
 
+export interface PublicRateLimitsConfig {
+  userPerMinute: number;
+  userPerDay: number;
+  userLicensePerDay: number;
+  userConcurrency: number;
+  sponsorMultiplier: number;
+  maxAccountsPerUser: number;
+}
+
 export interface StoredRuntimeConfig {
   routingStrategy: RoutingStrategy;
   defaultSourceId: string;
@@ -153,6 +176,16 @@ export interface StoredRuntimeConfig {
   enableLicense: boolean;
   enableMvFairPlayKey: boolean;
   enableClassic: boolean;
+  publicOutputAes128Cbc: boolean;
+  publicOutputX86Whitebox: boolean;
+  publicDefaultKeyFormat: KeyFormat;
+  publicEnableWebPlayback: boolean;
+  publicEnableLicense: boolean;
+  publicEnableMvFairPlayKey: boolean;
+  publicEnableClassic: boolean;
+  publicApiHosts: string;
+  publicApiBaseUrl: string;
+  tgBotUsername: string;
   allowedOrigins: string;
   enforceOrigin: boolean | null;
   ipPerMinute: number | null;
@@ -160,17 +193,30 @@ export interface StoredRuntimeConfig {
   ipConcurrency: number | null;
   globalConcurrency: number | null;
   globalPerMinute: number | null;
+  publicUserPerMinute: number | null;
+  publicUserPerDay: number | null;
+  publicUserLicensePerDay: number | null;
+  publicUserConcurrency: number | null;
+  publicSponsorMultiplier: number | null;
+  publicMaxAccountsPerUser: number | null;
   cacheEpoch: number;
+  authEpoch: number;
 }
 
 export interface EffectiveConfig {
   routingStrategy: RoutingStrategy;
   defaultSourceId: string;
   output: OutputCapabilitiesConfig;
+  publicOutput: OutputCapabilitiesConfig;
   cacheEpoch: number;
+  authEpoch: number;
   allowedOrigins: string;
   enforceOrigin: boolean;
+  publicApiHosts: string;
+  publicApiBaseUrl: string;
+  tgBotUsername: string;
   limits: RateLimitsConfig;
+  publicLimits: PublicRateLimitsConfig;
   stored: StoredRuntimeConfig;
 }
 
@@ -216,6 +262,9 @@ export interface UnifiedSource {
   weight?: number;
   limits?: SourceRateLimit;
   health?: SourceHealthView;
+  ownerTgUserId?: string;
+  ownerTgUsername?: string;
+  ownerStatus?: string;
 }
 
 export interface RelayResult {
@@ -227,7 +276,12 @@ export interface RelayResult {
 
 export interface EdgeMeta {
   cacheEpoch: number;
+  authEpoch?: number;
   allowedOrigins: string;
   enforceOrigin: boolean;
+  publicApiHosts?: string;
+  publicApiBaseUrl?: string;
+  tgBotUsername?: string;
   output: OutputCapabilitiesConfig;
+  publicOutput?: OutputCapabilitiesConfig;
 }

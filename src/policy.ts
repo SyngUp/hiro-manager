@@ -1,5 +1,5 @@
 import { isAllowedRadioCertUrl, isAllowedRadioKeyServer } from "amcore-hiro-ts";
-import type { KeyFormat, OutputCapabilitiesConfig, UpstreamConfig, WorkerEnv } from "./types.ts";
+import type { AccessProfile, KeyFormat, OutputCapabilitiesConfig, UpstreamConfig, WorkerEnv } from "./types.ts";
 
 export const PREFETCH_KEY_URI = "skd://itunes.apple.com/P000000000/s1/e1";
 export const PREFETCH_ADAM_ID = "0";
@@ -86,6 +86,73 @@ export const DEFAULT_OUTPUT_FLAGS: OutputCapabilitiesConfig = Object.freeze({
   classic: true,
 });
 
+export const DEFAULT_PUBLIC_OUTPUT_FLAGS: OutputCapabilitiesConfig = Object.freeze({
+  aes128cbc: true,
+  x86: true,
+  defaultKeyFormat: "x86" as const,
+  keyFormats: ["aes128cbc" as const, "x86" as const],
+  webPlayback: true,
+  license: true,
+  mvFairPlayKey: true,
+  classic: true,
+});
+
+export function parsePublicApiHosts(raw?: string): Set<string> {
+  const set = new Set<string>();
+  if (typeof raw !== "string" || !raw.trim()) return set;
+  for (const item of raw.split(/[,\s]+/)) {
+    let trimmed = item.trim().toLowerCase();
+    if (!trimmed) continue;
+    if (trimmed.includes("://")) {
+      try {
+        trimmed = new URL(trimmed).hostname.toLowerCase();
+      } catch {
+        continue;
+      }
+    } else {
+      trimmed = trimmed.replace(/\/.*$/, "").replace(/:\d+$/, "");
+    }
+    if (/^[a-z0-9.-]+$/.test(trimmed)) {
+      set.add(trimmed);
+    }
+  }
+  return set;
+}
+
+export function resolveAccessProfile(url: URL, env?: Partial<WorkerEnv>): AccessProfile {
+  const publicHosts = parsePublicApiHosts(env?.PUBLIC_API_HOSTS);
+  if (publicHosts.size === 0) return "demo";
+  const host = url.hostname.trim().toLowerCase();
+  return publicHosts.has(host) ? "public" : "demo";
+}
+
+export function extractApiKeyFromRequest(
+  request: Request,
+): { key: string; scheme: "bearer" | "basic" | "none" } {
+  const authz = (request.headers.get("authorization") || "").trim();
+  if (!authz) return { key: "", scheme: "none" };
+  const lower = authz.toLowerCase();
+  if (lower.startsWith("bearer ")) {
+    const token = authz.slice(7).trim();
+    return token ? { key: token, scheme: "bearer" } : { key: "", scheme: "none" };
+  }
+  if (lower.startsWith("basic ")) {
+    const rawB64 = authz.slice(6).trim();
+    if (!rawB64) return { key: "", scheme: "none" };
+    try {
+      const decoded = atob(rawB64);
+      const colon = decoded.indexOf(":");
+      const user = (colon >= 0 ? decoded.slice(0, colon) : decoded).trim();
+      const pass = (colon >= 0 ? decoded.slice(colon + 1) : "").trim();
+      const key = user || pass;
+      return key ? { key, scheme: "basic" } : { key: "", scheme: "none" };
+    } catch {
+      return { key: "", scheme: "none" };
+    }
+  }
+  return { key: "", scheme: "none" };
+}
+
 export function parseAllowedOrigins(raw?: string): Set<string> {
   const value = typeof raw === "string" ? raw : "https://demo.amdl.dev";
   const set = new Set<string>();
@@ -152,15 +219,21 @@ export function checkRequestAccess(
   return { ok: true, origin: "" };
 }
 
-export function corsHeaders(origin: string): Record<string, string> {
+export function corsHeaders(
+  origin: string,
+  opts?: { allowAuthorization?: boolean; allowAnyOrigin?: boolean },
+): Record<string, string> {
   const headers: Record<string, string> = {
     vary: "Origin",
     "x-content-type-options": "nosniff",
   };
-  if (origin) {
-    headers["access-control-allow-origin"] = origin;
+  const allowOrigin = origin || (opts?.allowAnyOrigin ? "*" : "");
+  if (allowOrigin) {
+    headers["access-control-allow-origin"] = allowOrigin;
     headers["access-control-allow-methods"] = "GET, HEAD, POST, OPTIONS";
-    headers["access-control-allow-headers"] = "Content-Type";
+    headers["access-control-allow-headers"] = opts?.allowAuthorization
+      ? "Content-Type, Authorization"
+      : "Content-Type";
     headers["access-control-max-age"] = "86400";
   }
   return headers;
@@ -171,13 +244,14 @@ export function jsonResponse(
   body: unknown,
   origin = "",
   extraHeaders: Record<string, string> = {},
+  corsOpts?: { allowAuthorization?: boolean; allowAnyOrigin?: boolean },
 ): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
-      ...corsHeaders(origin),
+      ...corsHeaders(origin, corsOpts),
       ...extraHeaders,
     },
   });
@@ -290,6 +364,7 @@ export function parseWrapperRoute(
   url: URL,
   outputFlags: Partial<OutputCapabilitiesConfig> = DEFAULT_OUTPUT_FLAGS,
   method = "GET",
+  profile: AccessProfile = "demo",
 ): ParsedWrapperRoute {
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const upperMethod = String(method || "GET").trim().toUpperCase();
@@ -331,7 +406,8 @@ export function parseWrapperRoute(
       region: "",
       instance: "",
       upstreamPath: "/status",
-      cacheKey: `${CACHE_KEY_ORIGIN}/status`,
+      cacheKey:
+        profile === "public" ? `${CACHE_KEY_ORIGIN}/status?__p=public` : `${CACHE_KEY_ORIGIN}/status`,
       edgeTTL: CACHE_TTLS.statusEdge,
       doTTL: CACHE_TTLS.statusDO,
       browserTTL: 30,
