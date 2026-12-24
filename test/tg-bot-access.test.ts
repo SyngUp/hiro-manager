@@ -1131,3 +1131,93 @@ test("DO origin QPS, persistent IP daily quotas across restarts, async daily-tot
   assert.equal(blocked.status, 429);
   assert.equal(blocked.headers.get("x-relay-limit-kind"), "daily-total");
 });
+
+test("TG Bot /status, /accounts (+ check & cooldown), and /cancel 2FA flow", async () => {
+  let fakeNow = Date.parse("2026-12-25T00:00:00Z");
+  const h = makeHarness({ now: () => fakeNow });
+
+  // Add a relay bridge covering JP + GB (native already covers US)
+  h.coord.relaySources.upsert({
+    name: "Bridge EU/JP",
+    url: "https://bridge.internal",
+    regions: ["jp", "gb"],
+    enabled: true,
+  });
+  h.coord.configStore.save({
+    publicOutputAes128Cbc: true,
+    publicOutputX86Whitebox: true,
+    publicEnableWebPlayback: true,
+    publicEnableLicense: true,
+    publicEnableMvFairPlayKey: true,
+    publicEnableClassic: false,
+  });
+
+  // 1. /status works before /newkey, splits native full-protocol vs relay-only regions, and never leaks emails/URLs
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/status");
+  const statusText = String(h.tgCalls.at(-1)?.body.text || "");
+  assert.match(statusText, /Hiro Manager Status/);
+  assert.match(statusText, /2 ready · 0 degraded/);
+  assert.match(statusText, /Full protocol \(native\): <code>US<\/code>/);
+  assert.match(statusText, /Standard \(relay\): <code>GB<\/code> <code>JP<\/code>/);
+  assert.match(statusText, /POST \/license \(wv \/ pr\): ✅/);
+  assert.match(statusText, /\/key\?kind=mv \(MV FairPlay\): ✅/);
+  assert.match(statusText, /\/classic \(Audio \/ MV \/ Subtitles\): ❌/);
+  assert.doesNotMatch(statusText, /admin@example\.com|bridge\.internal/);
+
+  // 2. /cancel when no pending 2FA
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/cancel");
+  assert.match(String(h.tgCalls.at(-1)?.body.text || ""), /No pending 2FA login/);
+
+  // 3. /login triggers 2FA -> /cancel clears pending session -> /code reports no pending login
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/login need2fa@example.com secretpass");
+  assert.match(String(h.tgCalls.at(-1)?.body.text || ""), /\/cancel to abort/);
+
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/cancel");
+  assert.match(String(h.tgCalls.at(-1)?.body.text || ""), /Cancelled pending 2FA login/);
+
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/code 123456");
+  assert.match(String(h.tgCalls.at(-1)?.body.text || ""), /No pending 2FA login found/);
+
+  // 4. /accounts empty -> link active account -> /accounts -> /accounts check -> cooldown -> invalidation downgrade
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/accounts");
+  assert.match(String(h.tgCalls.at(-1)?.body.text || ""), /0 \/ 3/);
+
+  await h.sendTgCommand("/login sponsor@example.com goodpass");
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/accounts");
+  const accListText = String(h.tgCalls.at(-1)?.body.text || "");
+  assert.match(accListText, /1 active \/ 3 max/);
+  assert.match(accListText, /sponsor@example\.com/);
+  assert.match(accListText, /✅ active/);
+
+  // Active health check passes
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/accounts check");
+  const checkOkText = String(h.tgCalls.at(-1)?.body.text || "");
+  assert.match(checkOkText, /Account Health Check/);
+  assert.match(checkOkText, /✅ session &amp; subscription active/);
+  assert.match(checkOkText, /Current group: <code>sponsor<\/code>/);
+
+  // Second check within 5 minutes hits cooldown (also works via /check alias)
+  fakeNow += 60_000;
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/check");
+  assert.match(String(h.tgCalls.at(-1)?.body.text || ""), /Please wait 240s/);
+
+  // After cooldown, simulate session expiry -> /accounts check marks invalid and downgrades tier to user
+  fakeNow += 5 * 60_000;
+  const linked = h.coord.tgStore.listUserAccounts("42")[0]!;
+  h.native.failSessionForIds.add(linked.accountId);
+  h.tgCalls.length = 0;
+  await h.sendTgCommand("/accounts check");
+  const checkFailText = String(h.tgCalls.at(-1)?.body.text || "");
+  assert.match(checkFailText, /❌/);
+  assert.match(checkFailText, /Current group: <code>user<\/code>/);
+  assert.match(checkFailText, /restored to the default 1x group/);
+});

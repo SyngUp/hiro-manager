@@ -108,6 +108,7 @@ export interface NativeWrapperResponse {
 export interface NativeEngineLike {
   listAccounts(): Promise<NativeAccountView[]>;
   loginAccount(input: NativeLoginInput): Promise<NativeLoginResult>;
+  cancelPendingLogin?(pendingId: string): boolean;
   importAccount(input: NativeImportInput): Promise<{ ok: boolean; status: number; account?: NativeAccountView; msg?: string }>;
   exportAccount(selector: string): Promise<{ device: DeviceProfileFile; session: StoreSessionFile }>;
   setDefaultAccount(selector: string): Promise<NativeAccountView[]>;
@@ -207,6 +208,12 @@ export class NativeWrapperEngine implements NativeEngineLike {
     for (const [id, entry] of this.pendingLogins) {
       if (entry.expiresAt <= now) this.pendingLogins.delete(id);
     }
+  }
+
+  cancelPendingLogin(pendingId: string): boolean {
+    const cleanId = String(pendingId || "").trim();
+    if (!cleanId) return false;
+    return this.pendingLogins.delete(cleanId);
   }
 
   async listAccounts(): Promise<NativeAccountView[]> {

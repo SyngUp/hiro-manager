@@ -6,11 +6,44 @@ import {
   type TgAccessStore,
   type TgAccountOwnerRecord,
 } from "./tg-store.ts";
-import type { EffectiveConfig, NativeAccountView, WorkerEnv } from "./types.ts";
+import type { EffectiveConfig, KeyFormat, NativeAccountView, WorkerEnv } from "./types.ts";
 
 const ENCODER = new TextEncoder();
 const PENDING_TG_LOGIN_TTL_MS = 5 * 60 * 1000;
+const ACCOUNT_CHECK_COOLDOWN_MS = 5 * 60 * 1000;
 const TELEGRAM_API_BASE = "https://api.telegram.org";
+
+export const TG_BOT_COMMANDS: ReadonlyArray<{ command: string; description: string }> = Object.freeze([
+  { command: "start", description: "Show usage guide and commands" },
+  { command: "help", description: "Show usage guide and commands" },
+  { command: "status", description: "View online regions and extended protocol capabilities" },
+  { command: "newkey", description: "Generate your API key" },
+  { command: "mykey", description: "View your API key and usage examples" },
+  { command: "revoke", description: "Revoke current key and issue a new one" },
+  { command: "quota", description: "Check today's quota, rate limits and endpoint stats" },
+  { command: "accounts", description: "View or check your linked Apple Music accounts" },
+  { command: "login", description: "Link an Apple Music account for 3x quota (auto-deleted)" },
+  { command: "code", description: "Submit 2FA verification code (auto-deleted)" },
+  { command: "cancel", description: "Cancel a pending 2FA login and clear credentials" },
+  { command: "logout", description: "Unlink your contributed Apple Music account" },
+]);
+
+export interface TgPoolStatusSnapshot {
+  readyCount: number;
+  degradedCount: number;
+  nativeRegions: string[];
+  relayOnlyRegions: string[];
+  allRegions: string[];
+  capabilities: {
+    keyFormats: KeyFormat[];
+    defaultKeyFormat: KeyFormat;
+    webPlayback: boolean;
+    license: boolean;
+    licenseDrmTypes: Array<"wv" | "pr">;
+    mvFairPlayKey: boolean;
+    classic: boolean;
+  };
+}
 
 export interface TelegramUser {
   id: number;
@@ -56,6 +89,7 @@ export interface TgBotControllerOptions {
   env: Partial<WorkerEnv>;
   getEffectiveConfig: () => EffectiveConfig;
   getKeySecret: () => string;
+  getPoolStatusSnapshot?: () => Promise<TgPoolStatusSnapshot>;
   onSourceActivated: (accountId: string) => void;
   onSourceRemoved: (accountId: string) => void;
   onAuthChanged: () => void;
@@ -267,6 +301,13 @@ export class TelegramApiClient {
   async getMe(): Promise<{ ok: boolean; result?: { id?: number; username?: string; first_name?: string }; description?: string }> {
     return this.call("getMe");
   }
+
+  async setMyCommands(
+    commands: ReadonlyArray<{ command: string; description: string }>,
+  ): Promise<{ ok: boolean; description?: string }> {
+    const res = await this.call("setMyCommands", { commands });
+    return { ok: res.ok, description: res.description };
+  }
 }
 
 export class TgBotController {
@@ -275,6 +316,7 @@ export class TgBotController {
   private readonly env: Partial<WorkerEnv>;
   private readonly getEffectiveConfig: () => EffectiveConfig;
   private readonly getKeySecret: () => string;
+  private readonly getPoolStatusSnapshot?: () => Promise<TgPoolStatusSnapshot>;
   private readonly onSourceActivated: (accountId: string) => void;
   private readonly onSourceRemoved: (accountId: string) => void;
   private readonly onAuthChanged: () => void;
@@ -285,6 +327,7 @@ export class TgBotController {
 
   private readonly pendingLogins = new Map<string, PendingTgLogin>();
   private readonly loginLocks = new Set<string>();
+  private readonly lastAccountCheckAt = new Map<string, number>();
 
   constructor(opts: TgBotControllerOptions) {
     this.tgStore = opts.tgStore;
@@ -292,6 +335,7 @@ export class TgBotController {
     this.env = opts.env;
     this.getEffectiveConfig = opts.getEffectiveConfig;
     this.getKeySecret = opts.getKeySecret;
+    this.getPoolStatusSnapshot = opts.getPoolStatusSnapshot;
     this.onSourceActivated = opts.onSourceActivated;
     this.onSourceRemoved = opts.onSourceRemoved;
     this.onAuthChanged = opts.onAuthChanged;
@@ -333,15 +377,18 @@ export class TgBotController {
       "Get an API key here to access the standalone Hiro Manager API.",
       "",
       "<b>Commands</b>",
+      "/status — online regions &amp; extended protocol capabilities",
       "/newkey — get your API key (creates your account on first use)",
       "/mykey — show your current key",
       "/revoke — replace your key (the old one stops working immediately)",
-      "/quota — your quota and today's cache-miss usage",
+      "/quota — your quota and today's usage",
+      "/accounts — view or check your linked Apple Music accounts",
+      "/cancel — cancel a pending 2FA login",
       "/help — this help",
       "",
       "<b>Get more quota</b>",
       `Link an active Apple Music account to the shared pool with <code>/login &lt;apple_id&gt; &lt;password&gt;</code> and your quota becomes <b>${mult}x</b> the default. Your message is deleted immediately after receipt.`,
-      "If Apple asks for a two-factor code, send <code>/code &lt;6-digit-code&gt;</code>.",
+      "If Apple asks for a two-factor code, send <code>/code &lt;6-digit-code&gt;</code> (or /cancel to abort).",
       "/logout unlinks your account and restores the default quota when no linked accounts remain (pass an Apple ID if you linked more than one).",
       "",
       "<b>Using the key</b>",
@@ -419,6 +466,32 @@ export class TgBotController {
       return { ok: true, action: `tg.${parsed.cmd}`, invalidateMeta: false };
     }
 
+    if (parsed.cmd === "status") {
+      return this.handleStatusCommand({ chatId, eff });
+    }
+    if (parsed.cmd === "accounts") {
+      return this.handleAccountsCommand({
+        chatId,
+        tgUserId,
+        tgUsername,
+        tgDisplayName,
+        rawArgs: parsed.rawArgs,
+        eff,
+      });
+    }
+    if (parsed.cmd === "check") {
+      return this.handleAccountsCommand({
+        chatId,
+        tgUserId,
+        tgUsername,
+        tgDisplayName,
+        rawArgs: "check",
+        eff,
+      });
+    }
+    if (parsed.cmd === "cancel") {
+      return this.handleCancelCommand({ chatId, tgUserId });
+    }
     if (parsed.cmd === "newkey") {
       return this.handleNewKeyCommand({ chatId, tgUserId, tgUsername, tgDisplayName, eff });
     }
@@ -657,6 +730,261 @@ export class TgBotController {
     return { ok: true, action: "tg.quota", invalidateMeta: false };
   }
 
+  private async handleStatusCommand(ctx: {
+    chatId: number;
+    eff: EffectiveConfig;
+  }): Promise<TgWebhookHandleResult> {
+    const host = escapeHtml(this.formatPublicHostDisplay(ctx.eff));
+    let snapshot: TgPoolStatusSnapshot;
+    if (this.getPoolStatusSnapshot) {
+      snapshot = await this.getPoolStatusSnapshot();
+    } else {
+      const nativeAccounts = await this.nativeEngine.listAccounts();
+      const nativeRegionSet = new Set<string>();
+      for (const acc of nativeAccounts) {
+        if (acc.region) nativeRegionSet.add(acc.region.trim().toLowerCase());
+      }
+      const nativeRegions = [...nativeRegionSet].sort();
+      const out = ctx.eff.publicOutput;
+      const hasNative = nativeAccounts.length > 0;
+      const license = out.license !== false && hasNative;
+      snapshot = {
+        readyCount: nativeAccounts.length,
+        degradedCount: 0,
+        nativeRegions,
+        relayOnlyRegions: [],
+        allRegions: nativeRegions,
+        capabilities: {
+          keyFormats: out.keyFormats,
+          defaultKeyFormat: out.defaultKeyFormat,
+          webPlayback: out.webPlayback !== false && hasNative,
+          license,
+          licenseDrmTypes: license ? ["wv", "pr"] : [],
+          mvFairPlayKey: out.mvFairPlayKey !== false && out.aes128cbc && hasNative,
+          classic: out.classic !== false && hasNative,
+        },
+      };
+    }
+
+    const fmtRegionList = (list: string[]): string =>
+      list.length > 0 ? list.map((r) => `<code>${escapeHtml(r.toUpperCase())}</code>`).join(" ") : "None";
+
+    const caps = snapshot.capabilities;
+    const keyFormatsText = caps.keyFormats.map((f) => `<code>${escapeHtml(f)}</code>`).join(", ");
+    const defaultFmtText = caps.keyFormats.length > 1 ? ` (default: <code>${escapeHtml(caps.defaultKeyFormat)}</code>)` : "";
+    const licenseDrm = caps.licenseDrmTypes.length > 0 ? ` (${caps.licenseDrmTypes.join(" / ")})` : "";
+
+    const poolState = snapshot.readyCount > 0 ? "<b>Online</b>" : "<b>Unavailable</b>";
+    const lines = [
+      `<b>Hiro Manager Status</b> (<code>${host}</code>)`,
+      "",
+      `Pool: ${poolState} (${snapshot.readyCount} ready · ${snapshot.degradedCount} degraded)`,
+      "",
+      `<b>Regions (${snapshot.allRegions.length})</b>`,
+    ];
+
+    if (snapshot.allRegions.length === 0) {
+      lines.push("No online regions currently available.");
+    } else {
+      lines.push(`Full protocol (native): ${fmtRegionList(snapshot.nativeRegions)}`);
+      if (snapshot.relayOnlyRegions.length > 0) {
+        lines.push(`Standard (relay): ${fmtRegionList(snapshot.relayOnlyRegions)}`);
+      }
+      lines.push(`<i>Tip: pass <code>?region=${escapeHtml(snapshot.allRegions[0] || "jp")}</code> to target a storefront.</i>`);
+    }
+
+    lines.push(
+      "",
+      "<b>Extended Capabilities</b>",
+      `• Key formats: ${keyFormatsText}${defaultFmtText}`,
+      "• /m3u8 · /key · /lyrics: ✅",
+      `• /webplayback: ${caps.webPlayback ? "✅" : "❌"}`,
+      `• POST /license${escapeHtml(licenseDrm)}: ${caps.license ? "✅" : "❌"}`,
+      `• /key?kind=mv (MV FairPlay): ${caps.mvFairPlayKey ? "✅ (native regions)" : "❌"}`,
+      `• /classic (Audio / MV / Subtitles): ${caps.classic ? "✅ (native regions)" : "❌"}`,
+    );
+
+    await this.api.sendMessage(ctx.chatId, lines.join("\n"));
+    return { ok: true, action: "tg.status", invalidateMeta: false };
+  }
+
+  private async handleAccountsCommand(ctx: {
+    chatId: number;
+    tgUserId: string;
+    tgUsername: string;
+    tgDisplayName: string;
+    rawArgs: string;
+    eff: EffectiveConfig;
+  }): Promise<TgWebhookHandleResult> {
+    const user = this.tgStore.getUser(ctx.tgUserId);
+    if (user) {
+      this.tgStore.updateUserProfile(
+        ctx.tgUserId,
+        { tgUsername: ctx.tgUsername, tgDisplayName: ctx.tgDisplayName },
+        this.now(),
+      );
+    }
+    const owned = this.tgStore.listUserAccounts(ctx.tgUserId);
+    const maxAccounts = ctx.eff.publicLimits.maxAccountsPerUser;
+    const isCheckMode = ctx.rawArgs.trim().toLowerCase() === "check";
+
+    if (owned.length === 0) {
+      await this.api.sendMessage(
+        ctx.chatId,
+        [
+          `<b>Linked Apple Music accounts</b> (0 / ${maxAccounts})`,
+          "",
+          "You have not linked any Apple Music accounts yet.",
+          `Use <code>/login &lt;apple_id&gt; &lt;password&gt;</code> to contribute an active account and unlock ${ctx.eff.publicLimits.sponsorMultiplier}x daily quota.`,
+        ].join("\n"),
+      );
+      return { ok: true, action: isCheckMode ? "tg.accounts.check.none" : "tg.accounts.none", invalidateMeta: false };
+    }
+
+    if (!isCheckMode) {
+      const activeCount = owned.filter((a) => a.status === "active").length;
+      const tier = user ? this.tgStore.getEffectiveTier(user) : "user";
+      const lines = [
+        `<b>Linked Apple Music accounts</b> (${activeCount} active / ${maxAccounts} max)`,
+        `Current group: <code>${escapeHtml(tier)}</code>`,
+        "",
+      ];
+      for (const acc of owned) {
+        const label = escapeHtml(acc.username || `DSID ${acc.dsid}`);
+        const region = acc.region ? ` (${escapeHtml(acc.region.toUpperCase())})` : "";
+        const st =
+          acc.status === "active"
+            ? "✅ active"
+            : `❌ inactive${acc.invalidReason ? ` (${escapeHtml(acc.invalidReason)})` : ""}`;
+        lines.push(`• <code>${label}</code>${region} — ${st}`);
+      }
+      lines.push(
+        "",
+        "Run <code>/accounts check</code> to test session &amp; subscription health now.",
+        "Use <code>/logout &lt;apple_id&gt;</code> to unlink an account.",
+      );
+      await this.api.sendMessage(ctx.chatId, lines.join("\n"));
+      return { ok: true, action: "tg.accounts", invalidateMeta: false };
+    }
+
+    const nowMs = this.now();
+    const lastCheck = this.lastAccountCheckAt.get(ctx.tgUserId) ?? 0;
+    const remainingMs = lastCheck + ACCOUNT_CHECK_COOLDOWN_MS - nowMs;
+    if (lastCheck > 0 && remainingMs > 0) {
+      const waitSec = Math.max(1, Math.ceil(remainingMs / 1000));
+      await this.api.sendMessage(
+        ctx.chatId,
+        `Please wait ${waitSec}s before running another account health check (cooldown: 5 minutes).`,
+      );
+      return { ok: true, action: "tg.accounts.check.cooldown", invalidateMeta: false };
+    }
+    this.lastAccountCheckAt.set(ctx.tgUserId, nowMs);
+
+    const beforeTier = user ? this.tgStore.getEffectiveTier(user) : "user";
+    const nativeAccounts = await this.nativeEngine.listAccounts();
+    const nativeById = new Map(nativeAccounts.map((a) => [a.id, a]));
+    const lines = ["<b>Account Health Check</b>", ""];
+    let anyStatusChanged = false;
+
+    for (const acc of owned) {
+      const label = escapeHtml(acc.username || `DSID ${acc.dsid}`);
+      const region = acc.region ? ` (${escapeHtml(acc.region.toUpperCase())})` : "";
+      const nativeView = nativeById.get(acc.accountId);
+      if (!nativeView) {
+        if (acc.status !== "invalid") {
+          this.tgStore.markAccountStatus(acc.accountId, "invalid", "Account removed from pool", nowMs);
+          anyStatusChanged = true;
+        }
+        lines.push(`• <code>${label}</code>${region} — ❌ not in pool (re-link with /login)`);
+        continue;
+      }
+
+      let checkRes: { valid: boolean; subscription: unknown; reason?: string } | null = null;
+      try {
+        checkRes = await this.nativeEngine.checkAccount(acc.accountId);
+      } catch (err) {
+        checkRes = {
+          valid: false,
+          subscription: null,
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+      const evalRes = evaluateAccountSubscription(nativeView, checkRes, nowMs);
+      if (evalRes.ok) {
+        if (acc.status !== "active") {
+          this.tgStore.markAccountStatus(acc.accountId, "active", "", nowMs);
+          anyStatusChanged = true;
+        }
+        lines.push(`• <code>${label}</code>${region} — ✅ session &amp; subscription active`);
+      } else {
+        const reason = evalRes.reason || "session/subscription inactive";
+        if (acc.status !== "invalid" || acc.invalidReason !== reason) {
+          this.tgStore.markAccountStatus(acc.accountId, "invalid", reason, nowMs);
+          anyStatusChanged = true;
+        }
+        lines.push(`• <code>${label}</code>${region} — ❌ ${escapeHtml(reason)}`);
+      }
+    }
+
+    const updatedUser = this.tgStore.getUser(ctx.tgUserId);
+    const afterTier = updatedUser ? this.tgStore.getEffectiveTier(updatedUser) : "user";
+    const tierChanged = beforeTier !== afterTier;
+    if (tierChanged) {
+      this.onAuthChanged();
+    }
+    if (anyStatusChanged) {
+      this.logEvent({
+        category: "admin",
+        level: tierChanged && afterTier === "user" ? "warn" : "info",
+        action: "tg.accounts.check",
+        status: 200,
+        summary: `TG user ${ctx.tgUserId} checked accounts (tier: ${beforeTier} → ${afterTier})`,
+        detail: { tgUserId: ctx.tgUserId, beforeTier, afterTier, checkedCount: owned.length },
+      });
+    }
+
+    lines.push("", `Current group: <code>${escapeHtml(afterTier)}</code>`);
+    if (tierChanged && afterTier === "user") {
+      lines.push("Your quota has been restored to the default 1x group. Use /login to refresh an active account.");
+    } else if (tierChanged && afterTier === "sponsor") {
+      lines.push(`Your sponsor (${ctx.eff.publicLimits.sponsorMultiplier}x) quota is active again.`);
+    }
+
+    await this.api.sendMessage(ctx.chatId, lines.join("\n"));
+    return { ok: true, action: "tg.accounts.check", invalidateMeta: tierChanged };
+  }
+
+  private async handleCancelCommand(ctx: {
+    chatId: number;
+    tgUserId: string;
+  }): Promise<TgWebhookHandleResult> {
+    this.sweepPending();
+    const pending = this.pendingLogins.get(ctx.tgUserId);
+    if (!pending) {
+      await this.api.sendMessage(ctx.chatId, "No pending 2FA login to cancel.");
+      return { ok: true, action: "tg.cancel.none", invalidateMeta: false };
+    }
+    this.pendingLogins.delete(ctx.tgUserId);
+    try {
+      this.nativeEngine.cancelPendingLogin?.(pending.pendingId);
+    } catch {
+      // Best-effort cleanup.
+    }
+    this.logEvent({
+      category: "admin",
+      level: "info",
+      action: "tg.login.cancelled",
+      status: 200,
+      summary: `TG user ${ctx.tgUserId} cancelled pending 2FA login (${pending.email})`,
+      detail: { tgUserId: ctx.tgUserId, email: pending.email },
+    });
+    await this.api.sendMessage(
+      ctx.chatId,
+      `Cancelled pending 2FA login for <code>${escapeHtml(pending.email)}</code> and cleared temporary credentials from memory.`,
+    );
+    return { ok: true, action: "tg.cancel", invalidateMeta: false };
+  }
+
   private async handleLoginCommand(ctx: {
     chatId: number;
     tgUserId: string;
@@ -779,7 +1107,7 @@ export class TgBotController {
           ctx.chatId,
           [
             "Apple requested a 6-digit two-factor verification code.",
-            "Send <code>/code &lt;6-digit-code&gt;</code> within 5 minutes to finish linking.",
+            "Send <code>/code &lt;6-digit-code&gt;</code> within 5 minutes to finish linking, or /cancel to abort.",
           ].join("\n") + deleteWarn,
         );
         return { ok: true, action: "tg.login.2fa", invalidateMeta: authChanged };

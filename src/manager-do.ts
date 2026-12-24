@@ -36,14 +36,17 @@ import {
 } from "./policy.ts";
 import { TelemetryStore, type EdgeHitBatchItem, type TelemetryRange } from "./telemetry.ts";
 import {
+  TG_BOT_COMMANDS,
   TgBotController,
   isTgBotConfigured,
   isTgWebhookConfigured,
   type TelegramUpdate,
+  type TgPoolStatusSnapshot,
 } from "./tg-bot.ts";
 import {
   TgAccessStore,
   computeEffectiveUserLimits,
+  formatTgUserLabel,
   resolveKeyEncryptionSecret,
 } from "./tg-store.ts";
 import { compactKeyResponse } from "./transform.ts";
@@ -210,6 +213,7 @@ function stripSourcePrefix(raw: string): string {
 interface RequestMetaPayload {
   clientIp: string;
   clientKey: string;
+  host?: string;
   country?: string;
   colo?: string;
   asn?: number | null;
@@ -228,6 +232,7 @@ function normalizeRequestMeta(raw: unknown, fallbackClientKey: string, fallbackP
   return {
     clientIp,
     clientKey,
+    ...(obj.host ? { host: String(obj.host) } : {}),
     ...(obj.country ? { country: String(obj.country) } : {}),
     ...(obj.colo ? { colo: String(obj.colo) } : {}),
     ...(typeof obj.asn === "number" ? { asn: obj.asn } : {}),
@@ -585,6 +590,7 @@ export class HiroManagerCoordinator {
       env: this.env,
       getEffectiveConfig: () => this.effectiveConfig(),
       getKeySecret: () => resolveKeyEncryptionSecret(this.env),
+      getPoolStatusSnapshot: () => this.buildTgPoolStatusSnapshot(),
       onSourceActivated: (accountId) => {
         this.sourceMeta.setEnabled(accountId, true);
         this.eafp.resetSource(accountId);
@@ -741,6 +747,7 @@ export class HiroManagerCoordinator {
         userCount: tgUsers.length,
         sponsorCount,
         linkedAccountCount,
+        activeUsersToday: this.tgStore.countActiveTgUsersToday(now),
       },
       overrides: {
         allowedOrigins: eff.stored.allowedOrigins,
@@ -772,7 +779,8 @@ export class HiroManagerCoordinator {
         cache,
         activeGlobalInFlight: this.globalSem.active,
         globalMissLastMinute: this.globalMinute.length,
-        activeClients24h: this.tgStore.countActiveIpClientsToday(now),
+        activeClients24h:
+          this.tgStore.countActiveIpClientsToday(now) + this.tgStore.countActiveTgUsersToday(now),
         inflightFlights: this.inflight.size,
       },
       telemetry,
@@ -928,6 +936,9 @@ export class HiroManagerCoordinator {
     return jsonReply(200, {
       ok: true,
       tgUserId: res.user.tgUserId,
+      tgUsername: res.user.tgUsername,
+      tgDisplayName: res.user.tgDisplayName,
+      userLabel: formatTgUserLabel(res.user),
       tier: res.effectiveTier,
       authEpoch: eff.authEpoch,
       dailyTotalExceeded: !dailyTotalCheck.ok,
@@ -991,6 +1002,15 @@ export class HiroManagerCoordinator {
     this.syncLimits(eff);
     this.sweepIfNeeded();
 
+    const authUserObj = accessProfile === "public" && authUserId ? this.tgStore.getUser(authUserId) : null;
+    const authUserLabel = authUserObj
+      ? formatTgUserLabel(authUserObj)
+      : authUserId
+        ? `tg:${authUserId}`
+        : "";
+    const authUserTier = authUserObj ? this.tgStore.getEffectiveTier(authUserObj) : "";
+    const telemetryClientKey = accessProfile === "public" && authUserId ? `tg:${authUserId}` : clientKey;
+
     const logRelay = (opts: {
       level?: LogLevel;
       status: number;
@@ -1020,7 +1040,11 @@ export class HiroManagerCoordinator {
             upstreamPath,
             accessProfile,
             authKind: accessProfile === "public" ? "api-key" : "origin",
-            ...(authUserId ? { userId: `tg:${authUserId}` } : {}),
+            ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId } : {}),
+            ...(authUserObj?.tgUsername ? { tgUsername: authUserObj.tgUsername } : {}),
+            ...(authUserObj?.tgDisplayName ? { tgDisplayName: authUserObj.tgDisplayName } : {}),
+            ...(authUserLabel ? { userLabel: authUserLabel } : {}),
+            ...(authUserTier ? { tier: authUserTier } : {}),
             adamId: adamId || undefined,
             drmType: drmType || undefined,
             challengeBytes: challengeBytes > 0 ? challengeBytes : undefined,
@@ -1130,6 +1154,7 @@ export class HiroManagerCoordinator {
           clientKey: `tg:${tgUser.tgUserId}`,
           region,
           keyFormat: resolvedKeyFormat,
+          accessProfile,
         });
         logRelay({
           level: "warn",
@@ -1211,9 +1236,10 @@ export class HiroManagerCoordinator {
         nowMs: this.now(),
         routeKind,
         kind: "do-hit",
-        clientKey,
+        clientKey: telemetryClientKey,
         region,
         keyFormat: finalFmt || resolvedKeyFormat,
+        accessProfile,
       });
       logRelay({
         status: rendered.status,
@@ -1247,9 +1273,10 @@ export class HiroManagerCoordinator {
         nowMs: this.now(),
         routeKind,
         kind: "coalesced",
-        clientKey,
+        clientKey: telemetryClientKey,
         region,
         keyFormat: finalFmt || resolvedKeyFormat,
+        accessProfile,
       });
       logRelay({
         status: rendered.status,
@@ -1348,6 +1375,7 @@ export class HiroManagerCoordinator {
             clientKey: `tg:${authUserId}`,
             region,
             keyFormat: resolvedKeyFormat,
+            accessProfile,
           });
           logRelay({
             level: "warn",
@@ -1462,6 +1490,7 @@ export class HiroManagerCoordinator {
               clientKey: `tg:${authUserId}`,
               region,
               keyFormat: resolvedKeyFormat,
+              accessProfile,
             });
             logRelay({
               level: "warn",
@@ -1492,6 +1521,7 @@ export class HiroManagerCoordinator {
               clientKey: `tg:${authUserId}`,
               region,
               keyFormat: resolvedKeyFormat,
+              accessProfile,
             });
             logRelay({
               level: "warn",
@@ -1522,6 +1552,7 @@ export class HiroManagerCoordinator {
               clientKey: `tg:${authUserId}`,
               region,
               keyFormat: resolvedKeyFormat,
+              accessProfile,
             });
             logRelay({
               level: "warn",
@@ -1568,6 +1599,7 @@ export class HiroManagerCoordinator {
               clientKey: `tg:${authUserId}`,
               region,
               keyFormat: resolvedKeyFormat,
+              accessProfile,
             });
             logRelay({
               level: "warn",
@@ -1747,12 +1779,13 @@ export class HiroManagerCoordinator {
           instance,
           skipL2Write: noCache,
           trace,
-          clientKey: accessProfile === "public" && authUserId ? `tg:${authUserId}` : clientKey,
+          clientKey: telemetryClientKey,
           keyFormat: resolvedKeyFormat,
           requestBody: normalizedRequestBody,
           adamIdOverride: adamId,
           nativeOnly,
           profileOutput,
+          accessProfile,
         },
       );
       if (!noCache) {
@@ -1834,6 +1867,7 @@ export class HiroManagerCoordinator {
       adamIdOverride?: string;
       nativeOnly?: boolean;
       profileOutput?: OutputCapabilitiesConfig;
+      accessProfile?: AccessProfile;
     } = {},
   ): Promise<RelayResult> {
     let holdMs = 0;
@@ -1849,6 +1883,7 @@ export class HiroManagerCoordinator {
           latencyMs: this.now() - reqStartMs,
           clientKey: opts.clientKey,
           region: opts.region,
+          accessProfile: opts.accessProfile,
         });
         if (trace) {
           trace.winningSourceId = stripSourcePrefix(res.extraHeaders["x-relay-source"] || "pool");
@@ -2057,6 +2092,7 @@ export class HiroManagerCoordinator {
             clientKey: opts.clientKey,
             region: targetRegion || source.regions?.[0] || "",
             keyFormat: opts.keyFormat,
+            accessProfile: opts.accessProfile,
           });
           let l2Ttl = 0;
           if (!opts.skipL2Write) l2Ttl = this.maybeCacheL2(scopedFlightKey, routeKind, res);
@@ -2141,6 +2177,7 @@ export class HiroManagerCoordinator {
           clientKey: opts.clientKey,
           region: targetRegion,
           keyFormat: opts.keyFormat,
+          accessProfile: opts.accessProfile,
         });
         if (trace) {
           trace.errorMsg = "Per-source rate limit reached";
@@ -2170,6 +2207,7 @@ export class HiroManagerCoordinator {
           clientKey: opts.clientKey,
           region: targetRegion || finalSource?.regions?.[0] || "",
           keyFormat: opts.keyFormat,
+          accessProfile: opts.accessProfile,
         });
         let l2Ttl = 0;
         if (!opts.skipL2Write) l2Ttl = this.maybeCacheL2(scopedFlightKey, routeKind, finalRes);
@@ -2330,6 +2368,77 @@ export class HiroManagerCoordinator {
         },
       }),
       extraHeaders: { "x-relay-cache": "MISS", "x-relay-source": "pool" },
+    };
+  }
+
+  private async buildTgPoolStatusSnapshot(): Promise<TgPoolStatusSnapshot> {
+    const eff = this.effectiveConfig();
+    const allSources = await this.listUnifiedSources(eff);
+    const enabled = allSources.filter((s) => s.enabled);
+    const caps = buildEffectiveStatusCapabilities(allSources, eff.publicOutput);
+    const now = this.now();
+
+    const nativeRegionSet = new Set<string>();
+    const relayRegionSet = new Set<string>();
+    let readyCount = 0;
+    let degradedCount = 0;
+
+    for (const s of enabled) {
+      if (s.kind === "native") {
+        if (this.eafp.isDegraded(s.id, now)) degradedCount += 1;
+        else readyCount += 1;
+        for (const r of s.regions) {
+          const clean = String(r || "").trim().toLowerCase();
+          if (clean) nativeRegionSet.add(clean);
+        }
+      }
+    }
+
+    const relayBridges = enabled.filter((s) => s.kind === "relay");
+    if (relayBridges.length > 0) {
+      const probes = await Promise.all(
+        relayBridges.map(async (bridge) => {
+          if (bridge.regions.length > 0) {
+            const degraded = this.eafp.isDegraded(bridge.id, now);
+            return { ok: !degraded, regions: bridge.regions, count: 1 };
+          }
+          const probed = await this.probeRelayBridge(bridge);
+          return {
+            ok: probed.ok,
+            regions: probed.regions,
+            count: probed.clientCount || 1,
+          };
+        }),
+      );
+      for (const p of probes) {
+        if (p.ok) readyCount += p.count;
+        else degradedCount += 1;
+        for (const r of p.regions) {
+          const clean = String(r || "").trim().toLowerCase();
+          if (clean) relayRegionSet.add(clean);
+        }
+      }
+    }
+
+    const nativeRegions = [...nativeRegionSet].sort();
+    const relayOnlyRegions = [...relayRegionSet].filter((r) => !nativeRegionSet.has(r)).sort();
+    const allRegions = [...new Set([...nativeRegions, ...relayOnlyRegions])].sort();
+
+    return {
+      readyCount,
+      degradedCount,
+      nativeRegions,
+      relayOnlyRegions,
+      allRegions,
+      capabilities: {
+        keyFormats: caps.keyFormats,
+        defaultKeyFormat: eff.publicOutput.defaultKeyFormat,
+        webPlayback: caps.webPlayback,
+        license: caps.license,
+        licenseDrmTypes: caps.licenseDrmTypes,
+        mvFairPlayKey: caps.mvFairPlayKey,
+        classic: caps.classic,
+      },
     };
   }
 
@@ -3567,6 +3676,7 @@ export class HiroManagerCoordinator {
       if (!res.ok) {
         return jsonReply(502, { ok: false, msg: res.description || "Telegram setWebhook failed" });
       }
+      await this.tgBot.api.setMyCommands(TG_BOT_COMMANDS).catch(() => {});
       const info = await this.tgBot.api.getWebhookInfo();
       return jsonReply(200, { ok: true, webhookInfo: info.ok ? info.result : null });
     }
