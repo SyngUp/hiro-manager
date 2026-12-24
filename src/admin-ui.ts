@@ -1981,6 +1981,11 @@ export function renderAdminHtml({
             <h2 class="section-title" data-i18n="outputTitle">Key Output Capabilities</h2>
             <span id="outputStatus" class="inline-status"></span>
           </div>
+          <div id="capProfileSeg" class="seg-track" data-index="0" role="radiogroup" data-i18n-aria="capProfileAria" aria-label="Capability profile">
+            <span class="seg-thumb" aria-hidden="true"></span>
+            <button id="capProfileDemo" class="seg-btn active" type="button" aria-pressed="true" data-i18n="capProfileDemo">Demo</button>
+            <button id="capProfilePublic" class="seg-btn" type="button" aria-pressed="false" data-i18n="capProfilePublic">Public API</button>
+          </div>
         </div>
         <div class="m3-group">
           <div class="m3-item setting-slab">
@@ -2081,6 +2086,10 @@ export function renderAdminHtml({
                 <button class="ep-btn" data-ep="/license" type="button">/license</button>
               </div>
               <div class="btn-row">
+                <select id="probeProfile" style="width:auto;height:36px;font-size:13px;min-width:128px;border-radius:9999px;padding-left:14px;" data-i18n-aria="probeProfileAria" aria-label="Target profile">
+                  <option value="demo" data-i18n="capProfileDemo">Demo</option>
+                  <option value="public" data-i18n="capProfilePublic">Public API</option>
+                </select>
                 <select id="probeInstance" style="width:auto;height:36px;font-size:13px;min-width:184px;border-radius:9999px;padding-left:16px;" data-i18n-aria="probeTargetAria" aria-label="Target source">
                   <option value="">Auto pool routing</option>
                 </select>
@@ -2324,6 +2333,73 @@ export function renderAdminHtml({
               <div></div>
             </div>
           </div>
+
+          <div class="m3-item slab-pad">
+            <p class="sub-section-label" data-i18n="publicApiSub">Standalone Public API & Telegram Bot Quotas</p>
+            <div class="grid-3" style="margin-bottom:16px">
+              <div class="field">
+                <label class="field-label" for="cfgPublicHosts" data-i18n="publicHostsLabel">Public API Hosts</label>
+                <p class="field-help" data-i18n="publicHostsHelp">Comma-separated hosts requiring API keys; leave blank to disable</p>
+                <input id="cfgPublicHosts" class="mono-input" type="text" placeholder="hm.amdl.dev" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgPublicBaseUrl" data-i18n="publicBaseUrlLabel">Public API Base URL</label>
+                <p class="field-help" data-i18n="publicBaseUrlHelp">Shown in Telegram Bot help; derived from first host if empty</p>
+                <input id="cfgPublicBaseUrl" class="mono-input" type="text" placeholder="https://hm.amdl.dev" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgTgBotUser" data-i18n="tgBotUserLabel">Telegram Bot Username</label>
+                <p class="field-help" data-i18n="tgBotUserHelp">Linked from the public API landing page (without @)</p>
+                <input id="cfgTgBotUser" class="mono-input" type="text" placeholder="hiro_auth_bot" />
+              </div>
+            </div>
+            <div class="grid-3" style="margin-bottom:16px">
+              <div class="field">
+                <label class="field-label" for="cfgPubMin" data-i18n="pubMinLabel">User base per minute</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubMin" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRpm">req/m</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgPubDay" data-i18n="pubDayLabel">User base per day (misses)</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubDay" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgPubLicDay" data-i18n="pubLicDayLabel">User /license per day</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubLicDay" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
+                </div>
+              </div>
+            </div>
+            <div class="grid-3">
+              <div class="field">
+                <label class="field-label" for="cfgPubConc" data-i18n="pubConcLabel">User base concurrency</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubConc" class="num-input" type="number" min="1" />
+                  <span class="input-unit" data-i18n="unitConc">conc</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgPubMult" data-i18n="pubMultLabel">Sponsor quota multiplier</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubMult" class="num-input" type="number" min="1" max="20" />
+                  <span class="input-unit">x</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgPubMaxAcc" data-i18n="pubMaxAccLabel">Max accounts per user</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgPubMaxAcc" class="num-input" type="number" min="1" max="20" />
+                  <span class="input-unit">#</span>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </form>
 
@@ -2343,6 +2419,40 @@ export function renderAdminHtml({
         </div>
       </section>
     </div>
+
+    <!-- Tab 6: Telegram Bot & API Key Users -->
+    <div id="tab-users" class="stack hidden">
+      <section class="section-block">
+        <div class="section-header">
+          <div class="section-header-left">
+            <h2 class="section-title" data-i18n="tgWebhookTitle">Telegram Bot & Webhook</h2>
+            <span id="tgWebhookStatus" class="inline-status"></span>
+          </div>
+          <div class="btn-row">
+            <button id="tgWebhookRefreshBtn" class="btn btn-tonal btn-sm" type="button" data-i18n="logsRefresh">Refresh</button>
+            <button id="tgWebhookDeleteBtn" class="btn btn-danger-tonal btn-sm" type="button" data-i18n="tgWebhookRemove">Remove Webhook</button>
+          </div>
+        </div>
+        <div class="surface-card slab-pad">
+          <div id="tgWebhookMeta" class="setting-desc" style="margin-bottom:12px"></div>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+            <input id="tgWebhookUrl" class="mono-input" style="flex:1;min-width:240px;" type="url" placeholder="https://hm.amdl.dev/_tg/webhook" />
+            <button id="tgWebhookSetBtn" class="btn btn-primary btn-sm" type="button" data-i18n="tgWebhookSet">Register Webhook</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="section-block">
+        <div class="section-header">
+          <div class="section-header-left">
+            <h2 class="section-title" data-i18n="tgUsersTitle">Telegram API Key Users</h2>
+            <span id="tgUsersStatus" class="inline-status"></span>
+          </div>
+          <button id="tgUsersRefreshBtn" class="btn btn-tonal btn-sm" type="button" data-i18n="logsRefresh">Refresh</button>
+        </div>
+        <div id="tgUsersList" class="m3-group"></div>
+      </section>
+    </div>
   </main>
 </div>
 
@@ -2356,6 +2466,10 @@ export function renderAdminHtml({
   <button class="dock-btn" data-tab="sources" role="tab" aria-selected="false" type="button">
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><line x1="7" y1="7" x2="7.01" y2="7"/><line x1="7" y1="17" x2="7.01" y2="17"/></svg>
     <span data-i18n="navSources">Sources</span>
+  </button>
+  <button class="dock-btn" data-tab="users" role="tab" aria-selected="false" type="button">
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+    <span data-i18n="navUsers">Users</span>
   </button>
   <button class="dock-btn" data-tab="output" role="tab" aria-selected="false" type="button">
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
@@ -2694,6 +2808,45 @@ const I18N = {
     r2SummaryLast: " · last {time} ({reason}, {rows} rows)",
     r2ArchivesEmpty: "No R2 backup archives yet. Daily or pre-truncation runs will appear here.",
     r2ArchiveDownload: "Download",
+    navUsers: "Users",
+    capProfileAria: "Capability profile",
+    capProfileDemo: "Demo",
+    capProfilePublic: "Public API",
+    probeProfileAria: "Target profile",
+    publicApiSub: "Standalone Public API & Telegram Bot Quotas",
+    publicHostsLabel: "Public API Hosts",
+    publicHostsHelp: "Comma-separated hosts requiring API keys; leave blank to disable",
+    publicBaseUrlLabel: "Public API Base URL",
+    publicBaseUrlHelp: "Shown in Telegram Bot help; derived from first host if empty",
+    tgBotUserLabel: "Telegram Bot Username",
+    tgBotUserHelp: "Linked from the public API landing page (without @)",
+    pubMinLabel: "User base per minute",
+    pubDayLabel: "User base per day (misses)",
+    pubLicDayLabel: "User /license per day",
+    pubConcLabel: "User base concurrency",
+    pubMultLabel: "Sponsor quota multiplier",
+    pubMaxAccLabel: "Max accounts per user",
+    tgWebhookTitle: "Telegram Bot & Webhook",
+    tgWebhookSet: "Register Webhook",
+    tgWebhookRemove: "Remove Webhook",
+    tgWebhookNotConfigured: "Configure TG_BOT_TOKEN and TG_WEBHOOK_SECRET secrets to enable the bot.",
+    tgWebhookActive: "Webhook active: {url} · pending {pending}",
+    tgWebhookUnset: "Bot ready (@{bot}), no webhook registered yet.",
+    tgWebhookSaved: "Webhook registered",
+    tgWebhookRemoved: "Webhook removed",
+    tgUsersTitle: "Telegram API Key Users",
+    tgUsersEmptyTitle: "No Telegram users yet",
+    tgUsersEmptyDesc: "Users appear here automatically after running /newkey in your Telegram bot.",
+    tgTierAuto: "Auto",
+    tgTierUser: "User (1x)",
+    tgTierSponsor: "Sponsor (3x)",
+    tgActRotate: "Rotate Key",
+    tgActBan: "Suspend",
+    tgActUnban: "Unsuspend",
+    tgActDelete: "Delete",
+    tgUserUpdated: "Updated",
+    tgTagOwner: "TG · {label}",
+    tgTagOwnerInvalid: "TG · {label} (inactive)",
     networkErr: "Network request failed",
     rollbackErr: "Action failed and was rolled back",
   },
@@ -3018,6 +3171,45 @@ const I18N = {
     r2SummaryLast: " · 上次 {time}（{reason}，{rows} 条）",
     r2ArchivesEmpty: "暂无 R2 归档文件，每日定时或触发截断前备份后将显示在此处。",
     r2ArchiveDownload: "下载",
+    navUsers: "用户",
+    capProfileAria: "能力配置入口",
+    capProfileDemo: "Demo 入口",
+    capProfilePublic: "独立 API",
+    probeProfileAria: "探测入口",
+    publicApiSub: "独立 API 域名与 Telegram Bot 配额",
+    publicHostsLabel: "独立 API 域名",
+    publicHostsHelp: "逗号分隔的密钥鉴权域名，留空则不启用独立域模式",
+    publicBaseUrlLabel: "独立 API 基础地址",
+    publicBaseUrlHelp: "用于 Bot 帮助文案，留空则由首个域名自动推导",
+    tgBotUserLabel: "TG 机器人用户名",
+    tgBotUserHelp: "用于独立域首页引导链接（不含 @）",
+    pubMinLabel: "基础每分钟回源",
+    pubDayLabel: "基础每日回源",
+    pubLicDayLabel: "基础每日 /license",
+    pubConcLabel: "基础并发上限",
+    pubMultLabel: "贡献账号倍率",
+    pubMaxAccLabel: "单人最多绑号",
+    tgWebhookTitle: "Telegram 机器人与 Webhook",
+    tgWebhookSet: "注册 Webhook",
+    tgWebhookRemove: "移除 Webhook",
+    tgWebhookNotConfigured: "需先配置 TG_BOT_TOKEN 与 TG_WEBHOOK_SECRET 密钥以启用机器人。",
+    tgWebhookActive: "Webhook 已就绪：{url} · 待处理 {pending}",
+    tgWebhookUnset: "机器人已就绪（@{bot}），尚未注册 Webhook。",
+    tgWebhookSaved: "Webhook 已注册",
+    tgWebhookRemoved: "Webhook 已移除",
+    tgUsersTitle: "Telegram API Key 用户",
+    tgUsersEmptyTitle: "暂无 Telegram 用户",
+    tgUsersEmptyDesc: "用户在 Telegram 机器人发送 /newkey 后将自动出现在这里。",
+    tgTierAuto: "自动",
+    tgTierUser: "默认 (1x)",
+    tgTierSponsor: "贡献者 (3x)",
+    tgActRotate: "重置 Key",
+    tgActBan: "封禁",
+    tgActUnban: "解封",
+    tgActDelete: "删除",
+    tgUserUpdated: "已更新",
+    tgTagOwner: "TG · {label}",
+    tgTagOwnerInvalid: "TG · {label}（已失效）",
     networkErr: "网络请求失败",
     rollbackErr: "操作失败，已回滚",
   },
@@ -3043,6 +3235,7 @@ const state = {
   telemetryRange: "24h",
   chartMode: "traffic",
   poolFilter: "all",
+  capProfile: "demo",
   probeEndpoint: "/status",
   lastProbeRaw: "",
   pendingLoginId: "",
@@ -3051,6 +3244,14 @@ const state = {
   confirmDelete: { id: "", timer: 0 },
   statusTimers: new Map(),
   chartPoints: [],
+  tg: {
+    loaded: false,
+    users: [],
+    botConfigured: false,
+    webhookConfigured: false,
+    webhookInfo: null,
+    bot: null,
+  },
   logs: {
     items: [],
     stats: null,
@@ -3372,9 +3573,13 @@ function switchTab(tab) {
     b.classList.toggle("active", active);
     b.setAttribute("aria-selected", active ? "true" : "false");
   });
-  ["overview", "sources", "output", "logs", "policy"].forEach((t) => {
+  ["overview", "sources", "users", "output", "logs", "policy"].forEach((t) => {
     $("tab-" + t).classList.toggle("hidden", t !== tab);
   });
+  if (tab === "users") {
+    loadTgUsers({ silent: state.tg.loaded });
+    loadTgWebhook({ silent: state.tg.loaded });
+  }
   if (tab === "logs") {
     loadLogs({ append: false, silent: state.logs.loaded });
     if (state.logs.live) scheduleLogsLive();
@@ -3688,16 +3893,25 @@ function renderOverview(ov, opts = {}) {
     mem: fmtNum(c.memoryEntries),
   });
 
-  const aesOn = Boolean(ov.output?.aes128cbc);
-  const x86On = Boolean(ov.output?.x86);
+  const isPublicCap = state.capProfile === "public";
+  const capObj = isPublicCap ? (ov.publicOutput || ov.output) : ov.output;
+  const aesOn = Boolean(capObj?.aes128cbc);
+  const x86On = Boolean(capObj?.x86);
+  if ($("capProfileSeg")) {
+    $("capProfileSeg").dataset.index = isPublicCap ? "1" : "0";
+    $("capProfileDemo").classList.toggle("active", !isPublicCap);
+    $("capProfileDemo").setAttribute("aria-pressed", !isPublicCap ? "true" : "false");
+    $("capProfilePublic").classList.toggle("active", isPublicCap);
+    $("capProfilePublic").setAttribute("aria-pressed", isPublicCap ? "true" : "false");
+  }
   $("capAes").checked = aesOn;
   $("capX86").checked = x86On;
-  $("capWebPlayback").checked = ov.output?.webPlayback !== false;
-  $("capLicense").checked = ov.output?.license !== false;
-  $("capMvFairPlay").checked = ov.output?.mvFairPlayKey !== false;
-  $("capClassic").checked = ov.output?.classic !== false;
+  $("capWebPlayback").checked = capObj?.webPlayback !== false;
+  $("capLicense").checked = capObj?.license !== false;
+  $("capMvFairPlay").checked = capObj?.mvFairPlayKey !== false;
+  $("capClassic").checked = capObj?.classic !== false;
   $("defaultFmtRow").classList.toggle("hidden", !(aesOn && x86On));
-  const isDefAes = ov.output?.defaultKeyFormat === "aes128cbc";
+  const isDefAes = capObj?.defaultKeyFormat === "aes128cbc";
   $("defFmtSeg").dataset.index = isDefAes ? "1" : "0";
   $("defFmtX86").classList.toggle("active", !isDefAes);
   $("defFmtX86").setAttribute("aria-pressed", !isDefAes ? "true" : "false");
@@ -3737,6 +3951,15 @@ function renderOverview(ov, opts = {}) {
     $("cfgIpConc").value = ov.limits?.ipConcurrency ?? 4;
     $("cfgGlobalConc").value = ov.limits?.globalConcurrency ?? 12;
     $("cfgGlobalMin").value = ov.limits?.globalPerMinute ?? 600;
+    $("cfgPublicHosts").value = ov.overrides?.publicApiHosts || ov.access?.publicApiHosts || "";
+    $("cfgPublicBaseUrl").value = ov.overrides?.publicApiBaseUrl || ov.access?.publicApiBaseUrl || "";
+    $("cfgTgBotUser").value = ov.overrides?.tgBotUsername || ov.access?.tgBotUsername || "";
+    $("cfgPubMin").value = ov.publicLimits?.userPerMinute ?? 60;
+    $("cfgPubDay").value = ov.publicLimits?.userPerDay ?? 1000;
+    $("cfgPubLicDay").value = ov.publicLimits?.userLicensePerDay ?? 300;
+    $("cfgPubConc").value = ov.publicLimits?.userConcurrency ?? 4;
+    $("cfgPubMult").value = ov.publicLimits?.sponsorMultiplier ?? 3;
+    $("cfgPubMaxAcc").value = ov.publicLimits?.maxAccountsPerUser ?? 3;
   }
 
   renderAnalytics(ov);
@@ -3860,6 +4083,14 @@ function renderSources(allSources) {
     const kindHtml = s.kind === "native"
       ? '<span class="src-tag-native">' + escapeHtml(t("kindNative")) + "</span>"
       : '<span class="src-tag-relay">' + escapeHtml(t("kindRelay")) + "</span>";
+    const ownerLabel = s.ownerTgUserId
+      ? (s.ownerTgUsername ? "@" + s.ownerTgUsername : s.ownerTgUserId)
+      : "";
+    const ownerHtml = ownerLabel
+      ? '<span class="' + (s.ownerStatus === "invalid" ? "src-tag-warn" : "src-tag-limit") + '">' +
+          escapeHtml(t(s.ownerStatus === "invalid" ? "tgTagOwnerInvalid" : "tgTagOwner", { label: ownerLabel })) +
+        "</span>"
+      : "";
     const secondaryBtns = s.kind === "native"
       ? '<button class="btn btn-ghost btn-xs" data-act="limits" data-id="' + escapeHtml(s.id) + '" type="button">' + escapeHtml(t("actLimits")) + "</button>" +
         '<button class="btn btn-ghost btn-xs" data-act="check" data-id="' + escapeHtml(s.id) + '" type="button">' + escapeHtml(t("actCheck")) + "</button>" +
@@ -3878,6 +4109,7 @@ function renderSources(allSources) {
             '<div class="src-title-line">' +
               '<span class="src-name">' + escapeHtml(s.name) + "</span>" +
               kindHtml +
+              ownerHtml +
               '<span class="src-tag-default' + (isDef ? "" : " hidden") + '">' + escapeHtml(t("tagDefault")) + "</span>" +
               '<span class="src-limit-slot">' + buildLimitTagHtml(s, allSources) + "</span>" +
               '<span class="src-health-slot" style="display:inline-flex;align-items:center;gap:6px">' + buildHealthTagHtml(s) + "</span>" +
@@ -4248,8 +4480,10 @@ async function handleSourceAction(act, id, btn) {
 }
 
 function saveOutputConfigOptimistic(patch) {
-  const nextAes = "outputAes128Cbc" in patch ? patch.outputAes128Cbc : $("capAes").checked;
-  const nextX86 = "outputX86Whitebox" in patch ? patch.outputX86Whitebox : $("capX86").checked;
+  const isPub = state.capProfile === "public";
+  const curOut = isPub ? (state.overview?.publicOutput || state.overview?.output) : state.overview?.output;
+  const nextAes = "aes128cbc" in patch ? patch.aes128cbc : $("capAes").checked;
+  const nextX86 = "x86" in patch ? patch.x86 : $("capX86").checked;
   if (!nextAes && !nextX86) {
     if (state.overview) renderOverview(state.overview, { skipPolicyInputs: true });
     setStatus("outputStatus", t("outputNeedOne"), "warn", 2800);
@@ -4257,11 +4491,31 @@ function saveOutputConfigOptimistic(patch) {
   }
   const nextDef = "defaultKeyFormat" in patch
     ? patch.defaultKeyFormat
-    : (state.overview?.output?.defaultKeyFormat || "x86");
-  const nextWebPlayback = "enableWebPlayback" in patch ? patch.enableWebPlayback : $("capWebPlayback").checked;
-  const nextLicense = "enableLicense" in patch ? patch.enableLicense : $("capLicense").checked;
-  const nextMvFairPlay = "enableMvFairPlayKey" in patch ? patch.enableMvFairPlayKey : $("capMvFairPlay").checked;
-  const nextClassic = "enableClassic" in patch ? patch.enableClassic : $("capClassic").checked;
+    : (curOut?.defaultKeyFormat || "x86");
+  const nextWebPlayback = "webPlayback" in patch ? patch.webPlayback : $("capWebPlayback").checked;
+  const nextLicense = "license" in patch ? patch.license : $("capLicense").checked;
+  const nextMvFairPlay = "mvFairPlayKey" in patch ? patch.mvFairPlayKey : $("capMvFairPlay").checked;
+  const nextClassic = "classic" in patch ? patch.classic : $("capClassic").checked;
+
+  const body = isPub
+    ? {
+        publicOutputAes128Cbc: nextAes,
+        publicOutputX86Whitebox: nextX86,
+        publicDefaultKeyFormat: nextDef,
+        publicEnableWebPlayback: nextWebPlayback,
+        publicEnableLicense: nextLicense,
+        publicEnableMvFairPlayKey: nextMvFairPlay,
+        publicEnableClassic: nextClassic,
+      }
+    : {
+        outputAes128Cbc: nextAes,
+        outputX86Whitebox: nextX86,
+        defaultKeyFormat: nextDef,
+        enableWebPlayback: nextWebPlayback,
+        enableLicense: nextLicense,
+        enableMvFairPlayKey: nextMvFairPlay,
+        enableClassic: nextClassic,
+      };
 
   optimisticMutate({
     statusId: "outputStatus",
@@ -4269,7 +4523,7 @@ function saveOutputConfigOptimistic(patch) {
       const formats = [];
       if (nextAes) formats.push("aes128cbc");
       if (nextX86) formats.push("x86");
-      ov.output = {
+      const nextCap = {
         aes128cbc: nextAes,
         x86: nextX86,
         defaultKeyFormat: nextDef,
@@ -4279,23 +4533,175 @@ function saveOutputConfigOptimistic(patch) {
         mvFairPlayKey: nextMvFairPlay,
         classic: nextClassic,
       };
+      if (isPub) ov.publicOutput = nextCap;
+      else ov.output = nextCap;
       ov.cacheEpoch = (ov.cacheEpoch || 1) + 1;
     },
     request: () =>
       api("/_admin/config", {
         method: "PUT",
-        body: JSON.stringify({
-          outputAes128Cbc: nextAes,
-          outputX86Whitebox: nextX86,
-          defaultKeyFormat: nextDef,
-          enableWebPlayback: nextWebPlayback,
-          enableLicense: nextLicense,
-          enableMvFairPlayKey: nextMvFairPlay,
-          enableClassic: nextClassic,
-        }),
+        body: JSON.stringify(body),
       }),
-    successMsg: (d) => t("outputApplied", { fmts: (d?.output?.keyFormats || []).join(" + ") }),
+    successMsg: (d) => {
+      const targetOut = isPub ? (d?.overview?.publicOutput || d?.publicOutput) : d?.output;
+      return t("outputApplied", { fmts: (targetOut?.keyFormats || []).join(" + ") });
+    },
     failMsg: t("outputUpdateFail"),
+  });
+}
+
+async function loadTgUsers({ silent = false } = {}) {
+  if (!silent) setStatus("tgUsersStatus", t("loading"), "");
+  const res = await api("/_admin/tg/users");
+  if (!res.ok || !res.data?.ok) {
+    setStatus("tgUsersStatus", res.data?.msg || t("loadFail"), "err", 3500);
+    return;
+  }
+  state.tg.loaded = true;
+  state.tg.users = res.data.users || [];
+  state.tg.botConfigured = Boolean(res.data.botConfigured);
+  state.tg.webhookConfigured = Boolean(res.data.webhookConfigured);
+  renderTgUsers();
+  if (!silent) setStatus("tgUsersStatus", String(state.tg.users.length), "ok", 1800);
+}
+
+async function loadTgWebhook({ silent = false } = {}) {
+  if (!silent) setStatus("tgWebhookStatus", t("loading"), "");
+  const res = await api("/_admin/tg/webhook");
+  if (!res.ok || !res.data?.ok) {
+    setStatus("tgWebhookStatus", res.data?.msg || t("loadFail"), "err", 3500);
+    return;
+  }
+  state.tg.botConfigured = Boolean(res.data.botConfigured);
+  state.tg.webhookConfigured = Boolean(res.data.webhookConfigured);
+  state.tg.webhookInfo = res.data.webhookInfo || null;
+  state.tg.bot = res.data.bot || null;
+  renderTgWebhook();
+  if (!silent) setStatus("tgWebhookStatus", "", "");
+}
+
+function renderTgWebhook() {
+  const metaEl = $("tgWebhookMeta");
+  const urlInput = $("tgWebhookUrl");
+  if (!metaEl || !urlInput) return;
+  if (!state.tg.botConfigured || !state.tg.webhookConfigured) {
+    metaEl.textContent = t("tgWebhookNotConfigured");
+    $("tgWebhookSetBtn").disabled = true;
+    $("tgWebhookDeleteBtn").disabled = !state.tg.botConfigured;
+    return;
+  }
+  $("tgWebhookSetBtn").disabled = false;
+  $("tgWebhookDeleteBtn").disabled = false;
+  const info = state.tg.webhookInfo || {};
+  const botName = state.tg.bot?.username || state.overview?.access?.tgBotUsername || "bot";
+  if (info.url) {
+    metaEl.textContent = t("tgWebhookActive", {
+      url: info.url,
+      pending: info.pending_update_count ?? 0,
+    }) + (info.last_error_message ? " · " + info.last_error_message : "");
+    if (!urlInput.value) urlInput.value = info.url;
+  } else {
+    metaEl.textContent = t("tgWebhookUnset", { bot: botName });
+    if (!urlInput.value) {
+      const base = (state.overview?.access?.publicApiBaseUrl || location.origin).replace(/\\/+$/, "");
+      urlInput.value = base + "/_tg/webhook";
+    }
+  }
+}
+
+function renderTgUsers() {
+  const list = $("tgUsersList");
+  if (!list) return;
+  const users = state.tg.users || [];
+  if (!users.length) {
+    list.innerHTML =
+      '<div class="empty-state">' +
+        '<p class="empty-title">' + escapeHtml(t("tgUsersEmptyTitle")) + "</p>" +
+        '<p class="empty-desc">' + escapeHtml(t("tgUsersEmptyDesc")) + "</p>" +
+      "</div>";
+    return;
+  }
+  list.innerHTML = users.map((u) => {
+    const title = u.tgUsername ? "@" + u.tgUsername : (u.tgDisplayName || "TG " + u.tgUserId);
+    const tierCls = u.effectiveTier === "sponsor" ? "src-tag-native" : "src-tag-relay";
+    const statusTag = u.banned ? '<span class="src-tag-err">SUSPENDED</span>' : "";
+    const linked = (u.accounts || []).map((a) => (a.username || a.dsid) + (a.status === "invalid" ? " (inactive)" : "")).join(", ");
+    const metaParts = [
+      "ID " + u.tgUserId,
+      u.apiKeyPrefix || "-",
+      "Miss " + (u.usageToday?.totalMiss ?? 0) + "/" + (u.limits?.perDay ?? 1000),
+      "License " + (u.usageToday?.licenseCount ?? 0) + "/" + (u.limits?.licensePerDay ?? 300),
+    ];
+    if (linked) metaParts.push(linked);
+    return '<div class="m3-item source-item' + (u.banned ? " disabled" : "") + '">' +
+      '<div class="source-row">' +
+        '<div class="source-identity">' +
+          '<div class="src-text">' +
+            '<div class="src-title-line">' +
+              '<span class="src-name">' + escapeHtml(title) + "</span>" +
+              '<span class="' + tierCls + '">' + escapeHtml(u.effectiveTier) + "</span>" +
+              statusTag +
+            "</div>" +
+            '<div class="src-meta">' + escapeHtml(metaParts.join(" · ")) + "</div>" +
+          "</div>" +
+        "</div>" +
+        '<div class="source-controls">' +
+          '<select class="tg-tier-sel" data-uid="' + escapeHtml(u.tgUserId) + '" style="width:auto;height:30px;font-size:12px;border-radius:9999px;padding:0 26px 0 10px;">' +
+            '<option value=""' + (!u.tierOverride ? " selected" : "") + ">" + escapeHtml(t("tgTierAuto")) + "</option>" +
+            '<option value="user"' + (u.tierOverride === "user" ? " selected" : "") + ">" + escapeHtml(t("tgTierUser")) + "</option>" +
+            '<option value="sponsor"' + (u.tierOverride === "sponsor" ? " selected" : "") + ">" + escapeHtml(t("tgTierSponsor")) + "</option>" +
+          "</select>" +
+          '<button class="btn btn-ghost btn-xs" data-tg-act="revoke" data-uid="' + escapeHtml(u.tgUserId) + '" type="button">' + escapeHtml(t("tgActRotate")) + "</button>" +
+          '<button class="btn btn-ghost btn-xs" data-tg-act="' + (u.banned ? "unban" : "ban") + '" data-uid="' + escapeHtml(u.tgUserId) + '" type="button">' + escapeHtml(u.banned ? t("tgActUnban") : t("tgActBan")) + "</button>" +
+          '<button class="btn btn-danger-ghost btn-xs" data-tg-act="delete" data-uid="' + escapeHtml(u.tgUserId) + '" type="button">' + escapeHtml(t("tgActDelete")) + "</button>" +
+        "</div>" +
+      "</div>" +
+    "</div>";
+  }).join("");
+
+  list.querySelectorAll(".tg-tier-sel").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      const uid = sel.dataset.uid;
+      const res = await api("/_admin/tg/users/update", {
+        method: "POST",
+        body: JSON.stringify({ tgUserId: uid, action: "tier", tierOverride: sel.value }),
+      });
+      if (res.ok && res.data?.ok) {
+        state.tg.users = res.data.users || [];
+        renderTgUsers();
+        setStatus("tgUsersStatus", t("tgUserUpdated"), "ok", 2200);
+      } else {
+        setStatus("tgUsersStatus", res.data?.msg || t("saveFail"), "err", 3500);
+        loadTgUsers({ silent: true });
+      }
+    });
+  });
+
+  list.querySelectorAll("[data-tg-act]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const uid = btn.dataset.uid;
+      const action = btn.dataset.tgAct;
+      btn.disabled = true;
+      try {
+        const res = await api("/_admin/tg/users/update", {
+          method: "POST",
+          body: JSON.stringify({ tgUserId: uid, action }),
+        });
+        if (res.ok && res.data?.ok) {
+          state.tg.users = res.data.users || [];
+          renderTgUsers();
+          if (res.data.overview && state.pendingMutations === 0) {
+            state.confirmedOverview = cloneObj(res.data.overview);
+            renderOverview(cloneObj(res.data.overview), { skipPolicyInputs: true });
+          }
+          setStatus("tgUsersStatus", t("tgUserUpdated"), "ok", 2200);
+        } else {
+          setStatus("tgUsersStatus", res.data?.msg || t("saveFail"), "err", 3500);
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
   });
 }
 
@@ -4327,6 +4733,7 @@ async function runProbe() {
   const ep = state.probeEndpoint;
   const payload = {
     endpoint: ep,
+    profile: $("probeProfile") ? $("probeProfile").value : "demo",
     instance: $("probeInstance").value,
     bypassCache: $("probeBypass").checked,
   };
@@ -5114,17 +5521,70 @@ function wireEvents() {
     }
   });
 
-  $("capAes").addEventListener("change", () => saveOutputConfigOptimistic({ outputAes128Cbc: $("capAes").checked }));
-  $("capX86").addEventListener("change", () => saveOutputConfigOptimistic({ outputX86Whitebox: $("capX86").checked }));
-  $("capWebPlayback").addEventListener("change", () => saveOutputConfigOptimistic({ enableWebPlayback: $("capWebPlayback").checked }));
-  $("capLicense").addEventListener("change", () => saveOutputConfigOptimistic({ enableLicense: $("capLicense").checked }));
-  $("capMvFairPlay").addEventListener("change", () => saveOutputConfigOptimistic({ enableMvFairPlayKey: $("capMvFairPlay").checked }));
-  $("capClassic").addEventListener("change", () => saveOutputConfigOptimistic({ enableClassic: $("capClassic").checked }));
+  $("capProfileDemo").addEventListener("click", () => {
+    if (state.capProfile !== "demo") {
+      state.capProfile = "demo";
+      if (state.overview) renderOverview(state.overview, { skipPolicyInputs: true });
+    }
+  });
+  $("capProfilePublic").addEventListener("click", () => {
+    if (state.capProfile !== "public") {
+      state.capProfile = "public";
+      if (state.overview) renderOverview(state.overview, { skipPolicyInputs: true });
+    }
+  });
+  $("capAes").addEventListener("change", () => saveOutputConfigOptimistic({ aes128cbc: $("capAes").checked }));
+  $("capX86").addEventListener("change", () => saveOutputConfigOptimistic({ x86: $("capX86").checked }));
+  $("capWebPlayback").addEventListener("change", () => saveOutputConfigOptimistic({ webPlayback: $("capWebPlayback").checked }));
+  $("capLicense").addEventListener("change", () => saveOutputConfigOptimistic({ license: $("capLicense").checked }));
+  $("capMvFairPlay").addEventListener("change", () => saveOutputConfigOptimistic({ mvFairPlayKey: $("capMvFairPlay").checked }));
+  $("capClassic").addEventListener("change", () => saveOutputConfigOptimistic({ classic: $("capClassic").checked }));
   $("defFmtX86").addEventListener("click", () => {
-    if (state.overview?.output?.defaultKeyFormat !== "x86") saveOutputConfigOptimistic({ defaultKeyFormat: "x86" });
+    const cur = state.capProfile === "public" ? state.overview?.publicOutput : state.overview?.output;
+    if (cur?.defaultKeyFormat !== "x86") saveOutputConfigOptimistic({ defaultKeyFormat: "x86" });
   });
   $("defFmtAes").addEventListener("click", () => {
-    if (state.overview?.output?.defaultKeyFormat !== "aes128cbc") saveOutputConfigOptimistic({ defaultKeyFormat: "aes128cbc" });
+    const cur = state.capProfile === "public" ? state.overview?.publicOutput : state.overview?.output;
+    if (cur?.defaultKeyFormat !== "aes128cbc") saveOutputConfigOptimistic({ defaultKeyFormat: "aes128cbc" });
+  });
+
+  $("tgUsersRefreshBtn").addEventListener("click", () => loadTgUsers());
+  $("tgWebhookRefreshBtn").addEventListener("click", () => loadTgWebhook());
+  $("tgWebhookSetBtn").addEventListener("click", async () => {
+    const url = $("tgWebhookUrl").value.trim();
+    if (!url) return;
+    $("tgWebhookSetBtn").disabled = true;
+    setStatus("tgWebhookStatus", t("loading"), "");
+    try {
+      const res = await api("/_admin/tg/webhook/set", {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      });
+      if (res.ok && res.data?.ok) {
+        state.tg.webhookInfo = res.data.webhookInfo || null;
+        renderTgWebhook();
+        setStatus("tgWebhookStatus", t("tgWebhookSaved"), "ok", 2800);
+      } else {
+        setStatus("tgWebhookStatus", res.data?.msg || t("saveFail"), "err", 4000);
+      }
+    } finally {
+      $("tgWebhookSetBtn").disabled = false;
+    }
+  });
+  $("tgWebhookDeleteBtn").addEventListener("click", async () => {
+    $("tgWebhookDeleteBtn").disabled = true;
+    try {
+      const res = await api("/_admin/tg/webhook/delete", { method: "POST", body: "{}" });
+      if (res.ok && res.data?.ok) {
+        state.tg.webhookInfo = {};
+        renderTgWebhook();
+        setStatus("tgWebhookStatus", t("tgWebhookRemoved"), "ok", 2800);
+      } else {
+        setStatus("tgWebhookStatus", res.data?.msg || t("saveFail"), "err", 4000);
+      }
+    } finally {
+      $("tgWebhookDeleteBtn").disabled = false;
+    }
   });
 
   document.querySelectorAll("#probeEndpoints .ep-btn").forEach((btn) => {
@@ -5175,11 +5635,26 @@ function wireEvents() {
       ipConcurrency: Number($("cfgIpConc").value) || 4,
       globalConcurrency: Number($("cfgGlobalConc").value) || 12,
       globalPerMinute: Number($("cfgGlobalMin").value) || 600,
+      publicApiHosts: $("cfgPublicHosts").value.trim(),
+      publicApiBaseUrl: $("cfgPublicBaseUrl").value.trim(),
+      tgBotUsername: $("cfgTgBotUser").value.trim(),
+      publicUserPerMinute: Number($("cfgPubMin").value) || 60,
+      publicUserPerDay: Number($("cfgPubDay").value) || 1000,
+      publicUserLicensePerDay: Number($("cfgPubLicDay").value) || 300,
+      publicUserConcurrency: Number($("cfgPubConc").value) || 4,
+      publicSponsorMultiplier: Number($("cfgPubMult").value) || 3,
+      publicMaxAccountsPerUser: Number($("cfgPubMaxAcc").value) || 3,
     };
     optimisticMutate({
       statusId: "policyStatus",
       apply(ov) {
-        ov.access = { allowedOrigins: payload.allowedOrigins, enforceOrigin: payload.enforceOrigin };
+        ov.access = {
+          allowedOrigins: payload.allowedOrigins,
+          enforceOrigin: payload.enforceOrigin,
+          publicApiHosts: payload.publicApiHosts,
+          publicApiBaseUrl: payload.publicApiBaseUrl,
+          tgBotUsername: payload.tgBotUsername,
+        };
         ov.overrides = { ...ov.overrides, ...payload };
         ov.limits = {
           ipPerMinute: payload.ipPerMinute,
@@ -5187,6 +5662,14 @@ function wireEvents() {
           ipConcurrency: payload.ipConcurrency,
           globalConcurrency: payload.globalConcurrency,
           globalPerMinute: payload.globalPerMinute,
+        };
+        ov.publicLimits = {
+          userPerMinute: payload.publicUserPerMinute,
+          userPerDay: payload.publicUserPerDay,
+          userLicensePerDay: payload.publicUserLicensePerDay,
+          userConcurrency: payload.publicUserConcurrency,
+          sponsorMultiplier: payload.publicSponsorMultiplier,
+          maxAccountsPerUser: payload.publicMaxAccountsPerUser,
         };
       },
       request: () => api("/_admin/config", { method: "PUT", body: JSON.stringify(payload) }),
