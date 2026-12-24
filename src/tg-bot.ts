@@ -91,6 +91,8 @@ export interface TgBotControllerOptions {
   getEffectiveConfig: () => EffectiveConfig;
   getKeySecret: () => string;
   getPoolStatusSnapshot?: () => Promise<TgPoolStatusSnapshot>;
+  issueConnectTicket?: (tgUserId: string) => string | null;
+  revokeConnectTickets?: (tgUserId: string) => void;
   onSourceActivated: (accountId: string) => void;
   onSourceRemoved: (accountId: string) => void;
   onAuthChanged: () => void;
@@ -323,6 +325,8 @@ export class TgBotController {
   private readonly getEffectiveConfig: () => EffectiveConfig;
   private readonly getKeySecret: () => string;
   private readonly getPoolStatusSnapshot?: () => Promise<TgPoolStatusSnapshot>;
+  private readonly issueConnectTicket?: (tgUserId: string) => string | null;
+  private readonly revokeConnectTickets?: (tgUserId: string) => void;
   private readonly onSourceActivated: (accountId: string) => void;
   private readonly onSourceRemoved: (accountId: string) => void;
   private readonly onAuthChanged: () => void;
@@ -342,6 +346,8 @@ export class TgBotController {
     this.getEffectiveConfig = opts.getEffectiveConfig;
     this.getKeySecret = opts.getKeySecret;
     this.getPoolStatusSnapshot = opts.getPoolStatusSnapshot;
+    this.issueConnectTicket = opts.issueConnectTicket;
+    this.revokeConnectTickets = opts.revokeConnectTickets;
     this.onSourceActivated = opts.onSourceActivated;
     this.onSourceRemoved = opts.onSourceRemoved;
     this.onAuthChanged = opts.onAuthChanged;
@@ -359,9 +365,38 @@ export class TgBotController {
     }
   }
 
+  private formatPublicBaseUrl(eff: EffectiveConfig): string {
+    const raw = String(eff.publicApiBaseUrl || "").trim().replace(/\/+$/, "");
+    if (/^https?:\/\//i.test(raw)) return raw;
+    const firstHost = String(eff.publicApiHosts || "")
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    if (firstHost) {
+      return /^https?:\/\//i.test(firstHost) ? firstHost.replace(/\/+$/, "") : `https://${firstHost}`;
+    }
+    return "https://hm.amdl.dev";
+  }
+
   private formatPublicHostDisplay(eff: EffectiveConfig): string {
-    const base = eff.publicApiBaseUrl || "https://hm.amdl.dev";
-    return base.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    return this.formatPublicBaseUrl(eff).replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  }
+
+  private buildConnectButtonMarkup(
+    tgUserId: string,
+    eff: EffectiveConfig,
+  ): { replyMarkup: Record<string, unknown>; connectUrl: string } | null {
+    if (!this.issueConnectTicket) return null;
+    const ticket = this.issueConnectTicket(tgUserId);
+    if (!ticket) return null;
+    const base = this.formatPublicBaseUrl(eff);
+    const connectUrl = `${base}/connect/${encodeURIComponent(ticket)}`;
+    return {
+      connectUrl,
+      replyMarkup: {
+        inline_keyboard: [[{ text: "Open in AMDL", url: connectUrl }]],
+      },
+    };
   }
 
   private formatKeyCredentialsLines(apiKey: string, host: string): string[] {
@@ -561,6 +596,7 @@ export class TgBotController {
     const credLines = res.apiKey
       ? this.formatKeyCredentialsLines(res.apiKey, host)
       : ["Key: (unavailable)"];
+    const connectBtn = res.apiKey ? this.buildConnectButtonMarkup(ctx.tgUserId, ctx.eff) : null;
     await this.api.sendMessage(
       ctx.chatId,
       [
@@ -568,8 +604,10 @@ export class TgBotController {
         "",
         ...credLines,
         "",
+        ...(connectBtn ? ["Tap <b>Open in AMDL</b> below to connect automatically (expires in 5 min)."] : []),
         "Send /quota to view your limits.",
       ].join("\n"),
+      connectBtn ? { replyMarkup: connectBtn.replyMarkup } : undefined,
     );
     return { ok: true, action: "tg.newkey", invalidateMeta: true };
   }
@@ -603,13 +641,18 @@ export class TgBotController {
       return { ok: true, action: "tg.mykey.decrypt-error", invalidateMeta: false };
     }
     const host = escapeHtml(this.formatPublicHostDisplay(ctx.eff));
+    const connectBtn = this.buildConnectButtonMarkup(ctx.tgUserId, ctx.eff);
     await this.api.sendMessage(
       ctx.chatId,
       [
         "<b>Your API key</b>",
         "",
         ...this.formatKeyCredentialsLines(plain, host),
+        ...(connectBtn
+          ? ["", "Tap <b>Open in AMDL</b> below to connect automatically (expires in 5 min)."]
+          : []),
       ].join("\n"),
+      connectBtn ? { replyMarkup: connectBtn.replyMarkup } : undefined,
     );
     return { ok: true, action: "tg.mykey", invalidateMeta: false };
   }
@@ -639,6 +682,7 @@ export class TgBotController {
       await this.api.sendMessage(ctx.chatId, "Failed to rotate key. Please try again.");
       return { ok: true, action: "tg.revoke.error", invalidateMeta: false };
     }
+    this.revokeConnectTickets?.(ctx.tgUserId);
     this.onAuthChanged();
     this.logEvent({
       category: "admin",
@@ -649,13 +693,18 @@ export class TgBotController {
       detail: { tgUserId: ctx.tgUserId, tgUsername: ctx.tgUsername || undefined },
     });
     const host = escapeHtml(this.formatPublicHostDisplay(ctx.eff));
+    const connectBtn = this.buildConnectButtonMarkup(ctx.tgUserId, ctx.eff);
     await this.api.sendMessage(
       ctx.chatId,
       [
         "<b>API key replaced.</b> Your previous key has been revoked immediately.",
         "",
         ...this.formatKeyCredentialsLines(revoked.apiKey, host),
+        ...(connectBtn
+          ? ["", "Tap <b>Open in AMDL</b> below to connect automatically (expires in 5 min)."]
+          : []),
       ].join("\n"),
+      connectBtn ? { replyMarkup: connectBtn.replyMarkup } : undefined,
     );
     return { ok: true, action: "tg.revoke", invalidateMeta: true };
   }

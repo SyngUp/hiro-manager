@@ -1,6 +1,15 @@
 import type { StateStore } from "amcore-hiro-ts";
 import { CatalogProbe } from "./catalog-probe.ts";
 import {
+  CONNECT_TICKET_MAX_GLOBAL,
+  CONNECT_TICKET_MAX_PER_USER,
+  CONNECT_TICKET_TTL_MS,
+  computeStatusLimitsFromConfig,
+  generateConnectTicket,
+  injectStatusLimits,
+  isValidConnectTicketFormat,
+} from "./connect-protocol.ts";
+import {
   RelaySourceStore,
   RuntimeConfigStore,
   SourceMetaStore,
@@ -500,6 +509,10 @@ export class HiroManagerCoordinator {
   private readonly userMinute = new Map<string, number[]>();
   private readonly globalMinute: number[] = [];
   private readonly rateLimitLogThrottle = new Map<string, { lastLoggedAt: number; suppressed: number }>();
+  private readonly connectTickets = new Map<
+    string,
+    { tgUserId: string; keyHash: string; createdAt: number; expiresAt: number }
+  >();
   private cachedSourceSamples: SourceScalingSample[] = [];
   private sourceSamplesReady = false;
   private readonly inflight = new Map<string, Promise<RelayResult>>();
@@ -592,6 +605,8 @@ export class HiroManagerCoordinator {
       getEffectiveConfig: () => this.effectiveConfig(),
       getKeySecret: () => resolveKeyEncryptionSecret(this.env),
       getPoolStatusSnapshot: () => this.buildTgPoolStatusSnapshot(),
+      issueConnectTicket: (tgUserId) => this.issueConnectTicket(tgUserId),
+      revokeConnectTickets: (tgUserId) => this.revokeConnectTicketsForUser(tgUserId),
       onSourceActivated: (accountId) => {
         this.sourceMeta.setEnabled(accountId, true);
         this.eafp.resetSource(accountId);
@@ -798,6 +813,7 @@ export class HiroManagerCoordinator {
     if (path === "/relay") return this.handleRelay(request);
     if (path === "/meta") return this.handleEdgeMeta();
     if (path === "/auth/verify") return this.handleAuthVerify(request);
+    if (path === "/connect/redeem") return this.handleConnectRedeem(request);
     if (path === "/tg/webhook") return this.handleTgWebhook(request);
     if (path === "/bans/auto") return this.handleAutoBan(request);
     if (path === "/quota/edge") return this.handleEdgeQuotaBatch(request);
@@ -980,10 +996,17 @@ export class HiroManagerCoordinator {
       publicOutput: eff.publicOutput,
       limits: {
         ipEdgeQps: eff.limits.ipEdgeQps,
+        ipOriginQps: eff.limits.ipOriginQps,
+        ipPerMinute: eff.limits.ipPerMinute,
+        ipConcurrency: eff.limits.ipConcurrency,
         ipTotalPerDay: eff.limits.ipTotalPerDay,
+        globalConcurrency: eff.limits.globalConcurrency,
       },
       publicLimits: {
         userEdgeQps: eff.publicLimits.userEdgeQps,
+        userOriginQps: eff.publicLimits.userOriginQps,
+        userPerMinute: eff.publicLimits.userPerMinute,
+        userConcurrency: eff.publicLimits.userConcurrency,
         userTotalPerDay: eff.publicLimits.userTotalPerDay,
         invalidKeyQps: eff.publicLimits.invalidKeyQps,
         sponsorMultiplier: eff.publicLimits.sponsorMultiplier,
@@ -1030,6 +1053,157 @@ export class HiroManagerCoordinator {
       authEpoch: eff.authEpoch,
       dailyTotalExceeded: !dailyTotalCheck.ok,
       dailyMissExceeded,
+    });
+  }
+
+  private sweepConnectTickets(nowMs = this.now()): void {
+    for (const [ticket, rec] of this.connectTickets) {
+      if (rec.expiresAt <= nowMs) this.connectTickets.delete(ticket);
+    }
+  }
+
+  private revokeConnectTicketsForUser(tgUserId: string): void {
+    const uid = String(tgUserId || "").trim();
+    if (!uid) return;
+    for (const [ticket, rec] of this.connectTickets) {
+      if (rec.tgUserId === uid) this.connectTickets.delete(ticket);
+    }
+  }
+
+  issueConnectTicket(tgUserId: string): string | null {
+    const uid = String(tgUserId || "").trim();
+    if (!uid) return null;
+    const nowMs = this.now();
+    this.sweepConnectTickets(nowMs);
+    const user = this.tgStore.getUser(uid);
+    if (!user || user.banned || !user.apiKeyHash) return null;
+
+    const userTickets: Array<[string, number]> = [];
+    for (const [t, rec] of this.connectTickets) {
+      if (rec.tgUserId === uid) userTickets.push([t, rec.createdAt]);
+    }
+    if (userTickets.length >= CONNECT_TICKET_MAX_PER_USER) {
+      userTickets.sort((a, b) => a[1] - b[1]);
+      while (userTickets.length >= CONNECT_TICKET_MAX_PER_USER) {
+        const oldest = userTickets.shift();
+        if (oldest) this.connectTickets.delete(oldest[0]);
+      }
+    }
+    while (this.connectTickets.size >= CONNECT_TICKET_MAX_GLOBAL) {
+      const oldestKey = this.connectTickets.keys().next().value;
+      if (!oldestKey) break;
+      this.connectTickets.delete(oldestKey);
+    }
+
+    const ticket = generateConnectTicket();
+    this.connectTickets.set(ticket, {
+      tgUserId: uid,
+      keyHash: user.apiKeyHash,
+      createdAt: nowMs,
+      expiresAt: nowMs + CONNECT_TICKET_TTL_MS,
+    });
+    return ticket;
+  }
+
+  private async handleConnectRedeem(request: Request): Promise<Response> {
+    if (request.method.toUpperCase() !== "POST") {
+      return jsonReply(405, { code: 405, msg: "Method not allowed" });
+    }
+    let body: { ticket?: unknown };
+    try {
+      body = (await request.json()) as { ticket?: unknown };
+    } catch {
+      return jsonReply(400, { code: 400, msg: "Invalid JSON body" });
+    }
+    const ticket = String(body?.ticket || "").trim();
+    if (!isValidConnectTicketFormat(ticket)) {
+      return jsonReply(400, { code: 400, msg: "Invalid connect ticket format" });
+    }
+
+    const nowMs = this.now();
+    this.sweepConnectTickets(nowMs);
+    const rec = this.connectTickets.get(ticket);
+    if (!rec || rec.expiresAt <= nowMs) {
+      this.connectTickets.delete(ticket);
+      return jsonReply(410, {
+        code: 410,
+        msg: "Connect ticket expired or already used; send /mykey in Telegram for a new link",
+      });
+    }
+    // Single-use burn immediately before decrypting or replying.
+    this.connectTickets.delete(ticket);
+
+    const user = this.tgStore.getUser(rec.tgUserId);
+    if (!user || user.apiKeyHash !== rec.keyHash) {
+      return jsonReply(410, {
+        code: 410,
+        msg: "Connect ticket is no longer valid; send /mykey in Telegram for a new link",
+      });
+    }
+    if (user.banned) {
+      return jsonReply(403, {
+        code: 403,
+        msg: user.banReason ? `Access suspended: ${user.banReason}` : "Access suspended",
+      });
+    }
+
+    const plainKey = await this.tgStore.getDecryptedKey(user.tgUserId, resolveKeyEncryptionSecret(this.env));
+    if (!plainKey) {
+      return jsonReply(500, {
+        code: 500,
+        msg: "Stored API key cannot be decrypted; send /revoke in Telegram to issue a new key",
+      });
+    }
+
+    await this.ensureSourceSamples();
+    const eff = this.effectiveConfig();
+    const tier = this.tgStore.getEffectiveTier(user);
+    const limits = computeStatusLimitsFromConfig("public", tier, eff.limits, eff.publicLimits);
+    const rawBase = String(eff.publicApiBaseUrl || "").trim().replace(/\/+$/, "");
+    const firstHost = String(eff.publicApiHosts || "")
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    const address = /^https?:\/\//i.test(rawBase)
+      ? rawBase
+      : firstHost
+        ? /^https?:\/\//i.test(firstHost)
+          ? firstHost.replace(/\/+$/, "")
+          : `https://${firstHost}`
+        : "https://hm.amdl.dev";
+
+    this.tgStore.touchLastUsed(user.tgUserId, nowMs);
+    this.eventLogs.append(
+      {
+        ts: nowMs,
+        category: "admin",
+        level: "info",
+        action: "tg.connect.redeem",
+        method: "POST",
+        path: "/connect/redeem",
+        status: 200,
+        summary: `AMDL connect ticket redeemed (${formatTgUserLabel(user)}, ${tier})`,
+        detail: {
+          tgUserId: user.tgUserId,
+          userLabel: formatTgUserLabel(user),
+          tier,
+          address,
+        },
+      },
+      nowMs,
+    );
+    this.noteLogsWritten(1);
+
+    return jsonReply(200, {
+      code: 0,
+      msg: "",
+      data: {
+        address,
+        token: plainKey,
+        name: "Hiro Manager Relay",
+        tier,
+        limits,
+      },
     });
   }
 
@@ -1311,6 +1485,23 @@ export class HiroManagerCoordinator {
         ? `s${eff.statusEpoch}:${flightKey}`
         : `e${eff.cacheEpoch}:${flightKey}`;
 
+    const finalizeRelayResult = (base: RelayResult): RelayResult => {
+      let out = isKeyRoute ? renderKeyResultForFormat(base, resolvedKeyFormat) : base;
+      if (routeKind === "status" && out.status === 200) {
+        const statusLimits = computeStatusLimitsFromConfig(
+          accessProfile,
+          authUserTier,
+          eff.limits,
+          eff.publicLimits,
+        );
+        out = {
+          ...out,
+          bodyText: injectStatusLimits(out.bodyText, statusLimits),
+        };
+      }
+      return out;
+    };
+
     const respondDoHit = (hit: { status: number; contentType: string; bodyText: string; keyFormat: string; remainingSec: number }): Response => {
       recordTotalHit();
       const baseRes: RelayResult = {
@@ -1323,7 +1514,7 @@ export class HiroManagerCoordinator {
           ...(hit.keyFormat ? { "x-relay-key-format": hit.keyFormat } : {}),
         },
       };
-      const rendered = isKeyRoute ? renderKeyResultForFormat(baseRes, resolvedKeyFormat) : baseRes;
+      const rendered = finalizeRelayResult(baseRes);
       const finalFmt = rendered.extraHeaders["x-relay-key-format"] || "";
       this.telemetry.recordEvent({
         nowMs: this.now(),
@@ -1359,7 +1550,7 @@ export class HiroManagerCoordinator {
     const respondCoalesced = async (flight: Promise<RelayResult>): Promise<Response> => {
       recordTotalHit();
       const canonical = await flight;
-      const rendered = isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical;
+      const rendered = finalizeRelayResult(canonical);
       const srcHdr = rendered.extraHeaders["x-relay-source"] || "";
       const finalFmt = rendered.extraHeaders["x-relay-key-format"] || "";
       this.telemetry.recordEvent({
@@ -1909,7 +2100,7 @@ export class HiroManagerCoordinator {
       }
       try {
         const canonical = await flight;
-        const rendered = isKeyRoute ? renderKeyResultForFormat(canonical, resolvedKeyFormat) : canonical;
+        const rendered = finalizeRelayResult(canonical);
         const srcHdr = rendered.extraHeaders["x-relay-source"] || "";
         const finalFmt = rendered.extraHeaders["x-relay-key-format"] || "";
         const errMsg = trace.errorMsg || extractEnvelopeErrorMsg(rendered.status, rendered.bodyText);
@@ -3756,6 +3947,7 @@ export class HiroManagerCoordinator {
       if (action === "ban") {
         const updated = this.tgStore.setUserBanned(tgUserId, true, String(body.reason || ""), nowMs);
         if (!updated) return jsonReply(404, { ok: false, msg: "TG user not found" });
+        this.revokeConnectTicketsForUser(tgUserId);
         this.configStore.bumpAuthEpoch();
         summary = `Suspended TG user ${updated.tgUsername ? `@${updated.tgUsername}` : tgUserId}`;
       } else if (action === "unban") {
@@ -3775,6 +3967,7 @@ export class HiroManagerCoordinator {
       } else if (action === "revoke") {
         const rotated = await this.tgStore.revokeKey(tgUserId, resolveKeyEncryptionSecret(this.env), nowMs);
         if (!rotated) return jsonReply(404, { ok: false, msg: "TG user not found" });
+        this.revokeConnectTicketsForUser(tgUserId);
         this.configStore.bumpAuthEpoch();
         summary = `Rotated API key for TG user ${rotated.user.tgUsername ? `@${rotated.user.tgUsername}` : tgUserId}`;
       } else if (action === "delete") {
@@ -3792,6 +3985,7 @@ export class HiroManagerCoordinator {
         }
         const deleted = this.tgStore.deleteUser(tgUserId);
         if (!deleted) return jsonReply(404, { ok: false, msg: "TG user not found" });
+        this.revokeConnectTicketsForUser(tgUserId);
         if (owned.length > 0) this.configStore.bumpStatusEpoch();
         this.configStore.bumpAuthEpoch();
         summary = `Deleted TG user ${tgUserId}${owned.length ? ` and ${owned.length} linked account(s)` : ""}`;

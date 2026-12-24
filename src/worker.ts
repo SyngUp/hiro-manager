@@ -6,6 +6,12 @@ import {
   verifyAdminPassword,
 } from "./admin-auth.ts";
 import { renderAdminHtml } from "./admin-ui.ts";
+import {
+  buildConnectBridgeResponse,
+  computeStatusLimitsFromEdgeMeta,
+  injectStatusLimits,
+  stripStatusLimits,
+} from "./connect-protocol.ts";
 import type { EventLogInput } from "./event-log.ts";
 import { getAmdlFaviconIco, getAmdlFaviconPng } from "./favicon.ts";
 import { HiroManager } from "./manager-do.ts";
@@ -1495,6 +1501,77 @@ export async function handleFetch(
     );
   }
 
+  if (pathname === "/connect/redeem") {
+    if (!isPublicProfile) {
+      return jsonResponse(404, { code: 404, msg: "Not found" });
+    }
+    const connectOrigin = (request.headers.get("origin") || "").trim();
+    const connectCors = { allowAuthorization: false, allowAnyOrigin: true };
+    if (method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: { "cache-control": "no-store", ...corsHeaders(connectOrigin, connectCors) },
+      });
+    }
+    if (method !== "POST") {
+      return jsonResponse(405, { code: 405, msg: "Method not allowed" }, connectOrigin, {}, connectCors);
+    }
+    const redeemQps =
+      edgeMeta?.publicLimits?.invalidKeyQps ?? parseEnvPositiveInt(env.PUBLIC_INVALID_KEY_QPS, 5);
+    const allowed = await checkAndRecordEdgeQps(env, `connect-redeem:${meta.clientKey}`, redeemQps, startedAt);
+    if (!allowed) {
+      return jsonResponse(
+        429,
+        { code: 429, msg: "Too many connect redeem requests; retry shortly" },
+        connectOrigin,
+        { "retry-after": "1", "x-relay-limit-kind": "connect-redeem-qps" },
+        connectCors,
+      );
+    }
+    if (!env.HIRO_MANAGER) {
+      return jsonResponse(503, { code: 503, msg: "HiroManager DO binding missing" }, connectOrigin, {}, connectCors);
+    }
+    const rawBody = await request.text();
+    const stub = getDoStub(env);
+    const doRes = await stub.fetch("https://hiro-manager.internal/connect/redeem", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: rawBody,
+    });
+    const resText = await doRes.text();
+    return new Response(resText, {
+      status: doRes.status,
+      headers: {
+        "content-type": doRes.headers.get("content-type") || "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        ...corsHeaders(connectOrigin, connectCors),
+      },
+    });
+  }
+
+  if (pathname === "/connect" || pathname.startsWith("/connect/")) {
+    if (!isPublicProfile) {
+      return jsonResponse(404, { code: 404, msg: "Not found" });
+    }
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse(405, { code: 405, msg: "Method not allowed" });
+    }
+    let pathTicket = "";
+    if (pathname.startsWith("/connect/")) {
+      const rawSeg = pathname.slice("/connect/".length).split("/")[0] || "";
+      try {
+        pathTicket = decodeURIComponent(rawSeg);
+      } catch {
+        pathTicket = rawSeg;
+      }
+    }
+    const ticket = (pathTicket || url.searchParams.get("ticket") || "").trim();
+    return buildConnectBridgeResponse(request, url, {
+      ticket,
+      tgBotUsername: String(effectiveEnv.TG_BOT_USERNAME || "").trim(),
+    });
+  }
+
   const globalCaches = (globalThis as { caches?: { default?: CacheLike } }).caches;
   const cache: CacheLike | null = deps.cache !== undefined ? deps.cache : (globalCaches?.default ?? null);
 
@@ -1984,7 +2061,13 @@ export async function handleFetch(
         clientKey: quotaSubject,
       });
       recordEdgeQuotaTotalInIsolate(env, quotaSubject, ctx);
-      const bodyText = method === "HEAD" ? null : await cached.text();
+      let bodyText = method === "HEAD" ? null : await cached.text();
+      if (route.kind === "status" && cached.status === 200 && bodyText !== null) {
+        const callerLimits = computeStatusLimitsFromEdgeMeta(accessProfile, authTier, edgeMeta);
+        if (callerLimits) {
+          bodyText = injectStatusLimits(bodyText, callerLimits);
+        }
+      }
       const extraHeaders: Record<string, string> = {};
       if (keyFmt) extraHeaders["x-relay-key-format"] = keyFmt;
       const sourceHdr = cached.headers.get("x-relay-source");
@@ -2054,7 +2137,7 @@ export async function handleFetch(
         contentType: cached.headers.get("content-type"),
         bodyText,
         origin: accessOrigin,
-        browserTTL: route.browserTTL,
+        browserTTL: isPublicProfile && route.kind === "status" ? 0 : route.browserTTL,
         cacheState: "EDGE-HIT",
         extraHeaders,
         corsOpts,
@@ -2255,7 +2338,8 @@ export async function handleFetch(
     };
     if (keyFmt) cacheHeaders["x-relay-key-format"] = keyFmt;
     if (sourceHdr) cacheHeaders["x-relay-source"] = sourceHdr;
-    const cacheable = new Response(bodyText, { status: doResponse.status, headers: cacheHeaders });
+    const cacheBodyText = route.kind === "status" ? stripStatusLimits(bodyText) : bodyText;
+    const cacheable = new Response(cacheBodyText, { status: doResponse.status, headers: cacheHeaders });
     const write = cache.put(cacheRequest, cacheable).catch(() => {});
     if (ctx?.waitUntil) ctx.waitUntil(write);
     else await write;
@@ -2266,7 +2350,12 @@ export async function handleFetch(
     contentType,
     bodyText: method === "HEAD" ? null : bodyText,
     origin: accessOrigin,
-    browserTTL: edgeTTL > 0 ? Math.min(route.browserTTL, edgeTTL) : 0,
+    browserTTL:
+      isPublicProfile && route.kind === "status"
+        ? 0
+        : edgeTTL > 0
+          ? Math.min(route.browserTTL, edgeTTL)
+          : 0,
     cacheState,
     extraHeaders,
     corsOpts,

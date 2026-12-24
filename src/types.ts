@@ -326,6 +326,14 @@ export interface IpBanRecord {
   updatedAt: number;
 }
 
+export interface StatusLimits {
+  maxConcurrency: number;
+  maxRequestsPerSecond?: number;
+  maxRequestsPerMinute?: number;
+  edgeRequestsPerSecond?: number;
+  tier?: "demo" | TgUserTier;
+}
+
 export interface EdgeMeta {
   cacheEpoch: number;
   statusEpoch?: number;
@@ -339,10 +347,17 @@ export interface EdgeMeta {
   publicOutput?: OutputCapabilitiesConfig;
   limits?: {
     ipEdgeQps: number;
+    ipOriginQps: number;
+    ipPerMinute: number;
+    ipConcurrency: number;
     ipTotalPerDay: number;
+    globalConcurrency: number;
   };
   publicLimits?: {
     userEdgeQps: number;
+    userOriginQps: number;
+    userPerMinute: number;
+    userConcurrency: number;
     userTotalPerDay: number;
     invalidKeyQps: number;
     sponsorMultiplier: number;
