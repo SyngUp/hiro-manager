@@ -715,23 +715,6 @@ export class EafpPoolTracker {
       return best ? { source: best, reason: strategy === "failover" ? "failover" : "swrr" } : null;
     };
 
-    if (!opts.region) {
-      const eligible = ordered.filter((s) => !isResourceDenied(s));
-      const pool = eligible.length > 0 ? eligible : ordered;
-      const chosen = rankPool(pool, opts.strategy, eligible.length > 0);
-      return chosen
-        ? { source: chosen.source, isPeer: false, reason: eligible.length > 0 ? chosen.reason : "fallback" }
-        : null;
-    }
-
-    const primaryExact = ordered.filter((s) => s.regions.includes(opts.region));
-    const wildcardRelays = ordered.filter((s) => s.kind === "relay" && s.regions.length === 0);
-    const primarySet = new Set<string>([...primaryExact, ...wildcardRelays].map((s) => s.id));
-    const peers = ordered.filter((s) => !primarySet.has(s.id));
-
-    const primaryAll = [...primaryExact, ...wildcardRelays];
-    const isPeerId = (id: string): boolean => !primarySet.has(id);
-
     // Lyrics without explicit language depend on storefront default language; keep primary region first.
     const allowCrossRegionEafp =
       opts.strategy === "round-robin" &&
@@ -744,60 +727,137 @@ export class EafpPoolTracker {
         opts.routeKind === "classic" ||
         (opts.routeKind === "lyrics" && Boolean(opts.hasExplicitLanguage)));
 
-    if (!allowCrossRegionEafp) {
-      // Failover mode (or language-sensitive lyrics): strict region priority (exact -> wildcard -> peers),
-      // while still preferring healthy & non-denied sources within each tier.
-      for (const bucket of [primaryExact, wildcardRelays, peers]) {
-        if (bucket.length === 0) continue;
-        const fresh = bucket.filter((s) => !isResourceDenied(s));
-        const pool = fresh.length > 0 ? fresh : bucket;
-        const chosen = rankPool(pool, opts.strategy, fresh.length > 0);
+    const pickWithinPool = (
+      poolOrdered: UnifiedSource[],
+      fallbackTag?: string,
+    ): CandidatePick | null => {
+      if (poolOrdered.length === 0) return null;
+      const withTag = (reason: string) => (fallbackTag ? fallbackTag : reason);
+
+      if (!opts.region) {
+        const eligible = poolOrdered.filter((s) => !isResourceDenied(s));
+        const pool = eligible.length > 0 ? eligible : poolOrdered;
+        const chosen = rankPool(pool, opts.strategy, eligible.length > 0);
+        return chosen
+          ? {
+              source: chosen.source,
+              isPeer: false,
+              reason: withTag(eligible.length > 0 ? chosen.reason : "fallback"),
+            }
+          : null;
+      }
+
+      const primaryExact = poolOrdered.filter((s) => s.regions.includes(opts.region));
+      const wildcardRelays = poolOrdered.filter((s) => s.kind === "relay" && s.regions.length === 0);
+      const primarySet = new Set<string>([...primaryExact, ...wildcardRelays].map((s) => s.id));
+      const peers = poolOrdered.filter((s) => !primarySet.has(s.id));
+
+      const primaryAll = [...primaryExact, ...wildcardRelays];
+      const isPeerId = (id: string): boolean => !primarySet.has(id);
+
+      if (!allowCrossRegionEafp) {
+        // Failover mode (or language-sensitive lyrics): strict region priority (exact -> wildcard -> peers),
+        // while still preferring healthy & non-denied sources within each tier.
+        for (const bucket of [primaryExact, wildcardRelays, peers]) {
+          if (bucket.length === 0) continue;
+          const fresh = bucket.filter((s) => !isResourceDenied(s));
+          const pool = fresh.length > 0 ? fresh : bucket;
+          const chosen = rankPool(pool, opts.strategy, fresh.length > 0);
+          if (chosen) {
+            return {
+              source: chosen.source,
+              isPeer: isPeerId(chosen.source.id),
+              reason: withTag(fresh.length > 0 ? chosen.reason : "fallback"),
+            };
+          }
+        }
+        return null;
+      }
+
+      // EAFP Load Balancing with target region:
+      // 1. After a peer regional 404 on this request, jump directly to untried primary-region sources first.
+      if (opts.preferPrimary && primaryAll.length > 0) {
+        const freshPrimary = primaryAll.filter((s) => !isResourceDenied(s));
+        const pool = freshPrimary.length > 0 ? freshPrimary : primaryAll;
+        const chosen = rankPool(pool, "round-robin", freshPrimary.length > 0);
+        if (chosen) return { source: chosen.source, isPeer: false, reason: withTag("primary-jump") };
+      }
+
+      // 2. Normal EAFP: balance equally across non-denied primary sources AND non-denied, non-suspended peers
+      //    without upfront permission checks.
+      const eafpEligible = poolOrdered.filter((s) => {
+        if (isResourceDenied(s)) return false;
+        if (isPeerId(s.id) && isPeerBlindSuspended(s, opts.region)) return false;
+        return true;
+      });
+
+      if (eafpEligible.length > 0) {
+        const chosen = rankPool(eafpEligible, "round-robin", true);
         if (chosen) {
           return {
             source: chosen.source,
             isPeer: isPeerId(chosen.source.id),
-            reason: fresh.length > 0 ? chosen.reason : "fallback",
+            reason: withTag(chosen.reason),
           };
         }
       }
-      return null;
+
+      // 3. Fallback if all peers were blind-suspended or resource-denied: try remaining primary first, then any remaining.
+      if (primaryAll.length > 0) {
+        const chosen = this.rankBest(primaryAll, "round-robin", opts.now);
+        if (chosen) return { source: chosen, isPeer: false, reason: withTag("primary-fallback") };
+      }
+      const fallback = this.rankBest(poolOrdered, "round-robin", opts.now);
+      return fallback
+        ? { source: fallback, isPeer: isPeerId(fallback.id), reason: withTag("fallback") }
+        : null;
+    };
+
+    const nativeOrdered = ordered.filter((s) => s.kind === "native");
+    const relayOrdered = ordered.filter((s) => s.kind === "relay");
+
+    // Homogeneous pool (all native or all relay): run standard EAFP / failover selection directly.
+    if (nativeOrdered.length === 0 || relayOrdered.length === 0) {
+      return pickWithinPool(ordered);
     }
 
-    // EAFP Load Balancing with target region:
-    // 1. After a peer regional 404 on this request, jump directly to untried primary-region sources first.
-    if (opts.preferPrimary && primaryAll.length > 0) {
-      const freshPrimary = primaryAll.filter((s) => !isResourceDenied(s));
-      const pool = freshPrimary.length > 0 ? freshPrimary : primaryAll;
-      const chosen = rankPool(pool, "round-robin", freshPrimary.length > 0);
-      if (chosen) return { source: chosen.source, isPeer: false, reason: "primary-jump" };
-    }
+    // Hybrid pool: all native accounts share primary traffic evenly via EAFP,
+    // while remote relay bridges serve strictly as fallback when native accounts
+    // cannot serve the request (tried, cooling down, resource-denied, or missing required region).
+    const hasHealthyFresh = (pool: UnifiedSource[]): boolean =>
+      pool.some((s) => {
+        if (this.isCoolingDown(s.id, opts.now) || isResourceDenied(s)) return false;
+        if (opts.region && allowCrossRegionEafp && !opts.preferPrimary) {
+          const isPrimary = s.regions.includes(opts.region) || (s.kind === "relay" && s.regions.length === 0);
+          if (!isPrimary && isPeerBlindSuspended(s, opts.region)) return false;
+        }
+        return true;
+      });
 
-    // 2. Normal EAFP: balance equally across non-denied primary sources AND non-denied, non-suspended peers
-    //    without upfront permission checks.
-    const eafpEligible = ordered.filter((s) => {
-      if (isResourceDenied(s)) return false;
-      if (isPeerId(s.id) && isPeerBlindSuspended(s, opts.region)) return false;
-      return true;
-    });
-
-    if (eafpEligible.length > 0) {
-      const chosen = rankPool(eafpEligible, "round-robin", true);
-      if (chosen) {
-        return {
-          source: chosen.source,
-          isPeer: isPeerId(chosen.source.id),
-          reason: chosen.reason,
-        };
+    if (opts.region) {
+      const nativeExact = nativeOrdered.filter((s) => s.regions.includes(opts.region));
+      const relayPrimary = relayOrdered.filter(
+        (s) => s.regions.includes(opts.region) || s.regions.length === 0,
+      );
+      // When strict region priority is active (failover / language-sensitive lyrics) or after a peer 404 jump,
+      // if no healthy native account matches the target region, let a matching healthy relay bridge step in.
+      if ((!allowCrossRegionEafp || opts.preferPrimary) && !hasHealthyFresh(nativeExact) && hasHealthyFresh(relayPrimary)) {
+        const relayPick = pickWithinPool(relayPrimary, "relay-fallback");
+        if (relayPick) return relayPick;
       }
     }
 
-    // 3. Fallback if all peers were blind-suspended or resource-denied: try remaining primary first, then any remaining.
-    if (primaryAll.length > 0) {
-      const chosen = this.rankBest(primaryAll, "round-robin", opts.now);
-      if (chosen) return { source: chosen, isPeer: false, reason: "primary-fallback" };
+    if (hasHealthyFresh(nativeOrdered)) {
+      return pickWithinPool(nativeOrdered);
     }
-    const fallback = this.rankBest(ordered, "round-robin", opts.now);
-    return fallback ? { source: fallback, isPeer: isPeerId(fallback.id), reason: "fallback" } : null;
+
+    if (hasHealthyFresh(relayOrdered)) {
+      return pickWithinPool(relayOrdered, "relay-fallback");
+    }
+
+    // All remaining native and relay sources are cooling down or resource-denied:
+    // keep native-first preference, then fall back to relay bridges.
+    return pickWithinPool(nativeOrdered) ?? pickWithinPool(relayOrdered, "relay-fallback");
   }
 
   private rankBest(candidates: UnifiedSource[], strategy: RoutingStrategy, now: number): UnifiedSource | null {

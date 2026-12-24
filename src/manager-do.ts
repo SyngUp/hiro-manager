@@ -1186,6 +1186,7 @@ export class HiroManagerCoordinator {
           clientKey,
           region,
           keyFormat: resolvedKeyFormat,
+          accessProfile,
         });
         logRelay({
           level: "warn",
@@ -1414,6 +1415,7 @@ export class HiroManagerCoordinator {
           clientKey,
           region,
           keyFormat: resolvedKeyFormat,
+          accessProfile,
         });
         logRelay({
           level: "warn",
@@ -1450,6 +1452,7 @@ export class HiroManagerCoordinator {
           clientKey: accessProfile === "public" && authUserId ? `tg:${authUserId}` : clientKey,
           region,
           keyFormat: resolvedKeyFormat,
+          accessProfile,
         });
         logRelay({
           level: "warn",
@@ -1635,6 +1638,7 @@ export class HiroManagerCoordinator {
               clientKey,
               region,
               keyFormat: resolvedKeyFormat,
+              accessProfile,
             });
             logRelay({
               level: "warn",
@@ -1664,6 +1668,7 @@ export class HiroManagerCoordinator {
               clientKey,
               region,
               keyFormat: resolvedKeyFormat,
+              accessProfile,
             });
             logRelay({
               level: "warn",
@@ -1699,6 +1704,7 @@ export class HiroManagerCoordinator {
               clientKey,
               region,
               keyFormat: resolvedKeyFormat,
+              accessProfile,
             });
             logRelay({
               level: "warn",
@@ -1740,6 +1746,7 @@ export class HiroManagerCoordinator {
               clientKey,
               region,
               keyFormat: resolvedKeyFormat,
+              accessProfile,
             });
             logRelay({
               level: "warn",
@@ -1919,6 +1926,7 @@ export class HiroManagerCoordinator {
       const affinityKey = extractAffinityKey(routeKind, upstreamPath, adamId);
 
       const tried = new Set<string>();
+      let triedRelay = false;
       let preferPrimary = false;
       let catalogProbed = false;
       let allowedRegions: ReadonlySet<string> | null = null;
@@ -1932,12 +1940,21 @@ export class HiroManagerCoordinator {
       let waitedForPlaybackSlot = false;
 
       for (;;) {
-        if (attempts >= this.maxRetryAttempts) break;
+        const allowRelayFallbackAttempt =
+          attempts === this.maxRetryAttempts &&
+          !triedRelay &&
+          !nativeOnly &&
+          !targetInstance &&
+          allSources.some((s) => s.enabled && s.kind === "relay" && !tried.has(s.id));
+        if (attempts >= this.maxRetryAttempts && !allowRelayFallbackAttempt) break;
         const loopNow = this.now();
         if (attempts > 0 && loopNow >= retryDeadline) break;
 
         let waitedPlaybackMs = 0;
-        let pick = this.eafp.pickNextCandidate(allSources, {
+        const pickSources = allowRelayFallbackAttempt
+          ? allSources.filter((s) => s.kind === "relay")
+          : allSources;
+        let pick = this.eafp.pickNextCandidate(pickSources, {
           strategy: eff.routingStrategy,
           routeKind,
           resourceKey,
@@ -1953,7 +1970,7 @@ export class HiroManagerCoordinator {
         });
         if (!pick && !waitedForPlaybackSlot && this.playbackSlotWaitMs > 0) {
           const busyIds = this.eafp.playbackBusySourceIds(
-            allSources,
+            pickSources,
             tried,
             loopNow,
             routeKind,
@@ -1966,7 +1983,7 @@ export class HiroManagerCoordinator {
             const waitStart = this.now();
             if (waitMs > 0 && (await this.eafp.waitForPlaybackSlot(busyIds, waitMs))) {
               waitedPlaybackMs = Math.max(0, this.now() - waitStart);
-              pick = this.eafp.pickNextCandidate(allSources, {
+              pick = this.eafp.pickNextCandidate(pickSources, {
                 strategy: eff.routingStrategy,
                 routeKind,
                 resourceKey,
@@ -1986,6 +2003,7 @@ export class HiroManagerCoordinator {
         if (!pick) break;
 
         const { source, isPeer, reason: pickReason } = pick;
+        if (source.kind === "relay") triedRelay = true;
         tried.add(source.id);
         attempts++;
 

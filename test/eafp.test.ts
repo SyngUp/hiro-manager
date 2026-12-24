@@ -1029,3 +1029,148 @@ test("per-source weights drive smooth weighted round-robin, weighted load balanc
   assert.equal(reloadedSources.find((s) => s.id === b.id)?.weight, 1);
   assert.equal(reloadedSources.find((s) => s.id === c.id)?.weight, 2);
 });
+
+test("hybrid pool balances evenly across native accounts via EAFP and uses remote relay bridges strictly as fallback", async () => {
+  let now = 30_000_000;
+  const nativeHits: string[] = [];
+  const relayHits: string[] = [];
+  let failAllNativeMode: "none" | "404" | "502" = "none";
+
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100" },
+    {
+      sql: makeDoSqlAdapter(),
+      now: () => now,
+      nativeEngine: {
+        async listAccounts() {
+          return [
+            { id: "nat-1", username: "a1@example.com", region: "us", dsid: "1", storefront: "143441-1,29", isDefault: true, hasAmpToken: true, guid: "G1", subscription: null },
+            { id: "nat-2", username: "a2@example.com", region: "us", dsid: "2", storefront: "143441-1,29", isDefault: false, hasAmpToken: true, guid: "G2", subscription: null },
+            { id: "nat-3", username: "a3@example.com", region: "jp", dsid: "3", storefront: "143462-9,29", isDefault: false, hasAmpToken: true, guid: "G3", subscription: null },
+          ];
+        },
+        async loginAccount() { return { ok: false, status: 400 }; },
+        async importAccount() { return { ok: false, status: 400 }; },
+        async exportAccount() { return { device: {} as never, session: {} as never }; },
+        async setDefaultAccount() { return []; },
+        async removeAccount() { return []; },
+        async checkAccount() { return { valid: true, subscription: null }; },
+        async listDeviceSlots() { return { slots: [] } as never; },
+        async removeDeviceSlot() { return { slots: [] } as never; },
+        async executeWrapperRequest(_routeKind, upstreamPath, selector) {
+          const id = selector || "unknown";
+          nativeHits.push(id);
+          if (failAllNativeMode === "404") {
+            return {
+              status: 404,
+              contentType: "application/json; charset=utf-8",
+              bodyText: JSON.stringify({ code: 404, msg: "not available in native" }),
+              keyFormat: "",
+            };
+          }
+          if (failAllNativeMode === "502") {
+            return {
+              status: 502,
+              contentType: "application/json; charset=utf-8",
+              bodyText: JSON.stringify({ code: 502, msg: "native upstream error" }),
+              keyFormat: "",
+            };
+          }
+          const adamId = new URL(`https://x${upstreamPath}`).searchParams.get("adamId") || "1";
+          return {
+            status: 200,
+            contentType: "application/json; charset=utf-8",
+            bodyText: JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId, m3u8: `https://${id}/${adamId}.m3u8` } }),
+            keyFormat: "",
+          };
+        },
+      },
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        if (u.hostname === "fallback.example") {
+          relayHits.push(u.searchParams.get("adamId") || "1");
+          return new Response(
+            JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId: u.searchParams.get("adamId") || "1", m3u8: "https://fallback.example/ok.m3u8" } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ errors: [{ status: "404" }] }), { status: 404 });
+      },
+    },
+  );
+  const relay = coordinator.relaySources.upsert({ name: "Remote Fallback", url: "https://fallback.example", regions: ["us", "jp"] });
+  coordinator.configStore.save({ defaultSourceId: "nat-1", routingStrategy: "round-robin" });
+  const env = makeEnv(coordinator);
+
+  // 1. Normal traffic: 9 distinct tracks balance evenly 3:3:3 across the 3 native accounts; remote bridge receives ZERO hits!
+  for (let i = 1; i <= 9; i++) {
+    const res = await handleFetch(
+      new Request(`https://hiro.example/m3u8?adamId=${9100 + i}`, { headers: PUBLIC_HEADERS }),
+      env,
+      null,
+      { cache: null },
+    );
+    assert.equal(res.status, 200);
+  }
+  assert.equal(nativeHits.filter((id) => id === "nat-1").length, 3);
+  assert.equal(nativeHits.filter((id) => id === "nat-2").length, 3);
+  assert.equal(nativeHits.filter((id) => id === "nat-3").length, 3);
+  assert.equal(relayHits.length, 0);
+
+  // 2. When all 3 native accounts fail with 502, EAFP grants the 4th fallback attempt to the remote bridge!
+  nativeHits.length = 0;
+  relayHits.length = 0;
+  failAllNativeMode = "502";
+  const rescued = await handleFetch(
+    new Request("https://hiro.example/m3u8?adamId=9201", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(rescued.status, 200);
+  assert.equal(rescued.headers.get("x-relay-failover"), "1");
+  assert.equal(rescued.headers.get("x-relay-attempts"), "4");
+  assert.equal(nativeHits.length, 3);
+  assert.deepEqual(relayHits, ["9201"]);
+
+  // 3. While all 3 native accounts are cooling down, follow-up requests go directly to the healthy remote fallback without wasting retries on cooling natives.
+  nativeHits.length = 0;
+  relayHits.length = 0;
+  const duringCooldown = await handleFetch(
+    new Request("https://hiro.example/m3u8?adamId=9202", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(duringCooldown.status, 200);
+  assert.equal(nativeHits.length, 0);
+  assert.deepEqual(relayHits, ["9202"]);
+
+  // 4. Once native cooldown expires and native accounts recover, traffic immediately returns to even native EAFP distribution (0 relay hits)!
+  now += 20_000;
+  failAllNativeMode = "none";
+  nativeHits.length = 0;
+  relayHits.length = 0;
+  for (let i = 1; i <= 3; i++) {
+    const res = await handleFetch(
+      new Request(`https://hiro.example/m3u8?adamId=${9300 + i}`, { headers: PUBLIC_HEADERS }),
+      env,
+      null,
+      { cache: null },
+    );
+    assert.equal(res.status, 200);
+  }
+  assert.equal(nativeHits.length, 3);
+  assert.equal(relayHits.length, 0);
+
+  // 5. Explicit ?instance=<relayId> still allows pinning directly to the remote bridge (e.g. Inspector diagnostics).
+  relayHits.length = 0;
+  const pinned = await handleFetch(
+    new Request(`https://hiro.example/m3u8?adamId=9401&instance=${relay.id}`, { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(pinned.status, 200);
+  assert.deepEqual(relayHits, ["9401"]);
+});
