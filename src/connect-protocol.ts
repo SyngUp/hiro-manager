@@ -288,7 +288,7 @@ export function buildConnectBridgeResponse(
       <a class="btn btn-secondary" href="${escapeHtml(downloadUrl)}" target="_blank" rel="noopener noreferrer">Download AMDL</a>
     </div>
     <p class="note">
-      This one-time connect link expires in 5 minutes and is only redeemed after you confirm inside AMDL.${
+      Requires AMDL Desktop 2.7.3+. This one-time connect link expires in 5 minutes and is only redeemed after you confirm inside AMDL.${
         botUrl
           ? ` Need a fresh link or manual key? Return to <a href="${escapeHtml(botUrl)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(botUser)}</a> and send <code>/mykey</code>.`
           : ""

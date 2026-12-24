@@ -332,6 +332,7 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
   await sendBotCmd("/newkey", 1);
   const newKeyMsg = h.tgCalls.find((c) => c.method === "sendMessage");
   assert.ok(newKeyMsg);
+  assert.ok(String(newKeyMsg.body.text || "").includes("2.7.3+"));
   const keyboard = (
     newKeyMsg.body.reply_markup as { inline_keyboard?: Array<Array<{ text: string; url: string }>> }
   )?.inline_keyboard;
@@ -370,6 +371,7 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
     assert.equal(bridgeRes.headers.get("referrer-policy"), "no-referrer");
     assert.equal(bridgeRes.headers.get("x-robots-tag"), "noindex, nofollow");
     const html = await bridgeRes.text();
+    assert.ok(html.includes("2.7.3+"), "bridge HTML must mention AMDL Desktop 2.7.3+");
     const expectedDeepLink = `amdl://wrapper/connect?server=${encodeURIComponent("https://hm.amdl.dev")}&amp;ticket=${encodeURIComponent(ticket)}`;
     assert.ok(html.includes(expectedDeepLink), "bridge HTML must include escaped amdl:// deep link");
   }

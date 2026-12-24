@@ -604,7 +604,9 @@ export class TgBotController {
         "",
         ...credLines,
         "",
-        ...(connectBtn ? ["Tap <b>Open in AMDL</b> below to connect automatically (expires in 5 min)."] : []),
+        ...(connectBtn
+          ? ["Tap <b>Open in AMDL</b> below to connect automatically (requires AMDL Desktop 2.7.3+, expires in 5 min)."]
+          : []),
         "Send /quota to view your limits.",
       ].join("\n"),
       connectBtn ? { replyMarkup: connectBtn.replyMarkup } : undefined,
@@ -649,7 +651,7 @@ export class TgBotController {
         "",
         ...this.formatKeyCredentialsLines(plain, host),
         ...(connectBtn
-          ? ["", "Tap <b>Open in AMDL</b> below to connect automatically (expires in 5 min)."]
+          ? ["", "Tap <b>Open in AMDL</b> below to connect automatically (requires AMDL Desktop 2.7.3+, expires in 5 min)."]
           : []),
       ].join("\n"),
       connectBtn ? { replyMarkup: connectBtn.replyMarkup } : undefined,
@@ -701,7 +703,7 @@ export class TgBotController {
         "",
         ...this.formatKeyCredentialsLines(revoked.apiKey, host),
         ...(connectBtn
-          ? ["", "Tap <b>Open in AMDL</b> below to connect automatically (expires in 5 min)."]
+          ? ["", "Tap <b>Open in AMDL</b> below to connect automatically (requires AMDL Desktop 2.7.3+, expires in 5 min)."]
           : []),
       ].join("\n"),
       connectBtn ? { replyMarkup: connectBtn.replyMarkup } : undefined,
