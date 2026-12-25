@@ -60,7 +60,6 @@ const EDGE_LOG_MAX_BUFFER = 200;
 const EDGE_QPS_MAX_BUCKETS = 10_000;
 
 const edgeMetaByBinding = new WeakMap<DurableObjectNamespaceLike, { value: EdgeMeta; expiresAt: number }>();
-const edgeMetaFlightByBinding = new WeakMap<DurableObjectNamespaceLike, Promise<EdgeMeta | null>>();
 const edgeMetaGenByBinding = new WeakMap<DurableObjectNamespaceLike, number>();
 const apiKeyAuthByBinding = new WeakMap<
   DurableObjectNamespaceLike,
@@ -129,7 +128,7 @@ const edgeHitsByBinding = new WeakMap<
 >();
 const edgeLogsByBinding = new WeakMap<
   DurableObjectNamespaceLike,
-  { items: EventLogInput[]; lastFlushAt: number; inflight: Promise<void> | null }
+  { items: EventLogInput[]; lastFlushAt: number }
 >();
 
 interface EdgeRequestMeta {
@@ -188,7 +187,7 @@ function recordEdgeLogInIsolate(
   if (!ns) return;
   let buf = edgeLogsByBinding.get(ns);
   if (!buf) {
-    buf = { items: [], lastFlushAt: Date.now(), inflight: null };
+    buf = { items: [], lastFlushAt: Date.now() };
     edgeLogsByBinding.set(ns, buf);
   }
   buf.items.push({ ts: Date.now(), ...entry });
@@ -207,32 +206,22 @@ async function flushEdgeLogsToDo(env: WorkerEnv): Promise<void> {
   const ns = env.HIRO_MANAGER;
   if (!ns) return;
   const buf = edgeLogsByBinding.get(ns);
-  if (!buf) return;
-  if (buf.inflight) {
-    await buf.inflight;
-  }
-  if (buf.items.length === 0) return;
+  if (!buf || buf.items.length === 0) return;
 
   const items = buf.items.splice(0, buf.items.length);
   buf.lastFlushAt = Date.now();
   if (items.length === 0) return;
 
-  const p = (async () => {
-    try {
-      const stub = getDoStub(env);
-      await stub.fetch("https://hiro-manager.internal/logs/edge", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ items }),
-      });
-    } catch {
-      // Log flush is best-effort.
-    }
-  })().finally(() => {
-    if (buf.inflight === p) buf.inflight = null;
-  });
-  buf.inflight = p;
-  await p;
+  try {
+    const stub = getDoStub(env);
+    await stub.fetch("https://hiro-manager.internal/logs/edge", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items }),
+    });
+  } catch {
+    // Log flush is best-effort.
+  }
 }
 
 function normalizeMountPrefix(raw?: string): string {
@@ -419,7 +408,6 @@ function invalidateEdgeMeta(env: WorkerEnv): void {
     const ns = env.HIRO_MANAGER;
     edgeMetaGenByBinding.set(ns, (edgeMetaGenByBinding.get(ns) ?? 0) + 1);
     edgeMetaByBinding.delete(ns);
-    edgeMetaFlightByBinding.delete(ns);
     apiKeyAuthByBinding.delete(ns);
     localDailyMissBlockedByBinding.delete(ns);
     localDailyTotalBlockedByBinding.delete(ns);
@@ -955,46 +943,35 @@ async function loadEdgeMeta(env: WorkerEnv, nowMs = Date.now()): Promise<EdgeMet
   const cached = edgeMetaByBinding.get(ns);
   if (cached && cached.expiresAt > nowMs) return cached.value;
 
-  const inflight = edgeMetaFlightByBinding.get(ns);
-  if (inflight) return inflight;
-
+  // Never share an in-flight DO fetch Promise across Worker requests:
+  // Cloudflare's handle_cross_request_promise_resolution rejects awaiting a
+  // Promise whose originating request has already ended.
   const startGen = edgeMetaGenByBinding.get(ns) ?? 0;
-  const run = async (): Promise<EdgeMeta | null> => {
-    try {
-      const stub = getDoStub(env);
-      const res = await stub.fetch("https://hiro-manager.internal/meta", { method: "GET" });
-      if (res.ok) {
-        const data = (await res.json()) as EdgeMeta;
-        if (data && typeof data === "object" && typeof data.cacheEpoch === "number") {
-          // Guard against stale in-flight /meta responses overwriting a newer invalidation.
-          if ((edgeMetaGenByBinding.get(ns) ?? 0) === startGen) {
-            edgeMetaByBinding.set(ns, {
-              value: data,
-              expiresAt: Date.now() + EDGE_META_TTL_MS,
-            });
-            // Sync isolate-local daily block caches with authoritative /meta snapshot so
-            // admin quota increases or sponsor upgrades take effect within one /meta TTL.
-            localDailyMissBlockedByBinding.delete(ns);
-            localDailyTotalBlockedByBinding.delete(ns);
-            localBannedClientsByBinding.delete(ns);
-          }
-          return data;
+  try {
+    const stub = getDoStub(env);
+    const res = await stub.fetch("https://hiro-manager.internal/meta", { method: "GET" });
+    if (res.ok) {
+      const data = (await res.json()) as EdgeMeta;
+      if (data && typeof data === "object" && typeof data.cacheEpoch === "number") {
+        // Guard against stale in-flight /meta responses overwriting a newer invalidation.
+        if ((edgeMetaGenByBinding.get(ns) ?? 0) === startGen) {
+          edgeMetaByBinding.set(ns, {
+            value: data,
+            expiresAt: Date.now() + EDGE_META_TTL_MS,
+          });
+          // Sync isolate-local daily block caches with authoritative /meta snapshot so
+          // admin quota increases or sponsor upgrades take effect within one /meta TTL.
+          localDailyMissBlockedByBinding.delete(ns);
+          localDailyTotalBlockedByBinding.delete(ns);
+          localBannedClientsByBinding.delete(ns);
         }
+        return data;
       }
-    } catch {
-      // Fallback to static env when DO binding does not implement /meta.
     }
-    return null;
-  };
-
-  const flight = run().finally(() => {
-    if (edgeMetaFlightByBinding.get(ns) === flight) {
-      edgeMetaFlightByBinding.delete(ns);
-    }
-  });
-
-  edgeMetaFlightByBinding.set(ns, flight);
-  return flight;
+  } catch {
+    // Fallback to static env when DO binding does not implement /meta.
+  }
+  return null;
 }
 
 function scopedL1CacheKey(

@@ -473,3 +473,89 @@ test("single-flight coalescing and per-IP rate limits protect origin misses", as
   assert.equal(r3.status, 429);
   assert.ok(Number(r3.headers.get("retry-after")) >= 1);
 });
+
+test("lyrics route accepts underscore locale tags and normalizes to BCP-47 hyphen form", () => {
+  const underscore = parseWrapperRoute(
+    new URL("https://demo.amdl.dev/lyrics?adamId=1725226210&language=zh-Hans_CN&script=zh_Hans&syllable=1"),
+  );
+  assert.equal(underscore.ok, true);
+  if (!underscore.ok) return;
+  assert.equal(underscore.upstreamPath, "/lyrics?adamId=1725226210&language=zh-Hans-CN&script=zh-Hans&syllable=true");
+
+  const hyphen = parseWrapperRoute(
+    new URL("https://demo.amdl.dev/lyrics?adamId=1725226210&language=zh-Hans-CN&script=zh-Hans&syllable=true"),
+  );
+  assert.equal(hyphen.ok, true);
+  if (!hyphen.ok) return;
+  assert.equal(underscore.cacheKey, hyphen.cacheKey);
+
+  const badLead = parseWrapperRoute(new URL("https://demo.amdl.dev/lyrics?adamId=1725226210&language=-zh"));
+  assert.equal(badLead.ok, false);
+  if (!badLead.ok) assert.equal(badLead.status, 400);
+
+  const badChar = parseWrapperRoute(new URL("https://demo.amdl.dev/lyrics?adamId=1725226210&language=zh;CN"));
+  assert.equal(badChar.ok, false);
+  if (!badChar.ok) assert.equal(badChar.status, 400);
+});
+
+test("concurrent cold-cache worker requests fetch DO /meta independently without cross-request promise sharing", async () => {
+  let metaFetches = 0;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((r) => {
+    releaseFirst = r;
+  });
+  const fakeNs = {
+    idFromName: () => "do-id",
+    get: () => ({
+      fetch: async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith("/meta")) {
+          const idx = ++metaFetches;
+          if (idx === 1) await firstGate;
+          return new Response(
+            JSON.stringify({
+              cacheEpoch: 1,
+              statusEpoch: 1,
+              authEpoch: 1,
+              allowedOrigins: "https://demo.amdl.dev",
+              enforceOrigin: true,
+              output: { aes128cbc: true, x86: true },
+              publicOutput: { aes128cbc: true, x86: true },
+              limits: {
+                ipEdgeQps: 20,
+                ipOriginQps: 10,
+                ipPerMinute: 120,
+                ipPerDay: 2000,
+                ipTotalPerDay: 10000,
+                ipConcurrency: 6,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ code: 0, msg: "SUCCESS", data: { ready: true, status: true } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    }),
+  };
+  const env: WorkerEnv = {
+    HIRO_MANAGER: fakeNs,
+    ALLOWED_ORIGINS: "https://demo.amdl.dev",
+    ENFORCE_ORIGIN: "true",
+  };
+  const hdrs = { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin" };
+
+  // Start request 1 (blocks on /meta fetch #1) and request 2 (must perform its own /meta fetch #2
+  // instead of awaiting request 1's Promise, so request 2 finishes even while request 1 is still pending).
+  const p1 = handleFetch(new Request("https://demo.amdl.dev/status", { headers: hdrs }), env, null, { cache: null });
+  await new Promise((r) => setTimeout(r, 5));
+  const r2 = await handleFetch(new Request("https://demo.amdl.dev/status", { headers: hdrs }), env, null, { cache: null });
+  assert.equal(r2.status, 200);
+  assert.equal(metaFetches, 2);
+
+  releaseFirst();
+  const r1 = await p1;
+  assert.equal(r1.status, 200);
+});

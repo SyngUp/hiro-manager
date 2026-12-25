@@ -10,7 +10,7 @@ export const MAX_MV_KEY_URI_LEN = 512;
 
 const ALLOWED_FETCH_SITES = new Set(["same-origin", "same-site"]);
 const ADAM_ID_RE = /^[0-9]{1,20}$/;
-const LANG_TAG_RE = /^[0-9A-Za-z-]{1,35}$/;
+const LANG_TAG_RE = /^[0-9A-Za-z][0-9A-Za-z_-]{0,34}$/;
 const REGION_RE = /^[a-z]{2,3}$/;
 const INSTANCE_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/=_-]+$/;
@@ -623,10 +623,12 @@ export function parseWrapperRoute(
     if (syllableRaw && !["true", "false", "1", "0"].includes(syllableRaw)) {
       return { ok: false, status: 400, msg: "Invalid syllable flag" };
     }
+    const normLanguage = language ? language.replace(/_/g, "-") : "";
+    const normScript = script ? script.replace(/_/g, "-") : "";
     const params = new URLSearchParams();
     params.set("adamId", adamId);
-    if (language) params.set("language", language);
-    if (script) params.set("script", script);
+    if (normLanguage) params.set("language", normLanguage);
+    if (normScript) params.set("script", normScript);
     if (syllableRaw === "true" || syllableRaw === "1") params.set("syllable", "true");
     else if (syllableRaw === "false" || syllableRaw === "0") params.set("syllable", "0");
     const qs = params.toString();

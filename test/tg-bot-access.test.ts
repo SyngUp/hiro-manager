@@ -967,6 +967,22 @@ test("Edge 4D limits enforce full QPS (including /status), optional Rate Limit b
   assert.equal(inv3.status, 429);
   assert.equal(inv3.headers.get("x-relay-limit-kind"), "invalid-key-qps");
   assert.equal(inv3.headers.get("retry-after"), "1");
+  // Edge invalid-key-qps never calls DO /auth/verify or /relay (only at most 1 throttled /logs/edge per 60s).
+  assert.deepEqual(
+    doFetches.filter((p) => p !== "/logs/edge"),
+    [],
+  );
+
+  doFetches.length = 0;
+  const inv4 = await handleFetch(
+    new Request("https://hm.amdl.dev/status", {
+      headers: { "cf-connecting-ip": "203.0.113.55", authorization: "Bearer hm_fourth_wrong" },
+    }),
+    env,
+    null,
+    { cache },
+  );
+  assert.equal(inv4.status, 429);
   assert.equal(doFetches.length, 0);
 
   // 3. Optional Cloudflare EDGE_RATE_LIMITER binding short-circuits at Edge
