@@ -171,11 +171,30 @@ export function buildAmdlConnectDeepLink(serverOrigin: string, ticket: string): 
   return `amdl://wrapper/connect?server=${encodeURIComponent(cleanServer)}&ticket=${encodeURIComponent(cleanTicket)}`;
 }
 
+export function buildAmdlDirectConnectDeepLink(serverOrigin: string, token: string): string {
+  const cleanServer = String(serverOrigin || "").trim().replace(/\/+$/, "");
+  const cleanToken = String(token || "").trim();
+  return `amdl://wrapper/connect?server=${encodeURIComponent(cleanServer)}&token=${encodeURIComponent(cleanToken)}`;
+}
+
+export function buildDesktopDirectBridgeUrl(serverOrigin: string, token: string): string {
+  const cleanServer = String(serverOrigin || "").trim().replace(/\/+$/, "");
+  const cleanToken = String(token || "").trim();
+  return `${cleanServer}/connect#token=${encodeURIComponent(cleanToken)}`;
+}
+
 export function buildWebDemoConnectUrl(demoOrigin: string, serverOrigin: string, ticket: string): string {
   const cleanDemo = String(demoOrigin || "").trim().replace(/\/+$/, "");
   const cleanServer = String(serverOrigin || "").trim().replace(/\/+$/, "");
   const cleanTicket = String(ticket || "").trim();
   return `${cleanDemo}/#wrapper-connect?server=${encodeURIComponent(cleanServer)}&ticket=${encodeURIComponent(cleanTicket)}`;
+}
+
+export function buildWebDemoDirectConnectUrl(demoOrigin: string, serverOrigin: string, token: string): string {
+  const cleanDemo = String(demoOrigin || "").trim().replace(/\/+$/, "");
+  const cleanServer = String(serverOrigin || "").trim().replace(/\/+$/, "");
+  const cleanToken = String(token || "").trim();
+  return `${cleanDemo}/#wrapper-connect?server=${encodeURIComponent(cleanServer)}&token=${encodeURIComponent(cleanToken)}`;
 }
 
 function escapeHtml(text: string): string {
@@ -198,7 +217,8 @@ export function buildConnectBridgeResponse(
 ): Response {
   const method = request.method.toUpperCase();
   const ticket = String(opts.ticket || "").trim();
-  const validTicket = isValidConnectTicketFormat(ticket);
+  const isHashMode = ticket === "";
+  const validTicket = !isHashMode && isValidConnectTicketFormat(ticket);
   const serverOrigin = url.origin;
   const host = url.host;
   const botUser = String(opts.tgBotUsername || "").trim().replace(/^@+/, "");
@@ -207,7 +227,7 @@ export function buildConnectBridgeResponse(
     String(opts.downloadUrl || "").trim() ||
     "https://github.com/AMDL-Web/apple-music-downloader/releases/latest";
   const deepLink = validTicket ? buildAmdlConnectDeepLink(serverOrigin, ticket) : "";
-  const autoLaunch = validTicket && url.searchParams.get("manual") !== "1";
+  const manualOnly = url.searchParams.get("manual") === "1";
 
   const headers: Record<string, string> = {
     "content-type": "text/html; charset=utf-8",
@@ -218,7 +238,7 @@ export function buildConnectBridgeResponse(
     "x-robots-tag": "noindex, nofollow",
   };
 
-  if (!validTicket) {
+  if (!isHashMode && !validTicket) {
     const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -245,7 +265,7 @@ export function buildConnectBridgeResponse(
 <body>
   <main>
     <div class="brand"><img src="/icon.png" alt="AMDL" width="32" height="32" /><h1>Invalid Connect Link</h1></div>
-    <p>This AMDL connect link is malformed or incomplete. Request a fresh one-time link from Telegram using <code>/mykey</code>.</p>
+    <p>This AMDL connect link is malformed or incomplete. Get a connect link from Telegram using <code>/mykey</code>.</p>
     ${botUrl ? `<a class="btn" href="${escapeHtml(botUrl)}" target="_blank" rel="noopener noreferrer">Open @${escapeHtml(botUser)}</a>` : ""}
   </main>
 </body>
@@ -254,6 +274,58 @@ export function buildConnectBridgeResponse(
   }
 
   const deepLinkJson = JSON.stringify(deepLink);
+  const serverOriginJson = JSON.stringify(serverOrigin);
+  const noteText = isHashMode
+    ? `Requires AMDL Desktop 2.7.3+. Your API key stays in the URL fragment and is never sent to this page's server; AMDL will still ask you to confirm before saving.${
+        botUrl
+          ? ` Need your key or a replacement? Return to <a href="${escapeHtml(botUrl)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(botUser)}</a> and send <code>/mykey</code>.`
+          : ""
+      }`
+    : `Requires AMDL Desktop 2.7.3+. This one-time connect link expires in 5 minutes and is only redeemed after you confirm inside AMDL.${
+        botUrl
+          ? ` Need a fresh link or manual key? Return to <a href="${escapeHtml(botUrl)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(botUser)}</a> and send <code>/mykey</code>.`
+          : ""
+      }`;
+
+  const scriptHtml = isHashMode
+    ? `<script>
+(function(){
+  var server = ${serverOriginJson};
+  var manual = ${manualOnly ? "true" : "false"};
+  var rawHash = (window.location.hash || "").replace(/^#/, "");
+  var paramsStr = rawHash;
+  if (rawHash.indexOf("wrapper-connect?") === 0) paramsStr = rawHash.slice("wrapper-connect?".length);
+  else if (rawHash.indexOf("wrapper/connect?") === 0) paramsStr = rawHash.slice("wrapper/connect?".length);
+  var params = new URLSearchParams(paramsStr);
+  var token = (params.get("token") || params.get("key") || "").trim();
+  var btn = document.getElementById("open-amdl");
+  var desc = document.getElementById("connect-desc");
+  if (!token || /[\\s\\x00-\\x1f]/.test(token)) {
+    if (btn) btn.style.display = "none";
+    if (desc) desc.textContent = "Missing API key in this link. Send /mykey in Telegram to open a valid connect link.";
+    return;
+  }
+  try {
+    if (window.history && typeof window.history.replaceState === "function") {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  } catch (_) {}
+  var target = "amdl://wrapper/connect?server=" + encodeURIComponent(server) + "&token=" + encodeURIComponent(token);
+  if (btn) btn.setAttribute("href", target);
+  if (!manual) {
+    try { window.location.href = target; } catch (_) {}
+  }
+})();
+</script>`
+    : !manualOnly
+      ? `<script>
+(function(){
+  var target = ${deepLinkJson};
+  try { window.location.href = target; } catch (_) {}
+})();
+</script>`
+      : "";
+
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -289,29 +361,14 @@ export function buildConnectBridgeResponse(
       <img src="/icon.png" alt="AMDL" width="34" height="34" />
       <h1>Connect AMDL Desktop</h1>
     </div>
-    <p>Opening AMDL to configure remote wrapper <span class="host">${escapeHtml(host)}</span>. AMDL will ask you to confirm before saving.</p>
+    <p id="connect-desc">Opening AMDL to configure remote wrapper <span class="host">${escapeHtml(host)}</span>. AMDL will ask you to confirm before saving.</p>
     <div class="actions">
-      <a class="btn btn-primary" id="open-amdl" href="${escapeHtml(deepLink)}">Open in AMDL</a>
+      <a class="btn btn-primary" id="open-amdl" href="${escapeHtml(deepLink || "#")}">Open in AMDL</a>
       <a class="btn btn-secondary" href="${escapeHtml(downloadUrl)}" target="_blank" rel="noopener noreferrer">Download AMDL</a>
     </div>
-    <p class="note">
-      Requires AMDL Desktop 2.7.3+. This one-time connect link expires in 5 minutes and is only redeemed after you confirm inside AMDL.${
-        botUrl
-          ? ` Need a fresh link or manual key? Return to <a href="${escapeHtml(botUrl)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(botUser)}</a> and send <code>/mykey</code>.`
-          : ""
-      }
-    </p>
+    <p class="note">${noteText}</p>
   </main>
-  ${
-    autoLaunch
-      ? `<script>
-(function(){
-  var target = ${deepLinkJson};
-  try { window.location.href = target; } catch (_) {}
-})();
-</script>`
-      : ""
-  }
+  ${scriptHtml}
 </body>
 </html>`;
 

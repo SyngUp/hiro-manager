@@ -35,6 +35,18 @@ Allows third-party or static wrappers without a ticket redemption endpoint to re
 
 Because Telegram Bot API forbids custom URL schemes in Inline Keyboard buttons and `<a href>` links, `hiro-manager` exposes a zero-state browser bridge page on its public API host:
 
+#### Reusable Direct-Token Mode (Default for Telegram Bot)
+
+```http
+GET https://<host>/connect#token=<api-key>
+```
+
+- Because `#token=<api-key>` lives in the URL fragment, the API key is **never sent to Cloudflare / Worker logs or `Referer` headers**.
+- The client-side script reads `location.hash`, scrubs the address bar via `history.replaceState`, constructs `amdl://wrapper/connect?server=<origin>&token=<api-key>`, and launches AMDL Desktop.
+- Works indefinitely across devices until the user runs `/revoke`.
+
+#### One-Time Ticket Mode (Also Supported)
+
 ```http
 GET https://<host>/connect/<ticket>
 ```
@@ -107,15 +119,15 @@ Response headers always include `Cache-Control: no-store`. Tickets are stored in
 To let users upgrade a hosted Web Demo (e.g. `https://demo.amdl.dev`, which defaults to the shared rate-limited `/wrapper` backend) to their personal `hm.amdl.dev` API key in one click:
 
 ```text
-https://<demo-origin>/#wrapper-connect?server=<https-url>&ticket=<opaque-ticket>
+https://<demo-origin>/#wrapper-connect?server=<https-url>&token=<bearer-token>
 ```
 
-*(Also accepts direct-mode `&token=<bearer-token>`.)*
+*(Also accepts ticket-mode `&ticket=<opaque-ticket>`.)*
 
 - **Why URL hash (`#wrapper-connect`) instead of query string**:
-  1. Keeps the one-time ticket out of the demo host's HTTP request logs and `Referer` headers.
+  1. Keeps the token/ticket out of the demo host's HTTP request logs and `Referer` headers.
   2. Preserves `location.search === ""` so returning visitors on `demo.amdl.dev` auto-enter straight into the WASM app without re-triggering the welcome wizard (zero changes needed to the `demo.amdl.dev` static host / `demo.js`).
-- **Separate single-use tickets**: Telegram Bot issues two independent single-use tickets per message — one for **Open in AMDL** (`https://hm.amdl.dev/connect/<ticket1>`) and one for **Open in Web Demo** (`https://demo.amdl.dev/#wrapper-connect?server=...&ticket=<ticket2>`) — so clicking one never burns the other.
+- **Reusable Telegram Bot buttons**: Telegram Bot attaches **Open in AMDL** (`https://hm.amdl.dev/connect#token=<key>`) and **Open in Web Demo** (`https://demo.amdl.dev/#wrapper-connect?server=...&token=<key>`) side-by-side; both remain valid across devices until `/revoke`.
 - **Browser WASM client behavior**:
   - On `js/wasm` startup (and `hashchange`), inspect `window.location.hash` for `#wrapper-connect?...`.
   - Immediately clear the fragment with `window.history.replaceState(null, "", location.pathname + location.search)` so refreshes do not replay it.

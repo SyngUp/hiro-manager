@@ -300,7 +300,7 @@ test("GET /status advertises per-profile & per-tier limits without leaking acros
   });
 });
 
-test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets, and /connect/redeem is single-use", async () => {
+test("TG Bot emits reusable direct-token connect buttons, hash bridge keeps token client-side, and ticket redeem remains compatible", async () => {
   const h = makeHarness();
 
   const sendBotCmd = async (text: string, msgId: number) => {
@@ -328,12 +328,13 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
     assert.equal(res.status, 200);
   };
 
-  // /newkey attaches two buttons: "Open in AMDL" (desktop bridge) + "Open in Web Demo" (#wrapper-connect)
-  // with two independent single-use tickets so clicking one never burns the other.
+  // /newkey attaches two reusable direct-token buttons in URL fragments (no expiry).
   await sendBotCmd("/newkey", 1);
   const newKeyMsg = h.tgCalls.find((c) => c.method === "sendMessage");
   assert.ok(newKeyMsg);
-  assert.ok(String(newKeyMsg.body.text || "").includes("2.7.3+"));
+  const newKeyText = String(newKeyMsg.body.text || "");
+  assert.ok(newKeyText.includes("AMDL 2.7.3+"));
+  assert.ok(!newKeyText.includes("expire"));
   const keyboard = (
     newKeyMsg.body.reply_markup as { inline_keyboard?: Array<Array<{ text: string; url: string }>> }
   )?.inline_keyboard;
@@ -341,8 +342,11 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
   assert.equal(keyboard[0][0].text, "Open in AMDL");
   const connectUrl = new URL(keyboard[0][0].url);
   assert.equal(connectUrl.origin, "https://hm.amdl.dev");
-  assert.ok(connectUrl.pathname.startsWith("/connect/ctk_"));
-  const ticket = connectUrl.pathname.slice("/connect/".length);
+  assert.equal(connectUrl.pathname, "/connect");
+  assert.equal(connectUrl.search, "");
+  assert.ok(connectUrl.hash.startsWith("#token=hm_"));
+  const directToken = new URLSearchParams(connectUrl.hash.slice(1)).get("token") || "";
+  assert.ok(directToken.startsWith("hm_"));
 
   assert.ok(keyboard[0][1]);
   assert.equal(keyboard[0][1].text, "Open in Web Demo");
@@ -352,9 +356,35 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
   assert.ok(demoConnectUrl.hash.startsWith("#wrapper-connect?"));
   const demoParams = new URLSearchParams(demoConnectUrl.hash.slice("#wrapper-connect?".length));
   assert.equal(demoParams.get("server"), "https://hm.amdl.dev");
-  const demoTicket = demoParams.get("ticket") || "";
-  assert.ok(demoTicket.startsWith("ctk_"));
-  assert.notEqual(demoTicket, ticket);
+  assert.equal(demoParams.get("token"), directToken);
+
+  // Direct token works immediately on GET /status.
+  const directStatusRes = await handleFetch(
+    new Request("https://hm.amdl.dev/status", {
+      headers: { authorization: `Bearer ${directToken}`, "cf-connecting-ip": "198.51.100.19" },
+    }),
+    h.env,
+    null,
+    { cache: h.cache },
+  );
+  assert.equal(directStatusRes.status, 200);
+
+  // GET /connect (hash mode) serves client-side fragment bridge with strict security headers.
+  const hashBridgeRes = await handleFetch(new Request("https://hm.amdl.dev/connect"), h.env, null, {
+    cache: h.cache,
+  });
+  assert.equal(hashBridgeRes.status, 200);
+  assert.equal(hashBridgeRes.headers.get("cache-control"), "no-store");
+  assert.equal(hashBridgeRes.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(hashBridgeRes.headers.get("x-robots-tag"), "noindex, nofollow");
+  const hashBridgeHtml = await hashBridgeRes.text();
+  assert.ok(hashBridgeHtml.includes("2.7.3+"));
+  assert.ok(hashBridgeHtml.includes("amdl://wrapper/connect?server="));
+  assert.ok(hashBridgeHtml.includes("history.replaceState"));
+
+  // Legacy/optional one-time ticket mode continues to work end-to-end.
+  const ticket = h.coordinator.issueConnectTicket("55501");
+  assert.ok(ticket && ticket.startsWith("ctk_"));
 
   // Demo host rejects /connect/* and /connect/redeem with 404.
   const demoBridge = await handleFetch(
@@ -376,15 +406,14 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
   );
   assert.equal(demoRedeem.status, 404);
 
-  // Bridge page renders amdl:// deep link with strict no-store/noindex headers and does NOT burn the ticket.
+  // Ticket bridge page renders amdl:// deep link and does NOT burn the ticket.
   for (let i = 0; i < 2; i++) {
-    const bridgeRes = await handleFetch(new Request(connectUrl.toString()), h.env, null, { cache: h.cache });
+    const bridgeRes = await handleFetch(new Request(`https://hm.amdl.dev/connect/${ticket}`), h.env, null, {
+      cache: h.cache,
+    });
     assert.equal(bridgeRes.status, 200);
     assert.equal(bridgeRes.headers.get("cache-control"), "no-store");
-    assert.equal(bridgeRes.headers.get("referrer-policy"), "no-referrer");
-    assert.equal(bridgeRes.headers.get("x-robots-tag"), "noindex, nofollow");
     const html = await bridgeRes.text();
-    assert.ok(html.includes("2.7.3+"), "bridge HTML must mention AMDL Desktop 2.7.3+");
     const expectedDeepLink = `amdl://wrapper/connect?server=${encodeURIComponent("https://hm.amdl.dev")}&amp;ticket=${encodeURIComponent(ticket)}`;
     assert.ok(html.includes(expectedDeepLink), "bridge HTML must include escaped amdl:// deep link");
   }
@@ -408,20 +437,9 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
   };
   assert.equal(redeemed.code, 0);
   assert.equal(redeemed.data.address, "https://hm.amdl.dev");
-  assert.ok(redeemed.data.token.startsWith("hm_"));
+  assert.equal(redeemed.data.token, directToken);
   assert.equal(redeemed.data.tier, "user");
   assert.equal(redeemed.data.limits.maxConcurrency, 8);
-
-  // The redeemed token works immediately on GET /status.
-  const statusRes = await handleFetch(
-    new Request("https://hm.amdl.dev/status", {
-      headers: { authorization: `Bearer ${redeemed.data.token}`, "cf-connecting-ip": "198.51.100.20" },
-    }),
-    h.env,
-    null,
-    { cache: h.cache },
-  );
-  assert.equal(statusRes.status, 200);
 
   // Replaying the same ticket fails with 410 (burned on first redeem).
   const replayRes = await handleFetch(
@@ -436,40 +454,20 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
   );
   assert.equal(replayRes.status, 410);
 
-  // The Web Demo button's independent ticket still redeems cleanly.
-  const demoTicketRedeem = await handleFetch(
-    new Request("https://hm.amdl.dev/connect/redeem", {
-      method: "POST",
-      headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.20" },
-      body: JSON.stringify({ ticket: demoTicket }),
-    }),
-    h.env,
-    null,
-    { cache: h.cache },
-  );
-  assert.equal(demoTicketRedeem.status, 200);
-  const demoRedeemed = (await demoTicketRedeem.json()) as { data: { token: string } };
-  assert.equal(demoRedeemed.data.token, redeemed.data.token);
-
-  // /mykey issues a fresh ticket; /revoke invalidates it immediately and issues a new working ticket.
-  h.tgCalls.length = 0;
-  await sendBotCmd("/mykey", 2);
-  const myKeyUrl = (
-    (h.tgCalls.find((c) => c.method === "sendMessage")?.body.reply_markup as {
-      inline_keyboard?: Array<Array<{ url: string }>>;
-    })?.inline_keyboard?.[0]?.[0]?.url || ""
-  );
-  const staleTicket = new URL(myKeyUrl).pathname.slice("/connect/".length);
-
+  // /revoke rotates the direct token in buttons and invalidates any outstanding tickets.
+  const staleTicket = h.coordinator.issueConnectTicket("55501");
+  assert.ok(staleTicket);
   h.tgCalls.length = 0;
   await sendBotCmd("/revoke", 3);
-  const revokeUrl = (
-    (h.tgCalls.find((c) => c.method === "sendMessage")?.body.reply_markup as {
-      inline_keyboard?: Array<Array<{ url: string }>>;
-    })?.inline_keyboard?.[0]?.[0]?.url || ""
-  );
-  const freshTicket = new URL(revokeUrl).pathname.slice("/connect/".length);
-  assert.notEqual(staleTicket, freshTicket);
+  const revokeUrl =
+    (
+      h.tgCalls.find((c) => c.method === "sendMessage")?.body.reply_markup as {
+        inline_keyboard?: Array<Array<{ url: string }>>;
+      }
+    )?.inline_keyboard?.[0]?.[0]?.url || "";
+  const rotatedToken = new URLSearchParams(new URL(revokeUrl).hash.slice(1)).get("token") || "";
+  assert.ok(rotatedToken.startsWith("hm_"));
+  assert.notEqual(rotatedToken, directToken);
 
   const staleRes = await handleFetch(
     new Request("https://hm.amdl.dev/connect/redeem", {
@@ -483,7 +481,9 @@ test("TG Bot issues one-time AMDL connect links, bridge HTML never burns tickets
   );
   assert.equal(staleRes.status, 410);
 
-  // Advancing time past CONNECT_TICKET_TTL_MS expires the fresh ticket.
+  // Advancing time past CONNECT_TICKET_TTL_MS expires newly issued tickets.
+  const freshTicket = h.coordinator.issueConnectTicket("55501");
+  assert.ok(freshTicket);
   h.advanceMs(CONNECT_TICKET_TTL_MS + 1_000);
   const expiredRes = await handleFetch(
     new Request("https://hm.amdl.dev/connect/redeem", {

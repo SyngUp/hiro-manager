@@ -1,5 +1,5 @@
 import { evaluateSubscriptionStatus } from "amcore-hiro-ts/account";
-import { buildWebDemoConnectUrl } from "./connect-protocol.ts";
+import { buildDesktopDirectBridgeUrl, buildWebDemoDirectConnectUrl } from "./connect-protocol.ts";
 import type { EventLogInput } from "./event-log.ts";
 import type { NativeEngineLike } from "./native-engine.ts";
 import {
@@ -326,7 +326,6 @@ export class TgBotController {
   private readonly getEffectiveConfig: () => EffectiveConfig;
   private readonly getKeySecret: () => string;
   private readonly getPoolStatusSnapshot?: () => Promise<TgPoolStatusSnapshot>;
-  private readonly issueConnectTicket?: (tgUserId: string) => string | null;
   private readonly revokeConnectTickets?: (tgUserId: string) => void;
   private readonly onSourceActivated: (accountId: string) => void;
   private readonly onSourceRemoved: (accountId: string) => void;
@@ -347,7 +346,6 @@ export class TgBotController {
     this.getEffectiveConfig = opts.getEffectiveConfig;
     this.getKeySecret = opts.getKeySecret;
     this.getPoolStatusSnapshot = opts.getPoolStatusSnapshot;
-    this.issueConnectTicket = opts.issueConnectTicket;
     this.revokeConnectTickets = opts.revokeConnectTickets;
     this.onSourceActivated = opts.onSourceActivated;
     this.onSourceRemoved = opts.onSourceRemoved;
@@ -401,28 +399,24 @@ export class TgBotController {
   }
 
   private buildConnectButtonMarkup(
-    tgUserId: string,
+    apiKey: string,
     eff: EffectiveConfig,
   ): {
     replyMarkup: Record<string, unknown>;
     connectUrl: string;
     demoConnectUrl?: string;
   } | null {
-    if (!this.issueConnectTicket) return null;
-    const desktopTicket = this.issueConnectTicket(tgUserId);
-    if (!desktopTicket) return null;
+    const cleanKey = String(apiKey || "").trim();
+    if (!cleanKey) return null;
     const base = this.formatPublicBaseUrl(eff);
-    const connectUrl = `${base}/connect/${encodeURIComponent(desktopTicket)}`;
+    const connectUrl = buildDesktopDirectBridgeUrl(base, cleanKey);
     const row: Array<{ text: string; url: string }> = [{ text: "Open in AMDL", url: connectUrl }];
 
     let demoConnectUrl: string | undefined;
     const demoBase = this.formatWebDemoBaseUrl(eff);
     if (demoBase) {
-      const demoTicket = this.issueConnectTicket(tgUserId);
-      if (demoTicket) {
-        demoConnectUrl = buildWebDemoConnectUrl(demoBase, base, demoTicket);
-        row.push({ text: "Open in Web Demo", url: demoConnectUrl });
-      }
+      demoConnectUrl = buildWebDemoDirectConnectUrl(demoBase, base, cleanKey);
+      row.push({ text: "Open in Web Demo", url: demoConnectUrl });
     }
     return {
       connectUrl,
@@ -436,9 +430,9 @@ export class TgBotController {
   private formatConnectHintLine(connectBtn: { demoConnectUrl?: string } | null): string {
     if (!connectBtn) return "";
     if (connectBtn.demoConnectUrl) {
-      return "Tap a button below to connect AMDL 2.7.3+ (links expire in 5 min).";
+      return "Tap a button below to connect AMDL 2.7.3+.";
     }
-    return "Tap <b>Open in AMDL</b> below to connect AMDL 2.7.3+ (link expires in 5 min).";
+    return "Tap <b>Open in AMDL</b> below to connect AMDL 2.7.3+.";
   }
 
   private formatKeyCredentialsLines(apiKey: string, host: string): string[] {
@@ -644,7 +638,7 @@ export class TgBotController {
     const credLines = res.apiKey
       ? this.formatKeyCredentialsLines(res.apiKey, host)
       : ["Key: (unavailable)"];
-    const connectBtn = res.apiKey ? this.buildConnectButtonMarkup(ctx.tgUserId, ctx.eff) : null;
+    const connectBtn = res.apiKey ? this.buildConnectButtonMarkup(res.apiKey, ctx.eff) : null;
     await this.api.sendMessage(
       ctx.chatId,
       [
@@ -689,7 +683,7 @@ export class TgBotController {
       return { ok: true, action: "tg.mykey.decrypt-error", invalidateMeta: false };
     }
     const host = escapeHtml(this.formatPublicHostDisplay(ctx.eff));
-    const connectBtn = this.buildConnectButtonMarkup(ctx.tgUserId, ctx.eff);
+    const connectBtn = this.buildConnectButtonMarkup(plain, ctx.eff);
     await this.api.sendMessage(
       ctx.chatId,
       [
@@ -737,7 +731,7 @@ export class TgBotController {
       detail: { tgUserId: ctx.tgUserId, tgUsername: ctx.tgUsername || undefined },
     });
     const host = escapeHtml(this.formatPublicHostDisplay(ctx.eff));
-    const connectBtn = this.buildConnectButtonMarkup(ctx.tgUserId, ctx.eff);
+    const connectBtn = this.buildConnectButtonMarkup(revoked.apiKey, ctx.eff);
     await this.api.sendMessage(
       ctx.chatId,
       [
