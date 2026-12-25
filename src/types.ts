@@ -146,6 +146,7 @@ export interface WorkerEnv {
   PUBLIC_SPONSOR_RATE_MULTIPLIER?: string;
   PUBLIC_MAX_ACCOUNTS_PER_USER?: string;
   AUTO_BAN_429_THRESHOLD?: string;
+  AUTO_BAN_BURST_429_THRESHOLD?: string;
 }
 
 export interface UpstreamConfig {

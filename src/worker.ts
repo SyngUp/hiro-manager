@@ -98,6 +98,7 @@ const edgeRateLimitLogThrottleByBinding = new WeakMap<
   Map<string, { lastLoggedAt: number; suppressed: number }>
 >();
 const DEFAULT_AUTO_BAN_429_THRESHOLD = 30;
+const DEFAULT_AUTO_BAN_BURST_429_THRESHOLD = 180;
 const AUTO_BAN_429_WINDOW_MS = 60_000;
 const AUTO_BAN_LOCAL_FALLBACK_MS = 24 * 60 * 60 * 1000;
 const edgeQpsByBinding = new WeakMap<object, Map<string, number[]>>();
@@ -442,31 +443,66 @@ function getEdgeBanExpiresAt(
   return null;
 }
 
+type AutoBan429Tier = "strict" | "burst" | "exempt";
+
+function classifyAutoBan429Tier(
+  limitKind: string,
+  opts?: { dailyMissExhausted?: boolean },
+): { tier: AutoBan429Tier; label: string } {
+  switch (limitKind) {
+    case "global-concurrency":
+    case "global-per-minute":
+    case "source-limit":
+      // Shared server/pool saturation must never auto-ban an individual client.
+      return { tier: "exempt", label: limitKind };
+    case "invalid-key-qps":
+    case "connect-redeem-qps":
+    case "daily-total":
+    case "user-per-day":
+    case "user-license-per-day":
+      return { tier: "strict", label: limitKind };
+    case "ip-quota":
+      return opts?.dailyMissExhausted
+        ? { tier: "strict", label: "ip-daily-miss" }
+        : { tier: "burst", label: "ip-per-minute" };
+    default:
+      return { tier: "burst", label: limitKind || "do-429" };
+  }
+}
+
 function record429StrikeAndMaybeAutoBan(
   env: WorkerEnv,
   meta: EdgeRequestMeta,
   limitKind: string,
   ctx?: ExecutionContextLike | null,
   nowMs = Date.now(),
+  opts?: { dailyMissExhausted?: boolean },
 ): void {
   const clientKey = meta.clientKey;
   if (!clientKey || clientKey === "unknown") return;
-  const threshold = parseEnvPositiveInt(env.AUTO_BAN_429_THRESHOLD, DEFAULT_AUTO_BAN_429_THRESHOLD);
+  const { tier, label } = classifyAutoBan429Tier(limitKind, opts);
+  if (tier === "exempt") return;
+
+  const threshold =
+    tier === "strict"
+      ? parseEnvPositiveInt(env.AUTO_BAN_429_THRESHOLD, DEFAULT_AUTO_BAN_429_THRESHOLD)
+      : parseEnvPositiveInt(env.AUTO_BAN_BURST_429_THRESHOLD, DEFAULT_AUTO_BAN_BURST_429_THRESHOLD);
   const scope: object = env.HIRO_MANAGER ?? fallbackQpsScope;
   let map = strike429WindowByBinding.get(scope);
   if (!map) {
     map = new Map();
     strike429WindowByBinding.set(scope, map);
   }
+  const bucketKey = `${tier}:${clientKey}`;
   const cutoff = nowMs - AUTO_BAN_429_WINDOW_MS;
-  let list = map.get(clientKey);
+  let list = map.get(bucketKey);
   if (!list) {
     if (map.size >= EDGE_QPS_MAX_BUCKETS) {
       const oldest = map.keys().next().value;
       if (oldest !== undefined) map.delete(oldest);
     }
     list = [];
-    map.set(clientKey, list);
+    map.set(bucketKey, list);
   } else {
     while (list.length > 0 && list[0]! <= cutoff) list.shift();
   }
@@ -497,9 +533,9 @@ function record429StrikeAndMaybeAutoBan(
         body: JSON.stringify({
           clientKey,
           clientIp: meta.clientIp,
-          limitKind,
+          limitKind: label,
           burstCount,
-          reason: `Sustained 429 burst (${burstCount} in 60s, ${limitKind})`,
+          reason: `Sustained 429 burst (${burstCount} in 60s, ${label})`,
         }),
       })
       .then(async (res) => {
@@ -1497,6 +1533,7 @@ export async function handleFetch(
       edgeMeta?.publicLimits?.invalidKeyQps ?? parseEnvPositiveInt(env.PUBLIC_INVALID_KEY_QPS, 5);
     const allowed = await checkAndRecordEdgeQps(env, `connect-redeem:${meta.clientKey}`, redeemQps, startedAt);
     if (!allowed) {
+      record429StrikeAndMaybeAutoBan(env, meta, "connect-redeem-qps", ctx, startedAt);
       return jsonResponse(
         429,
         { code: 429, msg: "Too many connect redeem requests; retry shortly" },
@@ -1882,12 +1919,12 @@ export async function handleFetch(
   const isUnlimitedPublicUser = isPublicProfile && authTier === "unlimited";
   const quotaSubject = isPublicProfile ? `tg:${authUserId}` : `ip:${meta.clientKey}`;
   const edgeQpsLimit = isPublicProfile
-    ? (edgeMeta?.publicLimits?.userEdgeQps ?? parseEnvPositiveInt(env.PUBLIC_USER_EDGE_QPS, 20)) *
+    ? (edgeMeta?.publicLimits?.userEdgeQps ?? parseEnvPositiveInt(env.PUBLIC_USER_EDGE_QPS, 30)) *
       (authTier === "sponsor"
         ? (edgeMeta?.publicLimits?.sponsorRateMultiplier ??
           parseEnvPositiveInt(env.PUBLIC_SPONSOR_RATE_MULTIPLIER, 2))
         : 1)
-    : (edgeMeta?.limits?.ipEdgeQps ?? parseEnvPositiveInt(env.IP_EDGE_QPS, 20));
+    : (edgeMeta?.limits?.ipEdgeQps ?? parseEnvPositiveInt(env.IP_EDGE_QPS, 30));
 
   const edgeQpsAllowed = isUnlimitedPublicUser
     ? true
@@ -2136,7 +2173,9 @@ export async function handleFetch(
       ));
   if (missBlockedAtEdge) {
     const limitKind = isPublicProfile ? "user-per-day" : "ip-quota";
-    record429StrikeAndMaybeAutoBan(env, meta, limitKind, ctx, startedAt);
+    record429StrikeAndMaybeAutoBan(env, meta, limitKind, ctx, startedAt, {
+      dailyMissExhausted: true,
+    });
     const retryAfterSec = secondsUntilNextUtcDay(startedAt);
     const elapsedMs = Math.max(0, Date.now() - startedAt);
     recordEdgeHitInIsolate(env, route.kind, ctx, {
@@ -2265,8 +2304,11 @@ export async function handleFetch(
   if (limitKindHdr) extraHeaders["x-relay-limit-kind"] = limitKindHdr;
 
   if (doResponse.status === 429) {
-    record429StrikeAndMaybeAutoBan(env, meta, limitKindHdr || "do-429", ctx, startedAt);
-    if (doResponse.headers.get("x-relay-daily-miss-exhausted") === "1") {
+    const dailyMissExhausted = doResponse.headers.get("x-relay-daily-miss-exhausted") === "1";
+    record429StrikeAndMaybeAutoBan(env, meta, limitKindHdr || "do-429", ctx, startedAt, {
+      dailyMissExhausted,
+    });
+    if (dailyMissExhausted) {
       markLocalEdgeBlocked(localDailyMissBlockedByBinding, env, todayUtc, quotaSubject);
     }
     if (doResponse.headers.get("x-relay-daily-total-exhausted") === "1") {

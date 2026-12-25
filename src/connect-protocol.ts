@@ -99,9 +99,9 @@ export function computeStatusLimitsFromEdgeMeta(
         tier: "unlimited",
       };
     }
-    const edgeQps = Math.max(1, (edgeMeta.publicLimits.userEdgeQps || 20) * rateMult);
-    const originQps = Math.max(1, (edgeMeta.publicLimits.userOriginQps || 10) * rateMult);
-    const perMinute = Math.max(1, (edgeMeta.publicLimits.userPerMinute || 120) * rateMult);
+    const edgeQps = Math.max(1, (edgeMeta.publicLimits.userEdgeQps || 30) * rateMult);
+    const originQps = Math.max(1, (edgeMeta.publicLimits.userOriginQps || 15) * rateMult);
+    const perMinute = Math.max(1, (edgeMeta.publicLimits.userPerMinute || 360) * rateMult);
     return {
       maxConcurrency: conc,
       maxRequestsPerSecond: Math.max(1, Math.min(edgeQps, originQps)),
@@ -112,9 +112,9 @@ export function computeStatusLimitsFromEdgeMeta(
   }
 
   const demoConc = Math.max(1, Math.min(globalConc, edgeMeta.limits.ipConcurrency || 6));
-  const demoEdgeQps = Math.max(1, edgeMeta.limits.ipEdgeQps || 20);
-  const demoOriginQps = Math.max(1, edgeMeta.limits.ipOriginQps || 10);
-  const demoPerMin = Math.max(1, edgeMeta.limits.ipPerMinute || 120);
+  const demoEdgeQps = Math.max(1, edgeMeta.limits.ipEdgeQps || 30);
+  const demoOriginQps = Math.max(1, edgeMeta.limits.ipOriginQps || 15);
+  const demoPerMin = Math.max(1, edgeMeta.limits.ipPerMinute || 360);
   return {
     maxConcurrency: demoConc,
     maxRequestsPerSecond: Math.max(1, Math.min(demoEdgeQps, demoOriginQps)),

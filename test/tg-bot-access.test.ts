@@ -845,13 +845,16 @@ test("global auto-scaling computes dynamic caps from enabled sources, clamps bou
 
   // Updated defaults & sponsor concurrency clamping formula
   const defEff = resolveEffectiveConfig({}, {}, []);
-  assert.equal(defEff.limits.ipEdgeQps, 20);
-  assert.equal(defEff.limits.ipOriginQps, 10);
-  assert.equal(defEff.limits.ipPerMinute, 120);
+  assert.equal(defEff.limits.ipEdgeQps, 30);
+  assert.equal(defEff.limits.ipOriginQps, 15);
+  assert.equal(defEff.limits.ipPerMinute, 360);
   assert.equal(defEff.limits.ipPerDay, 2000);
   assert.equal(defEff.limits.ipTotalPerDay, 10000);
   assert.equal(defEff.limits.ipConcurrency, 6);
   assert.equal(defEff.limits.globalConcurrencyMode, "auto");
+  assert.equal(defEff.publicLimits.userEdgeQps, 30);
+  assert.equal(defEff.publicLimits.userOriginQps, 15);
+  assert.equal(defEff.publicLimits.userPerMinute, 360);
   assert.equal(defEff.publicLimits.userPerDay, 2000);
   assert.equal(defEff.publicLimits.userLicensePerDay, 200);
   assert.equal(defEff.publicLimits.userTotalPerDay, 10000);
@@ -1553,6 +1556,7 @@ test("auto-ban escalates 24h -> 7d on sustained 429 bursts, rejects with 403 at 
     envOverrides: {
       IP_EDGE_QPS: "1",
       AUTO_BAN_429_THRESHOLD: "3",
+      AUTO_BAN_BURST_429_THRESHOLD: "3",
     },
   });
   const adminHeaders = { authorization: "Bearer super-admin-password", "content-type": "application/json" };
@@ -1861,4 +1865,135 @@ test("media cache survives source pool / statusEpoch changes, uses 365d /key L2 
   assert.equal(purge.status, 200);
   assert.equal(h.coord.effectiveConfig().cacheEpoch, prevCacheEpoch + 1);
   assert.equal(h.coord.l2.stats().sqliteEntries, 0);
+});
+
+test("tiered auto-ban keeps strict 429 threshold for brute-force & daily exhaustion, relaxes minute/QPS bursts, and exempts global saturation", async () => {
+  const sharedSql = makeSql();
+  const h = makeHarness({
+    sql: sharedSql,
+    envOverrides: {
+      IP_EDGE_QPS: "50",
+      IP_ORIGIN_QPS: "50",
+      IP_PER_MINUTE: "1",
+      IP_PER_DAY: "100",
+      PUBLIC_INVALID_KEY_QPS: "1",
+      AUTO_BAN_429_THRESHOLD: "3",
+      AUTO_BAN_BURST_429_THRESHOLD: "6",
+    },
+  });
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil(p: Promise<unknown>) { pending.push(p); } };
+
+  // 1. Per-minute ip-quota (burst tier = 6): 4 strikes do NOT ban a Demo user, 6 strikes DO ban.
+  const demoIp = "198.51.100.77";
+  const demoHdrs = { origin: "https://demo.amdl.dev", "cf-connecting-ip": demoIp };
+  const firstOk = await handleFetch(
+    new Request("https://demo.amdl.dev/m3u8?adamId=77001", { headers: demoHdrs }),
+    h.env,
+    ctx,
+    { cache: null },
+  );
+  assert.equal(firstOk.status, 200);
+  for (let i = 0; i < 4; i++) {
+    const r = await handleFetch(
+      new Request(`https://demo.amdl.dev/m3u8?adamId=${77010 + i}`, { headers: demoHdrs }),
+      h.env,
+      ctx,
+      { cache: null },
+    );
+    assert.equal(r.status, 429);
+    assert.equal(r.headers.get("x-relay-limit-kind"), "ip-quota");
+  }
+  await Promise.all(pending);
+  assert.equal(h.coord.tgStore.getBan(demoIp), null);
+
+  for (let i = 0; i < 2; i++) {
+    const r = await handleFetch(
+      new Request(`https://demo.amdl.dev/m3u8?adamId=${77020 + i}`, { headers: demoHdrs }),
+      h.env,
+      ctx,
+      { cache: null },
+    );
+    assert.equal(r.status, 429);
+  }
+  await Promise.all(pending);
+  const burstBan = h.coord.tgStore.getBan(demoIp);
+  assert.ok(burstBan);
+  assert.match(burstBan.reason, /ip-per-minute/);
+
+  // 2. invalid-key-qps (strict tier = 3): still auto-bans after 3 strikes.
+  const scannerIp = "198.51.100.88";
+  const scanHdrs = { "cf-connecting-ip": scannerIp };
+  const s401 = await handleFetch(new Request("https://hm.amdl.dev/status", { headers: scanHdrs }), h.env, ctx, { cache: null });
+  assert.equal(s401.status, 401);
+  for (let i = 0; i < 3; i++) {
+    const s429 = await handleFetch(new Request("https://hm.amdl.dev/status", { headers: scanHdrs }), h.env, ctx, { cache: null });
+    assert.equal(s429.status, 429);
+    assert.equal(s429.headers.get("x-relay-limit-kind"), "invalid-key-qps");
+  }
+  await Promise.all(pending);
+  const scanBan = h.coord.tgStore.getBan(scannerIp);
+  assert.ok(scanBan);
+  assert.match(scanBan.reason, /invalid-key-qps/);
+
+  // 3. Daily-miss exhaustion (strict tier = 3): bans after 3 strikes with ip-daily-miss reason.
+  const hDaily = makeHarness({
+    envOverrides: {
+      IP_EDGE_QPS: "50",
+      IP_ORIGIN_QPS: "50",
+      IP_PER_MINUTE: "50",
+      IP_PER_DAY: "1",
+      AUTO_BAN_429_THRESHOLD: "3",
+      AUTO_BAN_BURST_429_THRESHOLD: "10",
+    },
+  });
+  const dailyIp = "198.51.100.89";
+  const dailyHdrs = { origin: "https://demo.amdl.dev", "cf-connecting-ip": dailyIp };
+  assert.equal(
+    (await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=89001", { headers: dailyHdrs }), hDaily.env, ctx, { cache: null })).status,
+    200,
+  );
+  for (let i = 0; i < 3; i++) {
+    const r = await handleFetch(
+      new Request(`https://demo.amdl.dev/m3u8?adamId=${89010 + i}`, { headers: dailyHdrs }),
+      hDaily.env,
+      ctx,
+      { cache: null },
+    );
+    assert.equal(r.status, 429);
+  }
+  await Promise.all(pending);
+  const dailyBan = hDaily.coord.tgStore.getBan(dailyIp);
+  assert.ok(dailyBan);
+  assert.match(dailyBan.reason, /ip-daily-miss/);
+
+  // 4. Global pool saturation (global-per-minute) NEVER auto-bans a client.
+  const hGlobal = makeHarness({
+    envOverrides: {
+      IP_EDGE_QPS: "50",
+      IP_ORIGIN_QPS: "50",
+      IP_PER_MINUTE: "50",
+      GLOBAL_PER_MINUTE: "1",
+      AUTO_BAN_429_THRESHOLD: "2",
+      AUTO_BAN_BURST_429_THRESHOLD: "2",
+    },
+  });
+  const innocentIp = "198.51.100.90";
+  const innocentHdrs = { origin: "https://demo.amdl.dev", "cf-connecting-ip": innocentIp };
+  assert.equal(
+    (await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=90001", { headers: innocentHdrs }), hGlobal.env, ctx, { cache: null })).status,
+    200,
+  );
+  for (let i = 0; i < 5; i++) {
+    const r = await handleFetch(
+      new Request(`https://demo.amdl.dev/m3u8?adamId=${90010 + i}`, { headers: innocentHdrs }),
+      hGlobal.env,
+      ctx,
+      { cache: null },
+    );
+    assert.equal(r.status, 429);
+    assert.equal(r.headers.get("x-relay-limit-kind"), "global-per-minute");
+  }
+  await Promise.all(pending);
+  assert.equal(hGlobal.coord.tgStore.getBan(innocentIp), null);
 });
