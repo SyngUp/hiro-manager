@@ -226,8 +226,8 @@ test("GET /status advertises per-profile & per-tier limits without leaking acros
   assert.deepEqual(demoBody.data.limits, {
     maxConcurrency: 6,
     maxRequestsPerSecond: 5,
-    maxRequestsPerMinute: 360,
-    edgeRequestsPerSecond: 30,
+    maxRequestsPerMinute: 120,
+    edgeRequestsPerSecond: 20,
     tier: "demo",
   });
 
@@ -248,9 +248,9 @@ test("GET /status advertises per-profile & per-tier limits without leaking acros
   const userBody = (await userRes.json()) as { data: { limits?: Record<string, unknown> } };
   assert.deepEqual(userBody.data.limits, {
     maxConcurrency: 8,
-    maxRequestsPerSecond: 5,
-    maxRequestsPerMinute: 360,
-    edgeRequestsPerSecond: 30,
+    maxRequestsPerSecond: 10,
+    maxRequestsPerMinute: 1800,
+    edgeRequestsPerSecond: 60,
     tier: "user",
   });
 
@@ -270,12 +270,12 @@ test("GET /status advertises per-profile & per-tier limits without leaking acros
   assert.equal(sponsorRes.headers.get("x-relay-cache"), "EDGE-HIT");
   assert.equal(sponsorRes.headers.get("cache-control"), "no-store");
   const sponsorBody = (await sponsorRes.json()) as { data: { limits?: Record<string, unknown> } };
-  // 4 native accounts => globalConcurrency = 16 => floor(16 * 0.5) = 8 => sponsor conc = 8, sustained RPS = 10 (720 RPM * 0.85 / 60)
+  // 4 native accounts => globalConcurrency = 16 => floor(16 * 0.5) = 8 => sponsor conc = 8, RPS = 20 (well below 3600 RPM)
   assert.deepEqual(sponsorBody.data.limits, {
     maxConcurrency: 8,
-    maxRequestsPerSecond: 10,
-    maxRequestsPerMinute: 720,
-    edgeRequestsPerSecond: 60,
+    maxRequestsPerSecond: 20,
+    maxRequestsPerMinute: 3600,
+    edgeRequestsPerSecond: 120,
     tier: "sponsor",
   });
 

@@ -79,9 +79,9 @@ Content-Type: application/json
     "tier": "user",
     "limits": {
       "maxConcurrency": 8,
-      "maxRequestsPerSecond": 5,
-      "maxRequestsPerMinute": 360,
-      "edgeRequestsPerSecond": 30,
+      "maxRequestsPerSecond": 10,
+      "maxRequestsPerMinute": 1800,
+      "edgeRequestsPerSecond": 60,
       "tier": "user"
     }
   }
@@ -152,9 +152,9 @@ https://<demo-origin>/#wrapper-connect?server=<https-url>&token=<bearer-token>
     "capabilities": { "...": "..." },
     "limits": {
       "maxConcurrency": 8,
-      "maxRequestsPerSecond": 5,
-      "maxRequestsPerMinute": 360,
-      "edgeRequestsPerSecond": 30,
+      "maxRequestsPerSecond": 10,
+      "maxRequestsPerMinute": 1800,
+      "edgeRequestsPerSecond": 60,
       "tier": "user"
     }
   }
@@ -166,7 +166,7 @@ https://<demo-origin>/#wrapper-connect?server=<https-url>&token=<bearer-token>
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `maxConcurrency` | `int` (`> 0`) | Optional | **Hard ceiling** on total concurrent in-flight HTTP requests from this client across all endpoints (`/m3u8`, `/key`, `/lyrics`, `/webplayback`, `/license`, `/classic`, `/status`). |
-| `maxRequestsPerSecond` | `number` (`> 0`) | Optional | **Hard ceiling** on sustained outgoing requests per second across all endpoints. Set by `hiro-manager` to `min(edgeQps, originQps, max(1, floor(perMinute * 0.85 / 60)))` so continuous downloads stay safely under the server's sliding-window minute quota with ~15–20% jitter headroom. Omitted when the caller has no per-user RPS limit (e.g. `unlimited`). |
+| `maxRequestsPerSecond` | `number` (`> 0`) | Optional | **Hard ceiling** on outgoing requests per second across all endpoints. For Demo, capped at `5 req/s` (matching AMDL's built-in default so casual playback/single albums feel snappy while sustained batch downloads gently brush against the `120/min` Demo cap without auto-banning). For Public TG key users, set well below the generous server rate caps (`10 req/s` user / `20 req/s` sponsor vs `1800/min` / `3600/min` server RPM) so TG key users are gated solely by daily quota. Omitted for `unlimited`. |
 | `maxRequestsPerMinute` | `int` (`> 0`) | Optional | Informational / optional sustained minute budget (origin RPM). Omitted for `unlimited`. |
 | `edgeRequestsPerSecond` | `number` (`> 0`) | Optional | Informational edge QPS ceiling (includes cache hits). Omitted for `unlimited`. |
 | `tier` | `string` | Optional | Caller profile/tier label (`"demo"`, `"user"`, `"sponsor"`, `"unlimited"`). |
@@ -175,9 +175,9 @@ https://<demo-origin>/#wrapper-connect?server=<https-url>&token=<bearer-token>
 
 | Caller | `maxConcurrency` | `maxRequestsPerSecond` | `maxRequestsPerMinute` | `edgeRequestsPerSecond` |
 | --- | --- | --- | --- | --- |
-| Demo (`demo.amdl.dev/wrapper`) | `6` (clamped by pool global concurrency) | `5` | `360` | `30` |
-| Public `user` (`hm.amdl.dev`) | `8` (clamped by pool global concurrency) | `5` | `360` | `30` |
-| Public `sponsor` (`hm.amdl.dev`) | up to `16` (`min(16, max(8, floor(global * 0.5)))`) | `10` | `720` | `60` |
+| Demo (`demo.amdl.dev/wrapper`) | `6` (clamped by pool global concurrency) | `5` | `120` | `20` |
+| Public `user` (`hm.amdl.dev`) | `8` (clamped by pool global concurrency) | `10` | `1800` | `60` |
+| Public `sponsor` (`hm.amdl.dev`) | up to `16` (`min(16, max(8, floor(global * 0.5)))`) | `20` | `3600` | `120` |
 | Public `unlimited` (`hm.amdl.dev`) | `globalConcurrency` | *(omitted)* | *(omitted)* | *(omitted)* |
 
 > **Caching note**: `hiro-manager` caches the base `/status` payload without `data.limits` in L1/L2 and injects the caller's live `data.limits` at response time (returning `Cache-Control: no-store` on public authenticated `/status`), so different tiers never bleed limits into each other while still hitting L1 cache with zero extra DO calls.

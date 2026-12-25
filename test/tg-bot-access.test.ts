@@ -811,50 +811,50 @@ test("admin TG user & webhook APIs work end-to-end and admin UI renders Users ta
 });
 
 test("global auto-scaling computes dynamic caps from enabled sources, clamps bounds, and supports manual lock/reset", async () => {
-  // 0 enabled -> clamped floor 8 / 300
+  // 0 enabled -> clamped floor 8 / 600
   assert.deepEqual(computeAutoGlobalLimits([]), {
     globalConcurrency: 8,
-    globalPerMinute: 300,
+    globalPerMinute: 600,
     enabledSourceCount: 0,
   });
 
   // Mixed enabled + disabled + per-source caps
   const mixed = computeAutoGlobalLimits([
-    { kind: "native", enabled: true }, // +4 conc, +180 rpm
+    { kind: "native", enabled: true }, // +4 conc, +450 rpm
     { kind: "native", enabled: true, limits: { maxConcurrency: 2, maxPerMinute: 60 } }, // +2 conc, +60 rpm
-    { kind: "native", enabled: true }, // +4 conc, +180 rpm
-    { kind: "relay", enabled: true }, // +2 conc, +90 rpm
-    { kind: "relay", enabled: true }, // +2 conc, +90 rpm
+    { kind: "native", enabled: true }, // +4 conc, +450 rpm
+    { kind: "relay", enabled: true }, // +2 conc, +180 rpm
+    { kind: "relay", enabled: true }, // +2 conc, +180 rpm
     { kind: "native", enabled: false }, // ignored
   ]);
   assert.deepEqual(mixed, {
     globalConcurrency: 14,
-    globalPerMinute: 600,
+    globalPerMinute: 1320,
     enabledSourceCount: 5,
   });
 
-  // Clamped ceiling at 48 / 2400
+  // Clamped ceiling at 48 / 4800
   const large = computeAutoGlobalLimits(
     Array.from({ length: 20 }, () => ({ kind: "native" as const, enabled: true })),
   );
   assert.deepEqual(large, {
     globalConcurrency: 48,
-    globalPerMinute: 2400,
+    globalPerMinute: 4800,
     enabledSourceCount: 20,
   });
 
   // Updated defaults & sponsor concurrency clamping formula
   const defEff = resolveEffectiveConfig({}, {}, []);
-  assert.equal(defEff.limits.ipEdgeQps, 30);
-  assert.equal(defEff.limits.ipOriginQps, 15);
-  assert.equal(defEff.limits.ipPerMinute, 360);
+  assert.equal(defEff.limits.ipEdgeQps, 20);
+  assert.equal(defEff.limits.ipOriginQps, 10);
+  assert.equal(defEff.limits.ipPerMinute, 120);
   assert.equal(defEff.limits.ipPerDay, 2000);
   assert.equal(defEff.limits.ipTotalPerDay, 10000);
   assert.equal(defEff.limits.ipConcurrency, 6);
   assert.equal(defEff.limits.globalConcurrencyMode, "auto");
-  assert.equal(defEff.publicLimits.userEdgeQps, 30);
-  assert.equal(defEff.publicLimits.userOriginQps, 15);
-  assert.equal(defEff.publicLimits.userPerMinute, 360);
+  assert.equal(defEff.publicLimits.userEdgeQps, 60);
+  assert.equal(defEff.publicLimits.userOriginQps, 30);
+  assert.equal(defEff.publicLimits.userPerMinute, 1800);
   assert.equal(defEff.publicLimits.userPerDay, 2000);
   assert.equal(defEff.publicLimits.userLicensePerDay, 200);
   assert.equal(defEff.publicLimits.userTotalPerDay, 10000);
@@ -1884,7 +1884,7 @@ test("tiered auto-ban keeps strict 429 threshold for brute-force & daily exhaust
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil(p: Promise<unknown>) { pending.push(p); } };
 
-  // 1. Per-minute ip-quota (burst tier = 6): 4 strikes do NOT ban a Demo user, 6 strikes DO ban.
+  // 1. Per-minute ip-quota (Demo gentle nudge) NEVER auto-bans even after repeated 429s.
   const demoIp = "198.51.100.77";
   const demoHdrs = { origin: "https://demo.amdl.dev", "cf-connecting-ip": demoIp };
   const firstOk = await handleFetch(
@@ -1894,7 +1894,7 @@ test("tiered auto-ban keeps strict 429 threshold for brute-force & daily exhaust
     { cache: null },
   );
   assert.equal(firstOk.status, 200);
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 10; i++) {
     const r = await handleFetch(
       new Request(`https://demo.amdl.dev/m3u8?adamId=${77010 + i}`, { headers: demoHdrs }),
       h.env,
@@ -1906,20 +1906,6 @@ test("tiered auto-ban keeps strict 429 threshold for brute-force & daily exhaust
   }
   await Promise.all(pending);
   assert.equal(h.coord.tgStore.getBan(demoIp), null);
-
-  for (let i = 0; i < 2; i++) {
-    const r = await handleFetch(
-      new Request(`https://demo.amdl.dev/m3u8?adamId=${77020 + i}`, { headers: demoHdrs }),
-      h.env,
-      ctx,
-      { cache: null },
-    );
-    assert.equal(r.status, 429);
-  }
-  await Promise.all(pending);
-  const burstBan = h.coord.tgStore.getBan(demoIp);
-  assert.ok(burstBan);
-  assert.match(burstBan.reason, /ip-per-minute/);
 
   // 2. invalid-key-qps (strict tier = 3): still auto-bans after 3 strikes.
   const scannerIp = "198.51.100.88";

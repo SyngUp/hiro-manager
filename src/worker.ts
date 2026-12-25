@@ -98,7 +98,7 @@ const edgeRateLimitLogThrottleByBinding = new WeakMap<
   Map<string, { lastLoggedAt: number; suppressed: number }>
 >();
 const DEFAULT_AUTO_BAN_429_THRESHOLD = 30;
-const DEFAULT_AUTO_BAN_BURST_429_THRESHOLD = 180;
+const DEFAULT_AUTO_BAN_BURST_429_THRESHOLD = 600;
 const AUTO_BAN_429_WINDOW_MS = 60_000;
 const AUTO_BAN_LOCAL_FALLBACK_MS = 24 * 60 * 60 * 1000;
 const edgeQpsByBinding = new WeakMap<object, Map<string, number[]>>();
@@ -453,7 +453,13 @@ function classifyAutoBan429Tier(
     case "global-concurrency":
     case "global-per-minute":
     case "source-limit":
-      // Shared server/pool saturation must never auto-ban an individual client.
+    case "ip-qps":
+    case "ip-concurrency":
+    case "user-qps":
+    case "user-per-minute":
+    case "user-concurrency":
+      // Short-window rate/concurrency throttles and shared pool saturation never auto-ban:
+      // Demo continuous downloaders get brief 429 nudges without ever being banned.
       return { tier: "exempt", label: limitKind };
     case "invalid-key-qps":
     case "connect-redeem-qps":
@@ -464,8 +470,9 @@ function classifyAutoBan429Tier(
     case "ip-quota":
       return opts?.dailyMissExhausted
         ? { tier: "strict", label: "ip-daily-miss" }
-        : { tier: "burst", label: "ip-per-minute" };
+        : { tier: "exempt", label: "ip-per-minute" };
     default:
+      // Extreme edge-qps floods (>20-60 req/s sustained) still trip the high burst ceiling (600/60s).
       return { tier: "burst", label: limitKind || "do-429" };
   }
 }
@@ -1919,12 +1926,12 @@ export async function handleFetch(
   const isUnlimitedPublicUser = isPublicProfile && authTier === "unlimited";
   const quotaSubject = isPublicProfile ? `tg:${authUserId}` : `ip:${meta.clientKey}`;
   const edgeQpsLimit = isPublicProfile
-    ? (edgeMeta?.publicLimits?.userEdgeQps ?? parseEnvPositiveInt(env.PUBLIC_USER_EDGE_QPS, 30)) *
+    ? (edgeMeta?.publicLimits?.userEdgeQps ?? parseEnvPositiveInt(env.PUBLIC_USER_EDGE_QPS, 60)) *
       (authTier === "sponsor"
         ? (edgeMeta?.publicLimits?.sponsorRateMultiplier ??
           parseEnvPositiveInt(env.PUBLIC_SPONSOR_RATE_MULTIPLIER, 2))
         : 1)
-    : (edgeMeta?.limits?.ipEdgeQps ?? parseEnvPositiveInt(env.IP_EDGE_QPS, 30));
+    : (edgeMeta?.limits?.ipEdgeQps ?? parseEnvPositiveInt(env.IP_EDGE_QPS, 20));
 
   const edgeQpsAllowed = isUnlimitedPublicUser
     ? true

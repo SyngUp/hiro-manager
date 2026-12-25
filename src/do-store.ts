@@ -34,7 +34,7 @@ export function computeAutoGlobalLimits(sources: ReadonlyArray<SourceScalingSamp
     if (!s.enabled) continue;
     enabledSourceCount += 1;
     const baseConc = s.kind === "native" ? 4 : 2;
-    const baseRpm = s.kind === "native" ? 180 : 90;
+    const baseRpm = s.kind === "native" ? 450 : 180;
     const srcConc = s.limits?.maxConcurrency;
     const srcRpm = s.limits?.maxPerMinute;
     concSum += srcConc !== null && srcConc !== undefined && srcConc > 0 ? Math.min(baseConc, srcConc) : baseConc;
@@ -42,7 +42,7 @@ export function computeAutoGlobalLimits(sources: ReadonlyArray<SourceScalingSamp
   }
   return {
     globalConcurrency: Math.max(8, Math.min(48, concSum)),
-    globalPerMinute: Math.max(300, Math.min(2400, rpmSum)),
+    globalPerMinute: Math.max(600, Math.min(4800, rpmSum)),
     enabledSourceCount,
   };
 }
@@ -491,9 +491,9 @@ export function resolveEffectiveConfig(
     tgBotUsername,
     tgIssueRepoUrl,
     limits: {
-      ipEdgeQps: cfg.ipEdgeQps ?? envInt("IP_EDGE_QPS", 30),
-      ipOriginQps: cfg.ipOriginQps ?? envInt("IP_ORIGIN_QPS", 15),
-      ipPerMinute: cfg.ipPerMinute ?? envInt("IP_PER_MINUTE", 360),
+      ipEdgeQps: cfg.ipEdgeQps ?? envInt("IP_EDGE_QPS", 20),
+      ipOriginQps: cfg.ipOriginQps ?? envInt("IP_ORIGIN_QPS", 10),
+      ipPerMinute: cfg.ipPerMinute ?? envInt("IP_PER_MINUTE", 120),
       ipPerDay: cfg.ipPerDay ?? envInt("IP_PER_DAY", 2000),
       ipTotalPerDay: cfg.ipTotalPerDay ?? envInt("IP_TOTAL_PER_DAY", 10000),
       ipConcurrency: cfg.ipConcurrency ?? envInt("IP_CONCURRENCY", 6),
@@ -506,9 +506,9 @@ export function resolveEffectiveConfig(
       enabledSourceCount: autoGlobal.enabledSourceCount,
     },
     publicLimits: {
-      userEdgeQps: cfg.publicUserEdgeQps ?? envInt("PUBLIC_USER_EDGE_QPS", 30),
-      userOriginQps: cfg.publicUserOriginQps ?? envInt("PUBLIC_USER_ORIGIN_QPS", 15),
-      userPerMinute: cfg.publicUserPerMinute ?? envInt("PUBLIC_USER_PER_MINUTE", 360),
+      userEdgeQps: cfg.publicUserEdgeQps ?? envInt("PUBLIC_USER_EDGE_QPS", 60),
+      userOriginQps: cfg.publicUserOriginQps ?? envInt("PUBLIC_USER_ORIGIN_QPS", 30),
+      userPerMinute: cfg.publicUserPerMinute ?? envInt("PUBLIC_USER_PER_MINUTE", 1800),
       userPerDay: cfg.publicUserPerDay ?? envInt("PUBLIC_USER_PER_DAY", 2000),
       userLicensePerDay: cfg.publicUserLicensePerDay ?? envInt("PUBLIC_USER_LICENSE_PER_DAY", 200),
       userTotalPerDay: cfg.publicUserTotalPerDay ?? envInt("PUBLIC_USER_TOTAL_PER_DAY", 10000),

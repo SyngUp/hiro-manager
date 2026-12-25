@@ -28,16 +28,26 @@ export function generateConnectTicket(): string {
   return `${CONNECT_TICKET_PREFIX}${b64url}`;
 }
 
+const DEMO_ADVERTISED_RPS_CAP = 5;
+const PUBLIC_BASE_ADVERTISED_RPS_CAP = 10;
+
 /**
- * Computes the sustained outgoing RPS advertised to AMDL clients via GET /status.
- * AMDL 2.7.3+ governs its client token bucket by `maxRequestsPerSecond` (and does
- * not enforce `maxRequestsPerMinute`), so capping below `perMinute / 60` with a
- * 15% sliding-window/jitter margin ensures continuous downloads never trip the
- * server's minute quota (e.g., 360 RPM -> 5 req/s; 720 RPM sponsor -> 10 req/s).
+ * Computes the outgoing RPS advertised to AMDL clients via GET /status.
+ * - Demo: caps at 5 req/s (matching AMDL's built-in default & demo.amdl.dev) so casual
+ *   playback/single-album usage stays snappy, while sustained batch downloads gently brush
+ *   against the server's 120/min Demo minute cap (short 429 nudge, never auto-banned).
+ * - Public (TG key users): stays well below the generous server rate caps (e.g. 10 req/s
+ *   user vs 1800/min & 30/s; 20 req/s sponsor vs 3600/min & 60/s) so TG key users never
+ *   encounter rate-limit 429s and are gated solely by daily quota.
  */
-function advertisedSustainedRps(edgeQps: number, originQps: number, perMinute: number): number {
+function advertisedDemoRps(edgeQps: number, originQps: number): number {
+  return Math.max(1, Math.min(edgeQps, originQps, DEMO_ADVERTISED_RPS_CAP));
+}
+
+function advertisedPublicRps(edgeQps: number, originQps: number, perMinute: number, rateMult: number): number {
   const safeRpmRps = Math.max(1, Math.floor((Math.max(1, perMinute) * 0.85) / 60));
-  return Math.max(1, Math.min(edgeQps, originQps, safeRpmRps));
+  const tierCap = Math.max(1, Math.round(PUBLIC_BASE_ADVERTISED_RPS_CAP * Math.max(1, rateMult)));
+  return Math.max(1, Math.min(edgeQps, originQps, safeRpmRps, tierCap));
 }
 
 export function computeStatusLimitsFromConfig(
@@ -60,7 +70,7 @@ export function computeStatusLimitsFromConfig(
     const perMinute = Math.max(1, eff.perMinute);
     const edgeQps = Math.max(1, eff.edgeQps);
     const originQps = Math.max(1, eff.originQps);
-    const maxRps = advertisedSustainedRps(edgeQps, originQps, perMinute);
+    const maxRps = advertisedPublicRps(edgeQps, originQps, perMinute, eff.rateMultiplier);
     return {
       maxConcurrency: eff.concurrency,
       maxRequestsPerSecond: maxRps,
@@ -76,7 +86,7 @@ export function computeStatusLimitsFromConfig(
   const demoPerMin = Math.max(1, limits.ipPerMinute);
   return {
     maxConcurrency: demoConc,
-    maxRequestsPerSecond: advertisedSustainedRps(demoEdgeQps, demoOriginQps, demoPerMin),
+    maxRequestsPerSecond: advertisedDemoRps(demoEdgeQps, demoOriginQps),
     maxRequestsPerMinute: demoPerMin,
     edgeRequestsPerSecond: demoEdgeQps,
     tier: "demo",
@@ -115,12 +125,12 @@ export function computeStatusLimitsFromEdgeMeta(
         tier: "unlimited",
       };
     }
-    const edgeQps = Math.max(1, (edgeMeta.publicLimits.userEdgeQps || 30) * rateMult);
-    const originQps = Math.max(1, (edgeMeta.publicLimits.userOriginQps || 15) * rateMult);
-    const perMinute = Math.max(1, (edgeMeta.publicLimits.userPerMinute || 360) * rateMult);
+    const edgeQps = Math.max(1, (edgeMeta.publicLimits.userEdgeQps || 60) * rateMult);
+    const originQps = Math.max(1, (edgeMeta.publicLimits.userOriginQps || 30) * rateMult);
+    const perMinute = Math.max(1, (edgeMeta.publicLimits.userPerMinute || 1800) * rateMult);
     return {
       maxConcurrency: conc,
-      maxRequestsPerSecond: advertisedSustainedRps(edgeQps, originQps, perMinute),
+      maxRequestsPerSecond: advertisedPublicRps(edgeQps, originQps, perMinute, rateMult),
       maxRequestsPerMinute: perMinute,
       edgeRequestsPerSecond: edgeQps,
       tier: resolvedTier,
@@ -128,12 +138,12 @@ export function computeStatusLimitsFromEdgeMeta(
   }
 
   const demoConc = Math.max(1, Math.min(globalConc, edgeMeta.limits.ipConcurrency || 6));
-  const demoEdgeQps = Math.max(1, edgeMeta.limits.ipEdgeQps || 30);
-  const demoOriginQps = Math.max(1, edgeMeta.limits.ipOriginQps || 15);
-  const demoPerMin = Math.max(1, edgeMeta.limits.ipPerMinute || 360);
+  const demoEdgeQps = Math.max(1, edgeMeta.limits.ipEdgeQps || 20);
+  const demoOriginQps = Math.max(1, edgeMeta.limits.ipOriginQps || 10);
+  const demoPerMin = Math.max(1, edgeMeta.limits.ipPerMinute || 120);
   return {
     maxConcurrency: demoConc,
-    maxRequestsPerSecond: advertisedSustainedRps(demoEdgeQps, demoOriginQps, demoPerMin),
+    maxRequestsPerSecond: advertisedDemoRps(demoEdgeQps, demoOriginQps),
     maxRequestsPerMinute: demoPerMin,
     edgeRequestsPerSecond: demoEdgeQps,
     tier: "demo",

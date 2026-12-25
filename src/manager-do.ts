@@ -85,6 +85,7 @@ const DEFAULT_MAX_RETRY_ATTEMPTS = 3;
 const DEFAULT_RETRY_BUDGET_MS = 18_000;
 const DEFAULT_ABANDONED_HOLD_MS = 15_000;
 const MAX_IP_WAITERS = 8;
+const MAX_USER_WAITERS = 32;
 const MAX_GLOBAL_WAITERS = 64;
 
 type ReleaseFn = (holdMs?: number) => void;
@@ -1645,7 +1646,7 @@ export class HiroManagerCoordinator {
       if (!quotaExempt && !publicUserLimits.unlimited) {
         let userSem = this.userSemaphores.get(authUserId);
         if (!userSem) {
-          userSem = new Semaphore(publicUserLimits.concurrency, MAX_IP_WAITERS);
+          userSem = new Semaphore(publicUserLimits.concurrency, MAX_USER_WAITERS);
           this.userSemaphores.set(authUserId, userSem);
         } else {
           userSem.setMax(publicUserLimits.concurrency);
