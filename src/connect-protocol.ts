@@ -28,6 +28,18 @@ export function generateConnectTicket(): string {
   return `${CONNECT_TICKET_PREFIX}${b64url}`;
 }
 
+/**
+ * Computes the sustained outgoing RPS advertised to AMDL clients via GET /status.
+ * AMDL 2.7.3+ governs its client token bucket by `maxRequestsPerSecond` (and does
+ * not enforce `maxRequestsPerMinute`), so capping below `perMinute / 60` with a
+ * 15% sliding-window/jitter margin ensures continuous downloads never trip the
+ * server's minute quota (e.g., 360 RPM -> 5 req/s; 720 RPM sponsor -> 10 req/s).
+ */
+function advertisedSustainedRps(edgeQps: number, originQps: number, perMinute: number): number {
+  const safeRpmRps = Math.max(1, Math.floor((Math.max(1, perMinute) * 0.85) / 60));
+  return Math.max(1, Math.min(edgeQps, originQps, safeRpmRps));
+}
+
 export function computeStatusLimitsFromConfig(
   accessProfile: AccessProfile,
   tier: TgUserTier | "" | undefined,
@@ -45,12 +57,15 @@ export function computeStatusLimitsFromConfig(
         tier: "unlimited",
       };
     }
-    const maxRps = Math.max(1, Math.min(eff.edgeQps, eff.originQps));
+    const perMinute = Math.max(1, eff.perMinute);
+    const edgeQps = Math.max(1, eff.edgeQps);
+    const originQps = Math.max(1, eff.originQps);
+    const maxRps = advertisedSustainedRps(edgeQps, originQps, perMinute);
     return {
       maxConcurrency: eff.concurrency,
       maxRequestsPerSecond: maxRps,
-      maxRequestsPerMinute: Math.max(1, eff.perMinute),
-      edgeRequestsPerSecond: Math.max(1, eff.edgeQps),
+      maxRequestsPerMinute: perMinute,
+      edgeRequestsPerSecond: edgeQps,
       tier: resolvedTier,
     };
   }
@@ -58,10 +73,11 @@ export function computeStatusLimitsFromConfig(
   const demoConc = Math.max(1, Math.min(globalConc, limits.ipConcurrency));
   const demoEdgeQps = Math.max(1, limits.ipEdgeQps);
   const demoOriginQps = Math.max(1, limits.ipOriginQps);
+  const demoPerMin = Math.max(1, limits.ipPerMinute);
   return {
     maxConcurrency: demoConc,
-    maxRequestsPerSecond: Math.max(1, Math.min(demoEdgeQps, demoOriginQps)),
-    maxRequestsPerMinute: Math.max(1, limits.ipPerMinute),
+    maxRequestsPerSecond: advertisedSustainedRps(demoEdgeQps, demoOriginQps, demoPerMin),
+    maxRequestsPerMinute: demoPerMin,
     edgeRequestsPerSecond: demoEdgeQps,
     tier: "demo",
   };
@@ -104,7 +120,7 @@ export function computeStatusLimitsFromEdgeMeta(
     const perMinute = Math.max(1, (edgeMeta.publicLimits.userPerMinute || 360) * rateMult);
     return {
       maxConcurrency: conc,
-      maxRequestsPerSecond: Math.max(1, Math.min(edgeQps, originQps)),
+      maxRequestsPerSecond: advertisedSustainedRps(edgeQps, originQps, perMinute),
       maxRequestsPerMinute: perMinute,
       edgeRequestsPerSecond: edgeQps,
       tier: resolvedTier,
@@ -117,7 +133,7 @@ export function computeStatusLimitsFromEdgeMeta(
   const demoPerMin = Math.max(1, edgeMeta.limits.ipPerMinute || 360);
   return {
     maxConcurrency: demoConc,
-    maxRequestsPerSecond: Math.max(1, Math.min(demoEdgeQps, demoOriginQps)),
+    maxRequestsPerSecond: advertisedSustainedRps(demoEdgeQps, demoOriginQps, demoPerMin),
     maxRequestsPerMinute: demoPerMin,
     edgeRequestsPerSecond: demoEdgeQps,
     tier: "demo",
