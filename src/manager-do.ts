@@ -2225,12 +2225,42 @@ export class HiroManagerCoordinator {
       }
       const resourceKey = extractResourceKey(routeKind, upstreamPath, adamId);
       const affinityKey = extractAffinityKey(routeKind, upstreamPath, adamId);
+      const trackAffinityKey = adamId && adamId !== "0" ? adamId : "";
+      const fallbackAffinityKey = routeKind === "lyrics" ? trackAffinityKey : "";
+      const secondaryAffinityKey = routeKind === "lyrics" ? trackAffinityKey : "";
+      const isTrackProbeRoute =
+        routeKind === "m3u8" ||
+        routeKind === "lyrics" ||
+        routeKind === "key" ||
+        routeKind === "mv-key" ||
+        routeKind === "webplayback" ||
+        routeKind === "license" ||
+        routeKind === "classic";
+
+      const distinctNativeRegions = new Set(
+        allSources.filter((s) => s.enabled && s.kind === "native").flatMap((s) => s.regions),
+      ).size;
+      const effectiveMaxAttempts = Math.min(6, Math.max(this.maxRetryAttempts, distinctNativeRegions));
 
       const tried = new Set<string>();
       let triedRelay = false;
       let preferPrimary = false;
       let catalogProbed = false;
       let allowedRegions: ReadonlySet<string> | null = null;
+      let preNarrowedFromCache = false;
+      if (isTrackProbeRoute && !targetInstance && !targetRegion && adamId && adamId !== "0") {
+        const allEnabledRegions = [...new Set(allSources.filter((s) => s.enabled).flatMap((s) => s.regions))];
+        const cachedMatched = this.catalogProbe.getCachedMatchingRegions({
+          adamId,
+          regions: allEnabledRegions,
+          needLyrics: routeKind === "lyrics",
+          preferMv: routeKind === "mv-key",
+        });
+        if (cachedMatched && cachedMatched.size > 0) {
+          allowedRegions = cachedMatched;
+          preNarrowedFromCache = true;
+        }
+      }
       let attempts = 0;
       let lastRes: RelayResult | null = null;
       let lastPrimaryRes: RelayResult | null = null;
@@ -2242,12 +2272,12 @@ export class HiroManagerCoordinator {
 
       for (;;) {
         const allowRelayFallbackAttempt =
-          attempts === this.maxRetryAttempts &&
+          attempts === effectiveMaxAttempts &&
           !triedRelay &&
           !nativeOnly &&
           !targetInstance &&
           allSources.some((s) => s.enabled && s.kind === "relay" && !tried.has(s.id));
-        if (attempts >= this.maxRetryAttempts && !allowRelayFallbackAttempt) break;
+        if (attempts >= effectiveMaxAttempts && !allowRelayFallbackAttempt) break;
         const loopNow = this.now();
         if (attempts > 0 && loopNow >= retryDeadline) break;
 
@@ -2260,6 +2290,7 @@ export class HiroManagerCoordinator {
           routeKind,
           resourceKey,
           affinityKey,
+          fallbackAffinityKey,
           allowedRegions,
           region: targetRegion,
           instance: targetInstance,
@@ -2289,6 +2320,7 @@ export class HiroManagerCoordinator {
                 routeKind,
                 resourceKey,
                 affinityKey,
+                fallbackAffinityKey,
                 allowedRegions,
                 region: targetRegion,
                 instance: targetInstance,
@@ -2370,6 +2402,7 @@ export class HiroManagerCoordinator {
           routeKind,
           resourceKey,
           affinityKey,
+          secondaryAffinityKey,
           targetRegion,
           isPeer,
           latencyMs,
@@ -2427,6 +2460,11 @@ export class HiroManagerCoordinator {
           return res;
         }
         if (outcome.kind === "not-found") {
+          if (preNarrowedFromCache) {
+            // If a cached region hint still returned 404, fail open to remaining untried sources.
+            allowedRegions = null;
+            preNarrowedFromCache = false;
+          }
           if (isPeer) {
             preferPrimary = true;
           }
@@ -2434,10 +2472,10 @@ export class HiroManagerCoordinator {
             !catalogProbed &&
             !targetInstance &&
             !(isPeer && targetRegion) &&
-            (routeKind === "m3u8" || routeKind === "lyrics") &&
+            isTrackProbeRoute &&
             adamId &&
             adamId !== "0" &&
-            attempts < this.maxRetryAttempts &&
+            attempts < effectiveMaxAttempts &&
             nowAfter < retryDeadline
           ) {
             const untriedEnabled = allSources.filter((s) => s.enabled && !tried.has(s.id));
@@ -2457,6 +2495,7 @@ export class HiroManagerCoordinator {
                 adamId,
                 regions: untriedRegions,
                 needLyrics: routeKind === "lyrics",
+                preferMv: routeKind === "mv-key",
                 timeoutMs: probeTimeoutMs,
               });
               const probeLatencyMs = Math.max(0, this.now() - probeStart);

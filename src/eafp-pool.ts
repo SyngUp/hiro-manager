@@ -129,6 +129,7 @@ export interface SelectCandidateOptions {
   routeKind: WrapperRouteKind;
   resourceKey: string;
   affinityKey?: string;
+  fallbackAffinityKey?: string;
   allowedRegions?: ReadonlySet<string> | null;
   region: string;
   instance: string;
@@ -454,6 +455,7 @@ export class EafpPoolTracker {
       routeKind: WrapperRouteKind;
       resourceKey: string;
       affinityKey?: string;
+      secondaryAffinityKey?: string;
       targetRegion: string;
       isPeer: boolean;
       latencyMs: number;
@@ -474,6 +476,15 @@ export class EafpPoolTracker {
     if (opts.affinityKey) {
       this.setAffinity(opts.affinityKey, source.id, opts.now + AFFINITY_TTL_MS);
     }
+    // Cross-endpoint seeding (e.g. /lyrics success seeds bare adamId affinity for follow-up /key
+    // when not already set, without ever letting a /lyrics 404 clear bare adamId affinity).
+    if (
+      opts.secondaryAffinityKey &&
+      opts.secondaryAffinityKey !== opts.affinityKey &&
+      !this.getAffinity(opts.secondaryAffinityKey, opts.now)
+    ) {
+      this.setAffinity(opts.secondaryAffinityKey, source.id, opts.now + AFFINITY_TTL_MS);
+    }
     if (opts.isPeer && opts.targetRegion) {
       for (const peerRegion of source.regions) {
         this.blindSuspends.delete(this.suspendKey(opts.targetRegion, peerRegion, opts.routeKind));
@@ -488,6 +499,7 @@ export class EafpPoolTracker {
       routeKind: WrapperRouteKind;
       resourceKey: string;
       affinityKey?: string;
+      secondaryAffinityKey?: string;
       targetRegion: string;
       isPeer: boolean;
       latencyMs: number;
@@ -702,8 +714,10 @@ export class EafpPoolTracker {
       strategy: RoutingStrategy,
       allowAffinity = true,
     ): { source: UnifiedSource; reason: string } | null => {
-      if (allowAffinity && opts.affinityKey) {
-        const preferredId = this.getAffinity(opts.affinityKey, opts.now);
+      if (allowAffinity) {
+        const preferredId =
+          (opts.affinityKey ? this.getAffinity(opts.affinityKey, opts.now) : null) ??
+          (opts.fallbackAffinityKey ? this.getAffinity(opts.fallbackAffinityKey, opts.now) : null);
         if (preferredId) {
           const pref = pool.find(
             (s) => s.id === preferredId && !this.isCoolingDown(s.id, opts.now) && !isResourceDenied(s),

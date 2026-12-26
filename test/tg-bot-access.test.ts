@@ -1548,7 +1548,7 @@ test("daily-miss-exhausted clients are blocked at Edge with zero DO /relay calls
 });
 
 test("auto-ban escalates 24h -> 7d on sustained 429 bursts, rejects with 403 at Edge, and supports /_admin/bans IPv6 /48 management", async () => {
-  let fakeNow = Date.parse("2026-12-25T03:00:00Z");
+  let fakeNow = Date.now();
   const sharedSql = makeSql();
   const h = makeHarness({
     sql: sharedSql,

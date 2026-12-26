@@ -4,8 +4,9 @@ import test from "node:test";
 
 import { extractResourceKey } from "../src/eafp-pool.ts";
 import { HiroManagerCoordinator } from "../src/manager-do.ts";
+import type { NativeEngineLike } from "../src/native-engine.ts";
 import { parseWrapperRoute } from "../src/policy.ts";
-import type { SqlStorageLike, WorkerEnv } from "../src/types.ts";
+import type { NativeAccountView, SqlStorageLike, WorkerEnv } from "../src/types.ts";
 import { handleFetch } from "../src/worker.ts";
 
 function makeDoSqlAdapter(): SqlStorageLike {
@@ -795,7 +796,8 @@ test("probe-on-miss Apple Catalog lookup narrows multi-region /m3u8 retries, sho
   assert.deepEqual(upstreamHits, ["us.example:/m3u8", "jp.example:/m3u8"]);
   assert.equal(catalogHits.length, 3); // gb, cn, jp (skipped already-exhausted us)
 
-  // 2. /lyrics for the same lyric-less song 99901: tries US (404) -> reuses cached catalog (0 new catalog calls!) -> short-circuits immediately with 0 retries!
+  // 2. /lyrics for the same lyric-less JP-exclusive song 99901: cross-endpoint adamId affinity skips US and
+  //    goes straight to JP (404) -> reuses cached catalog (0 new catalog calls!) -> short-circuits immediately with 0 retries!
   upstreamHits.length = 0;
   catalogHits.length = 0;
   const lyr1 = await handleFetch(
@@ -805,8 +807,8 @@ test("probe-on-miss Apple Catalog lookup narrows multi-region /m3u8 retries, sho
     { cache: null },
   );
   assert.equal(lyr1.status, 404);
-  assert.deepEqual(upstreamHits, ["us.example:/lyrics"]);
-  assert.equal(catalogHits.length, 0);
+  assert.deepEqual(upstreamHits, ["jp.example:/lyrics"]);
+  assert.deepEqual(catalogHits, ["/v1/catalog/us/songs/99901"]);
 
   // 3. /m3u8 for JP music-video 99902: songs return 404 -> falls back to music-videos probe -> jumps straight to JP!
   upstreamHits.length = 0;
@@ -1173,4 +1175,194 @@ test("hybrid pool balances evenly across native accounts via EAFP and uses remot
   );
   assert.equal(pinned.status, 200);
   assert.deepEqual(relayHits, ["9401"]);
+});
+
+test("cross-region /key catalog probe, cached probe pre-narrowing, /lyrics->/key affinity seeding, and 4-native-region retry coverage", async () => {
+  const nativeHits: string[] = [];
+  const relayHits: string[] = [];
+  const catalogHits: string[] = [];
+  const fakeJwt = "eyJhbGciOiJFUzI1NiJ9.eyJleHAiOjQ3OTAwMDAwMDB9.sig";
+  let allowCatalogProbe = true;
+
+  const accounts: NativeAccountView[] = [
+    { id: "nat-us", username: "us@example.com", region: "us", dsid: "1", storefront: "143441-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: true },
+    { id: "nat-jp", username: "jp@example.com", region: "jp", dsid: "2", storefront: "143462-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: false },
+    { id: "nat-id", username: "id@example.com", region: "id", dsid: "3", storefront: "143476-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: false },
+    { id: "nat-cn", username: "cn@example.com", region: "cn", dsid: "4", storefront: "143465-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: false },
+  ];
+  const compactKey = {
+    code: 0,
+    msg: "SUCCESS",
+    data: { arch: "aes128cbc", key: "AAAAAAAAAAAAAAAAAAAAAA", iv: "AAAAAAAAAAAAAAAAAAAAAA" },
+  };
+  const ownerByTrack: Record<string, string> = {
+    "6835775127": "nat-cn", // CN-only
+    "777001": "nat-id",     // ID-only (SWRR picks nat-jp first after nat-us, forcing a probe)
+    "888001": "relay-in",   // Relay-only (IN)
+    "999001": "nat-cn",     // CN-only with probe disabled
+  };
+
+  const nativeEngine: NativeEngineLike = {
+    async listAccounts() { return accounts; },
+    async loginAccount() { throw new Error("unused"); },
+    async importAccount() { throw new Error("unused"); },
+    async exportAccount() { throw new Error("unused"); },
+    async setDefaultAccount() { return accounts; },
+    async removeAccount() { return accounts; },
+    async checkAccount() { return { valid: true, subscription: { active: true, state: "active" } }; },
+    async listDeviceSlots() { return { slots: [] } as never; },
+    async removeDeviceSlot() { return { slots: [] } as never; },
+    async executeWrapperRequest(routeKind, upstreamPath, selector) {
+      const u = new URL(`https://native.internal${upstreamPath}`);
+      const adamId = u.searchParams.get("adamId") || "";
+      nativeHits.push(`${selector}:${routeKind}:${adamId}`);
+      if (ownerByTrack[adamId] !== selector) {
+        return {
+          status: 404,
+          contentType: "application/json",
+          bodyText: JSON.stringify({ code: 404, msg: "not in region" }),
+          keyFormat: "",
+        };
+      }
+      if (routeKind === "lyrics") {
+        return {
+          status: 200,
+          contentType: "application/json",
+          bodyText: JSON.stringify({ code: 0, msg: "SUCCESS", data: { lyrics: "<tt>ok</tt>" } }),
+          keyFormat: "",
+        };
+      }
+      return {
+        status: 200,
+        contentType: "application/json",
+        bodyText: JSON.stringify(compactKey),
+        keyFormat: "aes128cbc",
+      };
+    },
+  };
+
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100", IP_PER_MINUTE: "200" },
+    {
+      sql: makeDoSqlAdapter(),
+      nativeEngine,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        if (u.hostname === "music.apple.com") {
+          if (!allowCatalogProbe) return new Response("fail", { status: 503 });
+          if (u.pathname === "/") {
+            return new Response('<script src="/assets/index~abc123.js"></script>', { status: 200 });
+          }
+          return new Response(`const token="${fakeJwt}";`, { status: 200 });
+        }
+        if (u.hostname === "amp-api.music.apple.com") {
+          if (!allowCatalogProbe) return new Response("fail", { status: 503 });
+          catalogHits.push(u.pathname);
+          const m = /^\/v1\/catalog\/([^/]+)\/songs\/([^/]+)$/.exec(u.pathname);
+          if (m) {
+            const [, reg, id] = m;
+            const owner = ownerByTrack[id!];
+            const ok =
+              (owner === "nat-cn" && reg === "cn") ||
+              (owner === "nat-id" && reg === "id") ||
+              (owner === "relay-in" && reg === "in");
+            if (ok) {
+              return new Response(JSON.stringify({ data: [{ id, attributes: { hasLyrics: true } }] }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ errors: [{ status: "404", code: "40400" }] }), { status: 404 });
+          }
+        }
+        if (u.hostname === "relay-in.example") {
+          const adamId = u.searchParams.get("adamId") || "";
+          relayHits.push(`${u.pathname}:${adamId}`);
+          return new Response(JSON.stringify(compactKey), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    },
+  );
+  coordinator.relaySources.upsert({ name: "Relay IN+CN", url: "https://relay-in.example", regions: ["in", "cn"] });
+  coordinator.configStore.save({ defaultSourceId: "nat-us", routingStrategy: "round-robin" });
+  const env = makeEnv(coordinator);
+
+  // 1. /key arrives FIRST on CN-only track 6835775127 -> misses once on nat-us -> Catalog Probe narrows to CN -> attempt #2 hits nat-cn directly (0 relay hits!).
+  const kCn = await handleFetch(
+    new Request("https://hiro.example/key?adamId=6835775127&format=aes128cbc&uri=skd://itunes.apple.com/P1/s1/e1", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(kCn.status, 200);
+  assert.equal(kCn.headers.get("x-relay-attempts"), "2");
+  assert.deepEqual(nativeHits, ["nat-us:key:6835775127", "nat-cn:key:6835775127"]);
+  assert.equal(relayHits.length, 0);
+
+  // 2. Follow-up /lyrics for 6835775127 hits nat-cn on attempt #1 (0ms cached probe + affinity, 0 new catalog calls!).
+  nativeHits.length = 0;
+  catalogHits.length = 0;
+  const lCn = await handleFetch(
+    new Request("https://hiro.example/lyrics?adamId=6835775127&language=zh-Hans-CN", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(lCn.status, 200);
+  assert.equal(lCn.headers.get("x-relay-attempts"), "1");
+  assert.deepEqual(nativeHits, ["nat-cn:lyrics:6835775127"]);
+  assert.equal(catalogHits.length, 0);
+
+  // 3. /lyrics arrives FIRST on ID-only track 777001 -> misses on nat-jp -> probes to nat-id (2 attempts), and follow-up /key hits nat-id on attempt #1!
+  nativeHits.length = 0;
+  const lId = await handleFetch(
+    new Request("https://hiro.example/lyrics?adamId=777001&language=id-ID", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(lId.status, 200);
+  assert.equal(lId.headers.get("x-relay-attempts"), "2");
+  nativeHits.length = 0;
+  catalogHits.length = 0;
+  const kId = await handleFetch(
+    new Request("https://hiro.example/key?adamId=777001&format=aes128cbc&uri=skd://itunes.apple.com/P2/s1/e2", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(kId.status, 200);
+  assert.equal(kId.headers.get("x-relay-attempts"), "1");
+  assert.deepEqual(nativeHits, ["nat-id:key:777001"]);
+  assert.equal(catalogHits.length, 0);
+
+  // 4. Relay-only IN track 888001 on /key: 1 native 404 -> Catalog Probe narrows to {"in"} -> jumps STRAIGHT to relay on attempt #2 (skips remaining 3 natives!).
+  nativeHits.length = 0;
+  relayHits.length = 0;
+  const kIn = await handleFetch(
+    new Request("https://hiro.example/key?adamId=888001&format=aes128cbc&uri=skd://itunes.apple.com/P3/s1/e3", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(kIn.status, 200);
+  assert.equal(kIn.headers.get("x-relay-attempts"), "2");
+  assert.equal(nativeHits.length, 1);
+  assert.deepEqual(relayHits, ["/key:888001"]);
+
+  // 5. Even when Catalog Probe is unavailable, 4 distinct native regions scale effectiveMaxAttempts to 4 so nat-cn still succeeds without spilling to relay!
+  allowCatalogProbe = false;
+  coordinator.catalogProbe.clear();
+  nativeHits.length = 0;
+  relayHits.length = 0;
+  const kNoProbe = await handleFetch(
+    new Request("https://hiro.example/key?adamId=999001&format=aes128cbc&uri=skd://itunes.apple.com/P4/s1/e4", { headers: PUBLIC_HEADERS }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(kNoProbe.status, 200);
+  assert.equal(relayHits.length, 0);
+  assert.ok(nativeHits.includes("nat-cn:key:999001"));
 });

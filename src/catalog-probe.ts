@@ -338,10 +338,52 @@ export class CatalogProbe {
     return { anySucceeded, matched };
   }
 
+  /**
+   * Pure in-memory 0ms lookup reusing prior CatalogProbe results across endpoints
+   * (e.g. `/lyrics` or `/m3u8` already discovered a track is CN/JP-exclusive, so a
+   * follow-up `/key` or `/classic` jumps straight to matching regions on attempt #1).
+   * Returns `null` unless at least one region is cached as matching AND at least one
+   * region is cached as unavailable (leaving global tracks free to EAFP load-balance).
+   */
+  getCachedMatchingRegions(opts: {
+    adamId: string;
+    regions: readonly string[];
+    needLyrics: boolean;
+    preferMv?: boolean;
+  }): Set<string> | null {
+    const adamId = String(opts.adamId || "").trim();
+    const uniqueRegions = [...new Set(opts.regions.map((r) => r.trim().toLowerCase()).filter(Boolean))];
+    if (!adamId || adamId === "0" || uniqueRegions.length < 2) return null;
+
+    const now = this.now();
+    const checkKind = (mv: boolean): Set<string> | null => {
+      const matched = new Set<string>();
+      let unavailableCount = 0;
+      for (const region of uniqueRegions) {
+        const info = this.getCached(`${mv ? "mv" : "song"}/${region}/${adamId}`, now);
+        if (!info) continue;
+        if (info.available) {
+          if (!opts.needLyrics || info.hasLyrics) {
+            matched.add(region);
+          }
+        } else {
+          unavailableCount++;
+        }
+      }
+      return matched.size > 0 && unavailableCount > 0 ? matched : null;
+    };
+
+    if (opts.preferMv) {
+      return checkKind(true) ?? checkKind(false);
+    }
+    return checkKind(false) ?? (opts.needLyrics ? null : checkKind(true));
+  }
+
   async probeMatchingRegions(opts: {
     adamId: string;
     regions: readonly string[];
     needLyrics: boolean;
+    preferMv?: boolean;
     timeoutMs?: number;
   }): Promise<CatalogProbeResult> {
     const adamId = String(opts.adamId || "").trim();
@@ -356,30 +398,31 @@ export class CatalogProbe {
       return { ok: false, matchedRegions: new Set(), anyProbed: false };
     }
 
-    const songProbe = await this.probeRegionsForKind(
+    const firstMv = Boolean(opts.preferMv);
+    const firstProbe = await this.probeRegionsForKind(
       adamId,
       uniqueRegions,
-      false,
+      firstMv,
       opts.needLyrics,
       token,
       timeoutMs,
     );
-    if (songProbe.matched.size > 0 || opts.needLyrics) {
+    if (firstProbe.matched.size > 0 || opts.needLyrics) {
       return {
-        ok: songProbe.anySucceeded,
-        matchedRegions: songProbe.matched,
+        ok: firstProbe.anySucceeded,
+        matchedRegions: firstProbe.matched,
         anyProbed: true,
       };
     }
 
-    // For /m3u8, fall back to music-videos only when song lookups succeeded without a match.
-    if (!songProbe.anySucceeded) {
+    // Fall back to the alternate kind (songs <-> music-videos) only when the first probe succeeded without a match.
+    if (!firstProbe.anySucceeded) {
       return { ok: false, matchedRegions: new Set(), anyProbed: true };
     }
-    const mvProbe = await this.probeRegionsForKind(adamId, uniqueRegions, true, false, token, timeoutMs);
+    const secondProbe = await this.probeRegionsForKind(adamId, uniqueRegions, !firstMv, false, token, timeoutMs);
     return {
-      ok: songProbe.anySucceeded || mvProbe.anySucceeded,
-      matchedRegions: mvProbe.matched,
+      ok: firstProbe.anySucceeded || secondProbe.anySucceeded,
+      matchedRegions: secondProbe.matched,
       anyProbed: true,
     };
   }
