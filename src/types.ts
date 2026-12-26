@@ -46,6 +46,7 @@ export interface CacheLike {
 }
 
 export interface ExecutionContextLike {
+  readonly access?: ExecutionContext["access"];
   waitUntil?(promise: Promise<unknown>): void;
 }
 

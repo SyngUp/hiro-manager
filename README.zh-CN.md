@@ -400,7 +400,7 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
   - 未配置 `ADMIN_PASSWORD`（且未启用 `ALLOW_CF_ACCESS=true`）时，`/admin` 与 `/_admin/*` 默认返回 `503` 关闭写入口。
   - `GET /admin` 服务端直判登录态，未登录时不触发无意义的 `401` 控制台报错，登录切换零额外往返。
   - 浏览器会话采用 WebCrypto HMAC-SHA256 常量时间校验 → 签名 `HttpOnly; SameSite=Strict` Cookie（HTTPS 下自动带 `Secure`，24 小时有效），所有写接口强制校验同源 `Origin` / `Sec-Fetch-Site` 防 CSRF。
-  - 自动化/CLI 可使用 `Authorization: Bearer <ADMIN_PASSWORD>`，也支持开启 `ALLOW_CF_ACCESS=true` 接入 Cloudflare Access。
+  - 自动化/CLI 可使用 `Authorization: Bearer <ADMIN_PASSWORD>`。使用 Cloudflare Access 时，需在每个管理域名上同时保护 `/admin` 与 `/_admin/*`（含挂载前缀），并开启 `ALLOW_CF_ACCESS=true`。Worker 通过 [`ctx.access.getIdentity()`](https://developers.cloudflare.com/workers/configuration/cloudflare-access/) 获取已验证邮箱，仅提供身份请求头无法登录。
   - 公网接口严格白名单（`GET` `/status`、`/m3u8`、`/key`、`/lyrics`、`/webplayback`、`/classic` 及仅限 `/license` 的 `POST`）；`/token` 永久拦截（`404`），杜绝原生 `mediaUserToken` 外泄。
 
 - **独立域名 API Key 与内置 Telegram Bot（双入口模式）**：
@@ -412,14 +412,14 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 
 ## 配置与部署
 
-部署仅需配置 **1 个** Worker Secret（`ADMIN_PASSWORD`），其余原生 Apple ID 账号、远程桥接、输出格式与限流策略均在 `/admin` 中动态管理并持久化到 DO SQLite。
+使用密码登录时配置 `ADMIN_PASSWORD`，仅使用 Cloudflare Access 时可省略。原生 Apple ID 账号、远程桥接、输出格式与限流策略均在 `/admin` 中动态管理并持久化到 DO SQLite。
 
 ### Secrets 与环境变量
 
 | 名称 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `ADMIN_PASSWORD` | Secret | *（启用 `/admin` 必填）* | 控制台登录密码与 Bearer Token |
-| `ALLOW_CF_ACCESS` | Text | `false` | 是否信任 Cloudflare Access 身份请求头 |
+| `ADMIN_PASSWORD` | Secret | *（启用 Access 时可选）* | 控制台登录密码与 Bearer Token |
+| `ALLOW_CF_ACCESS` | Text | `false` | 允许通过 Cloudflare Access 已验证身份登录管理后台 |
 | `ALLOWED_ORIGINS` | Text | `https://demo.amdl.dev` | 逗号分隔的 CORS 白名单（可在 `/admin` 修改） |
 | `ENFORCE_ORIGIN` | Text | `true` | 是否拒绝缺少 `Origin` 头的公网直连请求 |
 | `DO_INSTANCE_NAME` | Text | `hiro-manager` | Durable Object 单例名称（留空使用默认值） |

@@ -114,6 +114,61 @@ test("admin panel fails closed without ADMIN_PASSWORD, signs HttpOnly cookies, a
   assert.ok(!localCookie.includes("Secure"));
 });
 
+test("Cloudflare Access uses the current invocation's verified email for admin HTML, sessions and APIs", async () => {
+  const settings = {
+    ADMIN_PASSWORD: "",
+    ALLOW_CF_ACCESS: "true",
+    MOUNT_PREFIX: "/wrapper",
+    PUBLIC_API_HOSTS: "hm.example",
+  };
+  const env = makeEnv(new HiroManagerCoordinator(settings, { sql: makeDoSqlAdapter() }), settings);
+  const headers = { "cf-access-authenticated-user-email": "untrusted@example.com" };
+  const ctx = { access: { aud: "admin", getIdentity: async () => ({ email: "admin@example.com" }) } };
+  for (const base of ["https://hiro.example", "https://demo.amdl.dev/wrapper"]) {
+    const page = new Request(base + "/admin", { headers });
+    const session = new Request(base + "/_admin/auth/session", { headers });
+    const overview = new Request(base + "/_admin/overview", { headers });
+    assert.match(await (await handleFetch(page, env, ctx)).text(), /data-admin-auth="1"/);
+    assert.deepEqual(await (await handleFetch(session, env, ctx)).json(), {
+      ok: true, enabled: true, authenticated: true, user: "admin@example.com", method: "cf-access",
+    });
+    assert.equal((await handleFetch(overview, env, ctx)).status, 200);
+    const sameOrigin = new Request(base + "/_admin/cache/purge", {
+      method: "POST", headers: { origin: new URL(base).origin }, body: "{}",
+    });
+    assert.equal((await handleFetch(sameOrigin, env, ctx)).status, 200);
+
+    assert.match(await (await handleFetch(page, env)).text(), /data-admin-auth="0"/);
+    assert.deepEqual(await (await handleFetch(session, env)).json(), {
+      ok: true, enabled: true, authenticated: false,
+    });
+    assert.equal((await handleFetch(overview, env)).status, 401);
+    const write = new Request(base + "/_admin/cache/purge", {
+      method: "POST", headers: { origin: "https://other.example" }, body: "{}",
+    });
+    assert.equal((await handleFetch(write, env, ctx)).status, 403);
+  }
+  assert.equal((await handleFetch(new Request("https://hm.example/_admin/overview"), env, ctx)).status, 404);
+});
+
+test("Cloudflare Access fails closed on missing identity and reports identity lookup failures", async () => {
+  const env = { ALLOW_CF_ACCESS: "true" };
+  const request = new Request("https://hiro.example/_admin/overview", {
+    headers: { "cf-access-authenticated-user-email": "untrusted@example.com" },
+  });
+  for (const identity of [undefined, {}, { email: "  " }]) {
+    const ctx = { access: { aud: "admin", getIdentity: async () => identity } };
+    assert.equal((await handleFetch(request, env, ctx)).status, 401);
+  }
+  const ctx = { access: { aud: "admin", getIdentity: async () => { throw new Error("identity unavailable"); } } };
+  for (const path of ["/admin", "/_admin/auth/session", "/_admin/overview"]) {
+    const res = await handleFetch(new Request("https://hiro.example" + path), env, ctx);
+    assert.equal(res.status, 503);
+  }
+  const passwordOnly = { ADMIN_PASSWORD: "secret", ALLOW_CF_ACCESS: "false" };
+  assert.equal((await handleFetch(request, passwordOnly, ctx)).status, 401);
+});
+
 test("root path redirects GET/HEAD directly to /admin while preserving query string and rejecting non-read methods", async () => {
   const coordinator = new HiroManagerCoordinator({}, { sql: makeDoSqlAdapter() });
   const env = makeEnv(coordinator);

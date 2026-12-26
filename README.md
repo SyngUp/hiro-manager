@@ -400,7 +400,7 @@ Input sources and output key formats are completely independent:
   - `/admin` and `/_admin/*` are disabled (`503`) unless `ADMIN_PASSWORD` (or `ALLOW_CF_ACCESS=true`) is configured.
   - SSR auth check on `GET /admin` eliminates unauthenticated boot-time `401` noise and enables 0-RTT login transitions.
   - Browser sessions use constant-time HMAC-SHA256 verification → signed `HttpOnly; SameSite=Strict` cookie (`Secure` on HTTPS, 24 h TTL) + same-origin `Origin` / `Sec-Fetch-Site` CSRF checks on all mutations.
-  - CLI/automation supports `Authorization: Bearer <ADMIN_PASSWORD>`; optional Cloudflare Access via `ALLOW_CF_ACCESS=true`.
+  - CLI automation can use `Authorization: Bearer <ADMIN_PASSWORD>`. For Cloudflare Access, protect both `/admin` and `/_admin/*` on each admin host, including any mount prefix, and set `ALLOW_CF_ACCESS=true`. The Worker requires an email from [`ctx.access.getIdentity()`](https://developers.cloudflare.com/workers/configuration/cloudflare-access/) for Access sign-in. Request headers alone cannot authenticate an admin.
   - Strict public API allowlist (`GET` `/status`, `/m3u8`, `/key`, `/lyrics`, `/webplayback`, `/classic`, plus `POST /license` only); `/token` is always blocked (`404`) so native `mediaUserToken`s are never exposed publicly.
 
 - **Standalone API Key Domain & Built-in Telegram Bot (Dual-Profile Mode)**:
@@ -412,14 +412,14 @@ Input sources and output key formats are completely independent:
 
 ## Configuration & Deployment
 
-Only **one** Worker Secret (`ADMIN_PASSWORD`) is required to deploy; all native Apple ID accounts, remote Wrapper bridges, output formats, and rate limits are managed dynamically in `/admin` and persisted in DO SQLite.
+Use `ADMIN_PASSWORD` for password sign-in or omit it for an Access-only deployment. Native Apple ID accounts, remote Wrapper bridges, output formats, and rate limits are managed in `/admin` and persisted in DO SQLite.
 
 ### Secrets & Environment Variables
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `ADMIN_PASSWORD` | Secret | *(required for `/admin`)* | Admin console password & Bearer token |
-| `ALLOW_CF_ACCESS` | Text | `false` | Accept Cloudflare Access identity headers on `/admin` |
+| `ADMIN_PASSWORD` | Secret | *(optional with Access)* | Admin console password & Bearer token |
+| `ALLOW_CF_ACCESS` | Text | `false` | Enable admin sign-in with a verified Cloudflare Access identity |
 | `ALLOWED_ORIGINS` | Text | `https://demo.amdl.dev` | Comma-separated allowed CORS origins (editable in `/admin`) |
 | `ENFORCE_ORIGIN` | Text | `true` | Reject public API calls missing an `Origin` header |
 | `DO_INSTANCE_NAME` | Text | `hiro-manager` | Durable Object singleton name (leave empty for default) |

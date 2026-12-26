@@ -1080,16 +1080,18 @@ async function handleAdminRoutes(
   const method = request.method.toUpperCase();
   const meta = extractRequestMeta(request, url);
   const cookiePath = basePath || "/";
+  const authenticate = () => checkAdminAuth(request, env, Date.now(), ctx?.access);
 
   if (path === "/admin") {
     if (method !== "GET" && method !== "HEAD") {
       return adminJson(405, { ok: false, msg: "Method not allowed" });
     }
     const enabled = isAdminEnabled(env);
-    const authenticated = enabled ? (await checkAdminAuth(request, env)).ok : false;
+    const auth = enabled ? await authenticate() : null;
+    if (auth && !auth.ok && auth.status === 503) return adminJson(auth.status, { ok: false, msg: auth.msg });
     const html = renderAdminHtml({
       adminEnabled: enabled,
-      authenticated,
+      authenticated: auth?.ok ?? false,
       origin: `${url.origin}${basePath}`,
       basePath,
     });
@@ -1112,7 +1114,8 @@ async function handleAdminRoutes(
     if (!isAdminEnabled(env)) {
       return adminJson(200, { ok: true, enabled: false, authenticated: false });
     }
-    const auth = await checkAdminAuth(request, env);
+    const auth = await authenticate();
+    if (!auth.ok && auth.status === 503) return adminJson(auth.status, { ok: false, msg: auth.msg });
     return adminJson(200, {
       ok: true,
       enabled: true,
@@ -1213,7 +1216,7 @@ async function handleAdminRoutes(
     return adminJson(200, { ok: true }, { "set-cookie": clearAdminCookie(request, cookiePath) });
   }
 
-  const auth = await checkAdminAuth(request, env);
+  const auth = await authenticate();
   if (!auth.ok) {
     if (auth.status === 401 || auth.status === 403) {
       recordEdgeLogInIsolate(

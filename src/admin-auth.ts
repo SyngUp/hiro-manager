@@ -125,6 +125,7 @@ export async function checkAdminAuth(
   request: Request,
   env?: Partial<WorkerEnv>,
   nowMs = Date.now(),
+  access?: ExecutionContext["access"],
 ): Promise<AdminAuthResult> {
   if (!isAdminEnabled(env)) {
     return {
@@ -134,12 +135,15 @@ export async function checkAdminAuth(
     };
   }
 
-  const method = request.method.toUpperCase();
-  const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
-
-  if (isCfAccessAllowed(env)) {
-    const email = (request.headers.get("cf-access-authenticated-user-email") || "").trim();
-    if (email) return { ok: true, method: "cf-access", user: email };
+  if (isCfAccessAllowed(env) && access) {
+    let identity: CloudflareAccessIdentity | undefined;
+    try {
+      identity = await access.getIdentity();
+    } catch {
+      return { ok: false, status: 503, msg: "Cloudflare Access identity unavailable" };
+    }
+    const email = typeof identity?.email === "string" ? identity.email.trim() : "";
+    if (email) return checkBrowserOrigin(request) ?? { ok: true, method: "cf-access", user: email };
   }
 
   const secret = getAdminSecret(env);
@@ -180,7 +184,12 @@ export async function checkAdminAuth(
     return { ok: false, status: 401, msg: "Admin session expired" };
   }
 
-  if (isMutating) {
+  return checkBrowserOrigin(request) ?? { ok: true, method: "cookie", user: "admin", exp: payload.exp };
+}
+
+function checkBrowserOrigin(request: Request): Extract<AdminAuthResult, { ok: false }> | null {
+  const method = request.method.toUpperCase();
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
     const reqOrigin = new URL(request.url).origin;
     const origin = (request.headers.get("origin") || "").trim();
     const fetchSite = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
@@ -192,5 +201,5 @@ export async function checkAdminAuth(
     }
   }
 
-  return { ok: true, method: "cookie", user: "admin", exp: payload.exp };
+  return null;
 }
