@@ -1366,3 +1366,356 @@ test("cross-region /key catalog probe, cached probe pre-narrowing, /lyrics->/key
   assert.equal(relayHits.length, 0);
   assert.ok(nativeHits.includes("nat-cn:key:999001"));
 });
+
+test("per-subject dynamic region preference binds Demo by IP and TG users by API key, avoids single-region gaps without collapsing peer SWRR, and never promotes relays", async () => {
+  let now = 3_000_000;
+  const nativeHits: string[] = [];
+  const relayHits: string[] = [];
+  const fakeJwt = `eyJhbGciOiJFUzI1NiJ9.${Buffer.from(JSON.stringify({ exp: Math.floor((now + 86_400_000) / 1000) })).toString("base64url")}.sig`;
+
+  const nativeAccounts: NativeAccountView[] = [
+    { id: "nat-us", username: "us@example.com", region: "us", dsid: "1", storefront: "143441-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: true },
+    { id: "nat-cn", username: "cn@example.com", region: "cn", dsid: "2", storefront: "143465-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: false },
+    { id: "nat-au", username: "au@example.com", region: "au", dsid: "3", storefront: "143460-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: false },
+    { id: "nat-jp", username: "jp@example.com", region: "jp", dsid: "4", storefront: "143462-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: false },
+  ];
+
+  // Track availability catalog:
+  // 1001..1002 = CN-only; 2001..2004 & 5002 = global (all 4 natives);
+  // 3001..3007 = global-minus-CN (us/au/jp); 4001..4002 = JP-only; 5001 = IN relay-only.
+  const allowedByTrack = (adamId: string): string[] => {
+    if (adamId.startsWith("100")) return ["cn"];
+    if (adamId.startsWith("300")) return ["us", "au", "jp"];
+    if (adamId.startsWith("400")) return ["jp"];
+    if (adamId === "5001") return ["in"];
+    return ["us", "cn", "au", "jp"];
+  };
+
+  const nativeEngine: NativeEngineLike = {
+    async listAccounts() { return nativeAccounts; },
+    async loginAccount() { throw new Error("unused"); },
+    async importAccount() { throw new Error("unused"); },
+    async exportAccount() { throw new Error("unused"); },
+    async setDefaultAccount() { return nativeAccounts; },
+    async removeAccount() { return nativeAccounts; },
+    async checkAccount() { return { valid: true, subscription: { active: true, state: "active" } }; },
+    async listDeviceSlots() { return { slots: [] } as never; },
+    async removeDeviceSlot() { return { slots: [] } as never; },
+    async executeWrapperRequest(_routeKind, upstreamPath, selector) {
+      const u = new URL(`https://native.internal${upstreamPath}`);
+      const adamId = u.searchParams.get("adamId") || "";
+      const acc = nativeAccounts.find((a) => a.id === selector)!;
+      nativeHits.push(`${selector}:${adamId}`);
+      if (allowedByTrack(adamId).includes(acc.region)) {
+        return {
+          status: 200,
+          contentType: "application/json; charset=utf-8",
+          bodyText: JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId, m3u8: `https://cdn/${acc.region}/${adamId}.m3u8` } }),
+          keyFormat: "",
+        };
+      }
+      return {
+        status: 404,
+        contentType: "application/json; charset=utf-8",
+        bodyText: JSON.stringify({ code: 404, msg: "not available in region" }),
+        keyFormat: "",
+      };
+    },
+  };
+
+  const coordinator = new HiroManagerCoordinator(
+    {
+      ALLOWED_ORIGINS: "https://demo.amdl.dev",
+      PUBLIC_API_HOSTS: "hm.amdl.dev",
+      IP_EDGE_QPS: "100",
+      IP_ORIGIN_QPS: "100",
+      IP_PER_MINUTE: "1000",
+      PUBLIC_USER_EDGE_QPS: "100",
+      PUBLIC_USER_ORIGIN_QPS: "100",
+      PUBLIC_USER_PER_MINUTE: "1000",
+    },
+    {
+      sql: makeDoSqlAdapter(),
+      now: () => now,
+      nativeEngine,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        if (u.hostname === "music.apple.com") {
+          if (u.pathname === "/") return new Response('<script src="/assets/index~abc.js"></script>', { status: 200 });
+          return new Response(`const token="${fakeJwt}";`, { status: 200 });
+        }
+        if (u.hostname === "amp-api.music.apple.com") {
+          const m = /^\/v1\/catalog\/([^/]+)\/songs\/([^/]+)$/.exec(u.pathname);
+          if (m) {
+            const [, reg, id] = m;
+            if (allowedByTrack(id!).includes(reg!)) {
+              return new Response(JSON.stringify({ data: [{ id, attributes: { hasLyrics: true } }] }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ errors: [{ status: "404", code: "40400" }] }), { status: 404 });
+          }
+        }
+        if (u.hostname === "relay-in.example") {
+          const adamId = u.searchParams.get("adamId") || "";
+          relayHits.push(adamId);
+          return new Response(
+            JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId, m3u8: `https://cdn/in/${adamId}.m3u8` } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    },
+  );
+  coordinator.relaySources.upsert({ name: "Relay IN", url: "https://relay-in.example", regions: ["in"] });
+  coordinator.configStore.save({ defaultSourceId: "nat-us", routingStrategy: "round-robin" });
+  const env = makeEnv(coordinator, { PUBLIC_API_HOSTS: "hm.amdl.dev" });
+
+  // A. Demo IP A learns CN-exclusive preference after 1 failover; next CN-only track hits nat-cn on attempt #1.
+  const demoIpA = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.10" };
+  const rA1 = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=1001", { headers: demoIpA }), env, null, { cache: null });
+  assert.equal(rA1.status, 200);
+  assert.equal(rA1.headers.get("x-relay-attempts"), "2");
+  assert.equal(coordinator.eafp.getSubjectPreferenceSnapshot("ip:198.51.100.10", now).cn, 2);
+
+  nativeHits.length = 0;
+  const rA2 = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=1002", { headers: demoIpA }), env, null, { cache: null });
+  assert.equal(rA2.status, 200);
+  assert.equal(rA2.headers.get("x-relay-attempts"), "1");
+  assert.deepEqual(nativeHits, ["nat-cn:1002"]);
+
+  // B. Demo IP B plays 4 global songs -> zero 404s, stays unaffected by IP A, evenly balances 4 native regions (anti-Matthew-effect).
+  const demoIpB = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.20" };
+  nativeHits.length = 0;
+  for (const id of ["2001", "2002", "2003", "2004"]) {
+    const r = await handleFetch(new Request(`https://demo.amdl.dev/m3u8?adamId=${id}`, { headers: demoIpB }), env, null, { cache: null });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-relay-attempts"), "1");
+  }
+  const bAccounts = new Set(nativeHits.map((h) => h.split(":")[0]));
+  assert.equal(bAccounts.size, 4);
+  assert.deepEqual(coordinator.eafp.getSubjectPreferenceSnapshot("ip:198.51.100.20", now), {});
+
+  // C. Demo IP C hits CN catalog gap on Western track 3001 -> deprioritizes CN (-2) while keeping us/au/jp tied in SWRR!
+  const demoIpC = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.30" };
+  // Ensure attempt #1 lands on nat-cn by advancing SWRR until cn is next, or simply trigger until cn 404s once.
+  for (let i = 0; i < 4; i++) {
+    const r = await handleFetch(new Request(`https://demo.amdl.dev/m3u8?adamId=300${i}`, { headers: demoIpC }), env, null, { cache: null });
+    assert.equal(r.status, 200);
+    if (coordinator.eafp.getSubjectPreferenceSnapshot("ip:198.51.100.30", now).cn !== undefined) break;
+  }
+  const snapC = coordinator.eafp.getSubjectPreferenceSnapshot("ip:198.51.100.30", now);
+  assert.equal(snapC.cn, -2);
+  assert.equal(snapC.us, undefined);
+  assert.equal(snapC.au, undefined);
+  assert.equal(snapC.jp, undefined);
+
+  // Subsequent 6 Western tracks for IP C skip nat-cn completely (0 failovers) and balance across all 3 peers (us/au/jp)!
+  nativeHits.length = 0;
+  for (const id of ["3004", "3005", "3006", "3007", "3008", "3009"]) {
+    const r = await handleFetch(new Request(`https://demo.amdl.dev/m3u8?adamId=${id}`, { headers: demoIpC }), env, null, { cache: null });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-relay-attempts"), "1");
+  }
+  const cCounts: Record<string, number> = {};
+  for (const h of nativeHits) {
+    const acc = h.split(":")[0]!;
+    cCounts[acc] = (cCounts[acc] || 0) + 1;
+  }
+  assert.equal(cCounts["nat-cn"] ?? 0, 0);
+  assert.equal(nativeHits.length, 6);
+  assert.ok((cCounts["nat-us"] ?? 0) >= 1 && (cCounts["nat-au"] ?? 0) >= 1 && (cCounts["nat-jp"] ?? 0) >= 1);
+
+  // In steady state, the next 3 Western tracks hit each of us/au/jp exactly once (strict 3-way SWRR).
+  nativeHits.length = 0;
+  for (const id of ["3010", "3011", "3012"]) {
+    const r = await handleFetch(new Request(`https://demo.amdl.dev/m3u8?adamId=${id}`, { headers: demoIpC }), env, null, { cache: null });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-relay-attempts"), "1");
+  }
+  assert.deepEqual(new Set(nativeHits.map((h) => h.split(":")[0])), new Set(["nat-us", "nat-au", "nat-jp"]));
+
+  // D. TG Public user binds preference to API key / tgUserId (follows user across IP changes!).
+  const issued = await coordinator.tgStore.getOrCreateUser(
+    { tgUserId: "424242", tgUsername: "jpopfan", tgDisplayName: "JPop Fan" },
+    "admin-secret-password",
+    now,
+  );
+  assert.ok(issued.apiKey);
+  const rTg1 = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=4001", {
+      headers: {
+        authorization: `Bearer ${issued.apiKey}`,
+        "cf-connecting-ip": "203.0.113.1",
+      },
+    }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(rTg1.status, 200);
+  assert.equal(coordinator.eafp.getSubjectPreferenceSnapshot("tg:424242", now).jp, 2);
+
+  // Same TG user switches IP (e.g. mobile -> WiFi) -> next JP-only track hits nat-jp on attempt #1!
+  nativeHits.length = 0;
+  const rTg2 = await handleFetch(
+    new Request("https://hm.amdl.dev/m3u8?adamId=4002", {
+      headers: {
+        authorization: `Bearer ${issued.apiKey}`,
+        "cf-connecting-ip": "203.0.113.99",
+      },
+    }),
+    env,
+    null,
+    { cache: null },
+  );
+  assert.equal(rTg2.status, 200);
+  assert.equal(rTg2.headers.get("x-relay-attempts"), "1");
+  assert.deepEqual(nativeHits, ["nat-jp:4002"]);
+
+  // E. Relay rescue for IN-only track 5001 NEVER promotes relay ahead of healthy native accounts for next song.
+  const demoIpD = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.40" };
+  relayHits.length = 0;
+  const rRelay = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=5001", { headers: demoIpD }), env, null, { cache: null });
+  assert.equal(rRelay.status, 200);
+  assert.deepEqual(relayHits, ["5001"]);
+  assert.deepEqual(coordinator.eafp.getSubjectPreferenceSnapshot("ip:198.51.100.40", now), {});
+
+  relayHits.length = 0;
+  nativeHits.length = 0;
+  const rAfterRelay = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=5002", { headers: demoIpD }), env, null, { cache: null });
+  assert.equal(rAfterRelay.status, 200);
+  assert.equal(relayHits.length, 0);
+  assert.equal(nativeHits.length, 1);
+});
+
+test("per-subject preference unwinds on album switch, expires on TTL, spills over on overload, and treats GeoIP as a mild cold-start hint", async () => {
+  let now = 4_000_000;
+  const nativeHits: string[] = [];
+  const fakeJwt = `eyJhbGciOiJFUzI1NiJ9.${Buffer.from(JSON.stringify({ exp: Math.floor((now + 86_400_000) / 1000) })).toString("base64url")}.sig`;
+
+  const nativeAccounts: NativeAccountView[] = [
+    { id: "nat-us", username: "us@example.com", region: "us", dsid: "1", storefront: "143441-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: true },
+    { id: "nat-cn", username: "cn@example.com", region: "cn", dsid: "2", storefront: "143465-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: false },
+    { id: "nat-au", username: "au@example.com", region: "au", dsid: "3", storefront: "143460-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: false },
+    { id: "nat-jp", username: "jp@example.com", region: "jp", dsid: "4", storefront: "143462-1,31", guid: "", hasAmpToken: true, subscription: null, isDefault: false },
+  ];
+
+  const allowedByTrack = (adamId: string): string[] => {
+    if (adamId.startsWith("600")) return ["cn"];
+    if (adamId.startsWith("700")) return ["jp"];
+    return ["us", "cn", "au", "jp"];
+  };
+
+  const nativeEngine: NativeEngineLike = {
+    async listAccounts() { return nativeAccounts; },
+    async loginAccount() { throw new Error("unused"); },
+    async importAccount() { throw new Error("unused"); },
+    async exportAccount() { throw new Error("unused"); },
+    async setDefaultAccount() { return nativeAccounts; },
+    async removeAccount() { return nativeAccounts; },
+    async checkAccount() { return { valid: true, subscription: { active: true, state: "active" } }; },
+    async listDeviceSlots() { return { slots: [] } as never; },
+    async removeDeviceSlot() { return { slots: [] } as never; },
+    async executeWrapperRequest(_routeKind, upstreamPath, selector) {
+      const u = new URL(`https://native.internal${upstreamPath}`);
+      const adamId = u.searchParams.get("adamId") || "";
+      const acc = nativeAccounts.find((a) => a.id === selector)!;
+      nativeHits.push(`${selector}:${adamId}`);
+      if (allowedByTrack(adamId).includes(acc.region)) {
+        return {
+          status: 200,
+          contentType: "application/json; charset=utf-8",
+          bodyText: JSON.stringify({ code: 0, msg: "SUCCESS", data: { adamId, m3u8: `https://cdn/${acc.region}/${adamId}.m3u8` } }),
+          keyFormat: "",
+        };
+      }
+      return {
+        status: 404,
+        contentType: "application/json; charset=utf-8",
+        bodyText: JSON.stringify({ code: 404, msg: "not found" }),
+        keyFormat: "",
+      };
+    },
+  };
+
+  const coordinator = new HiroManagerCoordinator(
+    { ALLOWED_ORIGINS: "https://demo.amdl.dev", IP_EDGE_QPS: "100", IP_ORIGIN_QPS: "100", IP_PER_MINUTE: "1000" },
+    {
+      sql: makeDoSqlAdapter(),
+      now: () => now,
+      nativeEngine,
+      fetchImpl: async (input) => {
+        const u = new URL(String(input));
+        if (u.hostname === "music.apple.com") {
+          if (u.pathname === "/") return new Response('<script src="/assets/index~abc.js"></script>', { status: 200 });
+          return new Response(`const token="${fakeJwt}";`, { status: 200 });
+        }
+        if (u.hostname === "amp-api.music.apple.com") {
+          const m = /^\/v1\/catalog\/([^/]+)\/songs\/([^/]+)$/.exec(u.pathname);
+          if (m) {
+            const [, reg, id] = m;
+            if (allowedByTrack(id!).includes(reg!)) {
+              return new Response(JSON.stringify({ data: [{ id, attributes: { hasLyrics: true } }] }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ errors: [{ status: "404", code: "40400" }] }), { status: 404 });
+          }
+        }
+        return new Response("not found", { status: 404 });
+      },
+    },
+  );
+  coordinator.configStore.save({ defaultSourceId: "nat-us", routingStrategy: "round-robin" });
+  const env = makeEnv(coordinator);
+
+  // 1. Cold-start GeoIP weak hint: CN user playing 9 global songs gives CN a mild 3/9 edge without starving us/au/jp!
+  const cnGeoHeaders = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.70", "cf-ipcountry": "CN" };
+  nativeHits.length = 0;
+  for (let i = 1; i <= 9; i++) {
+    const r = await handleFetch(new Request(`https://demo.amdl.dev/m3u8?adamId=800${i}`, { headers: cnGeoHeaders }), env, null, { cache: null });
+    assert.equal(r.status, 200);
+  }
+  const geoCounts: Record<string, number> = {};
+  for (const h of nativeHits) {
+    const acc = h.split(":")[0]!;
+    geoCounts[acc] = (geoCounts[acc] || 0) + 1;
+  }
+  assert.equal(geoCounts["nat-cn"], 3);
+  assert.equal(geoCounts["nat-us"], 2);
+  assert.equal(geoCounts["nat-au"], 2);
+  assert.equal(geoCounts["nat-jp"], 2);
+
+  // 2. Album switch: learn CN preference (+2), then switch to JP-only track 7001 -> CN unwinds to 0 and JP jumps to +2!
+  const switchHeaders = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.80", "cf-ipcountry": "IN" };
+  const rCn1 = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=6001", { headers: switchHeaders }), env, null, { cache: null });
+  assert.equal(rCn1.status, 200);
+  assert.equal(coordinator.eafp.getSubjectPreferenceSnapshot("ip:198.51.100.80", now).cn, 2);
+
+  const rJp1 = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=7001", { headers: switchHeaders }), env, null, { cache: null });
+  assert.equal(rJp1.status, 200);
+  const snapAfterSwitch = coordinator.eafp.getSubjectPreferenceSnapshot("ip:198.51.100.80", now);
+  assert.equal(snapAfterSwitch.cn, undefined);
+  assert.equal(snapAfterSwitch.jp, 2);
+
+  // Next JP-only track 7002 hits nat-jp immediately on attempt #1 (behavioral learning overrides GeoIP "IN")!
+  nativeHits.length = 0;
+  const rJp2 = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=7002", { headers: switchHeaders }), env, null, { cache: null });
+  assert.equal(rJp2.status, 200);
+  assert.equal(rJp2.headers.get("x-relay-attempts"), "1");
+  assert.deepEqual(nativeHits, ["nat-jp:7002"]);
+
+  // 3. Overload guard: when preferred nat-jp has 3 in-flight requests ahead of idle peers, spill over to an idle native peer!
+  coordinator.eafp.beginAttempt("nat-jp", now, "m3u8");
+  coordinator.eafp.beginAttempt("nat-jp", now, "m3u8");
+  coordinator.eafp.beginAttempt("nat-jp", now, "m3u8");
+  nativeHits.length = 0;
+  const rSpill = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=9001", { headers: switchHeaders }), env, null, { cache: null });
+  assert.equal(rSpill.status, 200);
+  assert.notEqual(nativeHits[0], "nat-jp:9001");
+  coordinator.eafp.endAttempt("nat-jp", "m3u8");
+  coordinator.eafp.endAttempt("nat-jp", "m3u8");
+  coordinator.eafp.endAttempt("nat-jp", "m3u8");
+
+  // 4. TTL expiry: after 31 minutes idle, learned preference expires cleanly.
+  now += 31 * 60_000;
+  assert.deepEqual(coordinator.eafp.getSubjectPreferenceSnapshot("ip:198.51.100.80", now), {});
+});

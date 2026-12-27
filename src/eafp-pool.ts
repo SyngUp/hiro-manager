@@ -16,6 +16,23 @@ const MAX_DENY_ENTRIES = 4096;
 const MAX_AFFINITY_ENTRIES = 8192;
 const HARD_DEGRADE_STREAK = 3;
 
+const SUBJECT_PREF_HALF_LIFE_MS = 20 * 60_000;
+const SUBJECT_PREF_TTL_MS = 30 * 60_000;
+const MAX_SUBJECT_PREFS = 4096;
+const SUBJECT_PREF_MIN_SCORE = -6;
+const SUBJECT_PREF_MAX_SCORE = 6;
+const SUBJECT_PREF_POS_THRESHOLD = 0.75;
+const SUBJECT_PREF_NEG_THRESHOLD = -0.75;
+const SUBJECT_PREF_EPSILON = 0.05;
+const SUBJECT_PREF_MAX_INFLIGHT_LEAD = 2;
+const ISO_COUNTRY_RE = /^[a-z]{2}$/;
+
+function normalizeGeoCountry(raw?: string): string {
+  const code = String(raw || "").trim().toLowerCase();
+  if (!ISO_COUNTRY_RE.test(code) || code === "xx" || code === "t1") return "";
+  return code;
+}
+
 interface SourceHealthRecord {
   inFlight: number;
   playbackInFlight: number;
@@ -131,6 +148,8 @@ export interface SelectCandidateOptions {
   affinityKey?: string;
   fallbackAffinityKey?: string;
   allowedRegions?: ReadonlySet<string> | null;
+  subjectKey?: string;
+  clientCountry?: string;
   region: string;
   instance: string;
   hasExplicitLanguage?: boolean;
@@ -221,12 +240,19 @@ interface AffinityRecord {
   sourceId: string;
   expiresAt: number;
 }
+
+interface SubjectPrefRecord {
+  scores: Map<string, number>;
+  updatedAt: number;
+}
+
 export class EafpPoolTracker {
   private readonly records = new Map<string, SourceHealthRecord>();
   private readonly sourceMinute = new Map<string, number[]>();
   private readonly resourceDenies = new Map<string, number>();
   private readonly resourceAffinity = new Map<string, AffinityRecord>();
   private readonly blindSuspends = new Map<string, number>();
+  private readonly subjectPrefs = new Map<string, SubjectPrefRecord>();
   private readonly playbackWaiters = new Map<string, Set<() => void>>();
 
   private ensureRecord(sourceId: string): SourceHealthRecord {
@@ -583,6 +609,7 @@ export class EafpPoolTracker {
       this.resourceDenies.clear();
       this.resourceAffinity.clear();
       this.blindSuspends.clear();
+      this.subjectPrefs.clear();
       return;
     }
     const rec = this.records.get(sourceId);
@@ -622,6 +649,11 @@ export class EafpPoolTracker {
     }
     for (const [k, exp] of this.blindSuspends) {
       if (exp <= now) this.blindSuspends.delete(k);
+    }
+    for (const [k, pref] of this.subjectPrefs) {
+      if (now - pref.updatedAt >= SUBJECT_PREF_TTL_MS) {
+        this.subjectPrefs.delete(k);
+      }
     }
     for (const id of [...this.sourceMinute.keys()]) {
       this.pruneSourceMinute(id, now);
@@ -751,7 +783,44 @@ export class EafpPoolTracker {
       if (!opts.region) {
         const eligible = poolOrdered.filter((s) => !isResourceDenied(s));
         const pool = eligible.length > 0 ? eligible : poolOrdered;
-        const chosen = rankPool(pool, opts.strategy, eligible.length > 0);
+
+        // Track-level affinity always wins first (keeps follow-up /lyrics <-> /key on the exact source).
+        if (eligible.length > 0) {
+          const preferredId =
+            (opts.affinityKey ? this.getAffinity(opts.affinityKey, opts.now) : null) ??
+            (opts.fallbackAffinityKey ? this.getAffinity(opts.fallbackAffinityKey, opts.now) : null);
+          if (preferredId) {
+            const pref = pool.find(
+              (s) => s.id === preferredId && !this.isCoolingDown(s.id, opts.now) && !isResourceDenied(s),
+            );
+            if (pref) return { source: pref, isPeer: false, reason: withTag("affinity") };
+          }
+        }
+
+        // Dynamic per-subject region preference (strictly within the native pool under round-robin,
+        // never overriding explicit region/instance or CatalogProbe-narrowed allowedRegions).
+        const canApplySubjectPref =
+          eligible.length > 1 &&
+          opts.strategy === "round-robin" &&
+          !opts.allowedRegions &&
+          pool.every((s) => s.kind === "native");
+        if (canApplySubjectPref) {
+          const prefPick = this.pickNativeWithSubjectPreference(
+            pool,
+            opts.subjectKey || "",
+            opts.clientCountry || "",
+            opts.now,
+          );
+          if (prefPick) {
+            return {
+              source: prefPick.source,
+              isPeer: false,
+              reason: withTag(prefPick.reason),
+            };
+          }
+        }
+
+        const chosen = rankPool(pool, opts.strategy, false);
         return chosen
           ? {
               source: chosen.source,
@@ -874,7 +943,12 @@ export class EafpPoolTracker {
     return pickWithinPool(nativeOrdered) ?? pickWithinPool(relayOrdered, "relay-fallback");
   }
 
-  private rankBest(candidates: UnifiedSource[], strategy: RoutingStrategy, now: number): UnifiedSource | null {
+  private rankBest(
+    candidates: UnifiedSource[],
+    strategy: RoutingStrategy,
+    now: number,
+    geoHintCountry = "",
+  ): UnifiedSource | null {
     if (candidates.length === 0) return null;
     if (candidates.length === 1) return candidates[0]!;
 
@@ -886,12 +960,16 @@ export class EafpPoolTracker {
       const degraded = Boolean(rec && cooldown > 0 && rec.hardDegraded);
       const tier = degraded ? 2 : cooldown > 0 ? 1 : 0;
       if (tier < bestTier) bestTier = tier;
+      const baseWeight = effectiveSourceWeight(cand);
+      const weight = geoHintCountry
+        ? baseWeight * (cand.regions.includes(geoHintCountry) ? 3 : 2)
+        : baseWeight;
       return {
         cand,
         tier,
         cooldown,
         load: rec ? rec.inFlight : 0,
-        weight: effectiveSourceWeight(cand),
+        weight,
       };
     });
 
@@ -955,6 +1033,227 @@ export class EafpPoolTracker {
     }
     this.ensureRecord(bestEntry.cand.id).currentWeight -= totalWeight;
     return bestEntry.cand;
+  }
+
+  /**
+   * Learns per-subject (Demo IP / TG user) native-region affinity strictly from cross-region
+   * availability discrepancies (404 -> native rescue / CatalogProbe split). Ordinary global 200s
+   * never call this, preventing self-reinforcing load-balance collapse.
+   */
+  recordSubjectRegionSignal(
+    subjectKey: string,
+    opts: {
+      matchedRegions?: ReadonlySet<string> | null;
+      missingRegions?: ReadonlySet<string> | null;
+      notFoundRegions?: ReadonlySet<string> | null;
+      winningRegions?: readonly string[];
+      now: number;
+    },
+  ): void {
+    const key = String(subjectKey || "").trim();
+    if (!key) return;
+
+    const deltas = new Map<string, number>();
+    const addDelta = (region: string, delta: number) => {
+      const r = region.trim().toLowerCase();
+      if (!r || !delta) return;
+      deltas.set(r, (deltas.get(r) ?? 0) + delta);
+    };
+
+    const scores = this.getDecayedSubjectScores(key, opts.now, true) ?? new Map<string, number>();
+
+    const matched = opts.matchedRegions;
+    const missing = opts.missingRegions;
+    if (matched && missing && matched.size > 0 && missing.size > 0) {
+      if (matched.size === 1 && missing.size === 1) {
+        for (const r of matched) addDelta(r, 1.5);
+        for (const r of missing) addDelta(r, -1.5);
+      } else if (matched.size === 1) {
+        // Single-region exclusive track (e.g. CN-only or JP-only): strongly boost that region,
+        // and unwind any stale positive preference on native regions that just returned 404.
+        for (const r of matched) addDelta(r, 2.0);
+        if (opts.notFoundRegions) {
+          for (const r of opts.notFoundRegions) {
+            const norm = r.trim().toLowerCase();
+            if (!norm || matched.has(norm)) continue;
+            const prev = scores.get(norm) ?? 0;
+            if (prev > 0) {
+              addDelta(norm, -Math.min(prev, 2.0));
+            }
+          }
+        }
+      } else if (missing.size === 1) {
+        // Single-region catalog gap (e.g. CN missing a global track): only deprioritize the gap
+        // so all remaining peer regions stay tied and continue smooth SWRR load balancing.
+        for (const r of missing) addDelta(r, -2.0);
+      } else {
+        for (const r of matched) addDelta(r, 0.75);
+        for (const r of missing) addDelta(r, -0.75);
+      }
+    } else if (opts.notFoundRegions && opts.notFoundRegions.size > 0 && opts.winningRegions && opts.winningRegions.length > 0) {
+      const winSet = new Set(opts.winningRegions.map((r) => r.trim().toLowerCase()).filter(Boolean));
+      for (const r of opts.notFoundRegions) {
+        const norm = r.trim().toLowerCase();
+        if (norm && !winSet.has(norm)) addDelta(norm, -1.2);
+      }
+      for (const r of winSet) addDelta(r, 0.8);
+    }
+
+    if (deltas.size === 0) return;
+
+    for (const [region, delta] of deltas) {
+      const next = Math.max(
+        SUBJECT_PREF_MIN_SCORE,
+        Math.min(SUBJECT_PREF_MAX_SCORE, (scores.get(region) ?? 0) + delta),
+      );
+      if (Math.abs(next) < SUBJECT_PREF_EPSILON) {
+        scores.delete(region);
+      } else {
+        scores.set(region, next);
+      }
+    }
+
+    if (scores.size === 0) {
+      this.subjectPrefs.delete(key);
+      return;
+    }
+
+    if (this.subjectPrefs.has(key)) this.subjectPrefs.delete(key);
+    this.subjectPrefs.set(key, { scores, updatedAt: opts.now });
+    while (this.subjectPrefs.size > MAX_SUBJECT_PREFS) {
+      const oldest = this.subjectPrefs.keys().next().value;
+      if (oldest === undefined) break;
+      this.subjectPrefs.delete(oldest);
+    }
+  }
+
+  getSubjectPreferenceSnapshot(subjectKey: string, now = Date.now()): Record<string, number> {
+    const key = String(subjectKey || "").trim();
+    if (!key) return {};
+    const scores = this.getDecayedSubjectScores(key, now, false);
+    if (!scores) return {};
+    const out: Record<string, number> = {};
+    for (const [r, v] of scores) {
+      out[r] = Math.round(v * 1000) / 1000;
+    }
+    return out;
+  }
+
+  private getDecayedSubjectScores(
+    subjectKey: string,
+    now: number,
+    touchLru: boolean,
+  ): Map<string, number> | null {
+    const entry = this.subjectPrefs.get(subjectKey);
+    if (!entry) return null;
+    const elapsed = Math.max(0, now - entry.updatedAt);
+    if (elapsed >= SUBJECT_PREF_TTL_MS) {
+      this.subjectPrefs.delete(subjectKey);
+      return null;
+    }
+    const factor = elapsed > 0 ? Math.pow(0.5, elapsed / SUBJECT_PREF_HALF_LIFE_MS) : 1;
+    const decayed = new Map<string, number>();
+    for (const [region, raw] of entry.scores) {
+      const val = raw * factor;
+      if (Math.abs(val) >= SUBJECT_PREF_EPSILON) {
+        decayed.set(region, val);
+      }
+    }
+    if (decayed.size === 0) {
+      this.subjectPrefs.delete(subjectKey);
+      return null;
+    }
+    if (touchLru) {
+      this.subjectPrefs.delete(subjectKey);
+      this.subjectPrefs.set(subjectKey, { scores: decayed, updatedAt: now });
+    }
+    return decayed;
+  }
+
+  private pickNativeWithSubjectPreference(
+    pool: UnifiedSource[],
+    subjectKey: string,
+    clientCountry: string,
+    now: number,
+  ): { source: UnifiedSource; reason: string } | null {
+    const healthy = pool.filter((s) => !this.isCoolingDown(s.id, now));
+    if (healthy.length < 2) return null;
+
+    const distinctRegions = new Set(healthy.flatMap((s) => s.regions));
+    if (distinctRegions.size < 2) return null;
+
+    const key = String(subjectKey || "").trim();
+    const scores = key ? this.getDecayedSubjectScores(key, now, false) : null;
+
+    if (scores && scores.size > 0) {
+      let minHealthyLoad = Infinity;
+      for (const s of healthy) {
+        const load = this.records.get(s.id)?.inFlight ?? 0;
+        if (load < minHealthyLoad) minHealthyLoad = load;
+      }
+
+      const preferred: Array<{ source: UnifiedSource; score: number }> = [];
+      const neutral: UnifiedSource[] = [];
+      const deprioritized: UnifiedSource[] = [];
+
+      for (const s of healthy) {
+        if (s.regions.length === 0) {
+          neutral.push(s);
+          continue;
+        }
+        let maxScore = -Infinity;
+        let allNegative = true;
+        for (const r of s.regions) {
+          const sc = scores.get(r) ?? 0;
+          if (sc > maxScore) maxScore = sc;
+          if (sc > SUBJECT_PREF_NEG_THRESHOLD) allNegative = false;
+        }
+        const load = this.records.get(s.id)?.inFlight ?? 0;
+        if (maxScore >= SUBJECT_PREF_POS_THRESHOLD && load <= minHealthyLoad + SUBJECT_PREF_MAX_INFLIGHT_LEAD) {
+          preferred.push({ source: s, score: maxScore });
+        } else if (allNegative) {
+          deprioritized.push(s);
+        } else {
+          neutral.push(s);
+        }
+      }
+
+      if (preferred.length > 0) {
+        let topScore = -Infinity;
+        for (const item of preferred) {
+          if (item.score > topScore) topScore = item.score;
+        }
+        const topBand = preferred
+          .filter((item) => item.score >= topScore - 0.5)
+          .map((item) => item.source);
+        const chosen = this.rankBest(topBand, "round-robin", now);
+        if (chosen) return { source: chosen, reason: "subject-pref" };
+      }
+
+      if (neutral.length > 0 && deprioritized.length > 0) {
+        const chosen = this.rankBest(neutral, "round-robin", now);
+        if (chosen) return { source: chosen, reason: "subject-avoid" };
+      }
+      return null;
+    }
+
+    // Cold-start weak GeoIP hint: only when no behavioral history exists yet, give the matching
+    // native region a gentle 3:2 SWRR weight edge (never hard-locking all traffic to one account).
+    const geo = normalizeGeoCountry(clientCountry);
+    if (geo) {
+      const geoMatched = healthy.filter((s) => s.regions.includes(geo));
+      if (geoMatched.length > 0 && geoMatched.length < healthy.length) {
+        const chosen = this.rankBest(healthy, "round-robin", now, geo);
+        if (chosen) {
+          return {
+            source: chosen,
+            reason: chosen.regions.includes(geo) ? "geo-hint" : "swrr",
+          };
+        }
+      }
+    }
+
+    return null;
   }
 
   private getAffinity(key: string, now: number): string | null {

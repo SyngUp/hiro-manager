@@ -2074,6 +2074,12 @@ export class HiroManagerCoordinator {
         }
       }
 
+      const subjectKey =
+        accessProfile === "public" && authUserId
+          ? `tg:${authUserId}`
+          : clientKey && clientKey !== "unknown"
+            ? `ip:${clientKey}`
+            : "";
       const trace = createEmptyPoolTrace();
       const flight = this.executePoolRequest(
         sources,
@@ -2088,6 +2094,8 @@ export class HiroManagerCoordinator {
           skipL2Write: noCache,
           trace,
           clientKey: telemetryClientKey,
+          subjectKey,
+          clientCountry: reqMeta.country,
           keyFormat: resolvedKeyFormat,
           requestBody: normalizedRequestBody,
           adamIdOverride: adamId,
@@ -2170,6 +2178,8 @@ export class HiroManagerCoordinator {
       skipL2Write?: boolean;
       trace?: PoolExecutionTrace;
       clientKey?: string;
+      subjectKey?: string;
+      clientCountry?: string;
       keyFormat?: string;
       requestBody?: string;
       adamIdOverride?: string;
@@ -2243,6 +2253,8 @@ export class HiroManagerCoordinator {
       const effectiveMaxAttempts = Math.min(6, Math.max(this.maxRetryAttempts, distinctNativeRegions));
 
       const tried = new Set<string>();
+      const notFoundNativeRegions = new Set<string>();
+      let probeMatchedRegions: ReadonlySet<string> | null = null;
       let triedRelay = false;
       let preferPrimary = false;
       let catalogProbed = false;
@@ -2292,6 +2304,8 @@ export class HiroManagerCoordinator {
           affinityKey,
           fallbackAffinityKey,
           allowedRegions,
+          subjectKey: opts.subjectKey,
+          clientCountry: opts.clientCountry,
           region: targetRegion,
           instance: targetInstance,
           hasExplicitLanguage,
@@ -2322,6 +2336,8 @@ export class HiroManagerCoordinator {
                 affinityKey,
                 fallbackAffinityKey,
                 allowedRegions,
+                subjectKey: opts.subjectKey,
+                clientCountry: opts.clientCountry,
                 region: targetRegion,
                 instance: targetInstance,
                 hasExplicitLanguage,
@@ -2435,6 +2451,35 @@ export class HiroManagerCoordinator {
         }
 
         if (outcome.kind === "success" || outcome.kind === "client-error") {
+          if (
+            outcome.kind === "success" &&
+            source.kind === "native" &&
+            opts.subjectKey &&
+            !targetRegion &&
+            !targetInstance &&
+            notFoundNativeRegions.size > 0
+          ) {
+            if (probeMatchedRegions) {
+              const allNativeRegions = new Set(
+                allSources.filter((s) => s.enabled && s.kind === "native").flatMap((s) => s.regions),
+              );
+              const matchedNative = new Set([...allNativeRegions].filter((r) => probeMatchedRegions!.has(r)));
+              const missingNative = new Set([...allNativeRegions].filter((r) => !probeMatchedRegions!.has(r)));
+              this.eafp.recordSubjectRegionSignal(opts.subjectKey, {
+                matchedRegions: matchedNative,
+                missingRegions: missingNative,
+                notFoundRegions: notFoundNativeRegions,
+                winningRegions: source.regions,
+                now: nowAfter,
+              });
+            } else {
+              this.eafp.recordSubjectRegionSignal(opts.subjectKey, {
+                notFoundRegions: notFoundNativeRegions,
+                winningRegions: source.regions,
+                now: nowAfter,
+              });
+            }
+          }
           this.telemetry.recordEvent({
             nowMs: nowAfter,
             routeKind,
@@ -2460,6 +2505,11 @@ export class HiroManagerCoordinator {
           return res;
         }
         if (outcome.kind === "not-found") {
+          if (source.kind === "native") {
+            for (const r of source.regions) {
+              if (r) notFoundNativeRegions.add(r);
+            }
+          }
           if (preNarrowedFromCache) {
             // If a cached region hint still returned 404, fail open to remaining untried sources.
             allowedRegions = null;
@@ -2511,6 +2561,7 @@ export class HiroManagerCoordinator {
               }
               if (probe.ok) {
                 allowedRegions = probe.matchedRegions;
+                probeMatchedRegions = probe.matchedRegions;
               }
             }
           }
