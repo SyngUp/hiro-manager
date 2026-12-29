@@ -576,6 +576,63 @@ test("optional R2 backup runs daily via DO alarm, backs up before truncation/exp
   assert.equal(store.query({ nowMs, limit: 50 }).stats.totalRows, 0); // Now safely deleted!
 });
 
+test("pre-truncate backup waits for a full unbacked batch and does not self-loop in the 90%-100% high-water band", async () => {
+  const sql = makeDoSqlAdapter();
+  let nowMs = Date.UTC(2026, 11, 29, 4, 0, 0);
+  // maxRows = 100 -> highWater = 90, minPreTruncateBatch = 10
+  const store = new EventLogStore(sql, { maxRows: 100, retentionMs: LOG_RETENTION_MS });
+  const bucket = makeMemoryR2Bucket();
+  const mgr = new LogBackupManager(store, {
+    bucket,
+    prefix: "hiro-manager/logs",
+    now: () => nowMs,
+    onBackupFinished: (result) => {
+      // Simulate real DO audit log appended immediately after each backup
+      store.append({
+        ts: nowMs,
+        category: "admin",
+        level: "info",
+        action: "admin.logs.backup",
+        status: 200,
+        summary: `R2 backup (${result.reason}): ${result.totalRows} rows`,
+      });
+    },
+  });
+
+  // 1. Fill 92 rows (>= highWater=90) and run one backup -> audit log leaves 1 unbacked row, total=93.
+  for (let i = 1; i <= 92; i++) {
+    store.append({ ts: nowMs + i * 100, category: "relay", level: "info", action: "m3u8", status: 200, summary: `r-${i}` });
+  }
+  const first = await mgr.maybeTriggerPreTruncation();
+  assert.ok(first && first.ok && first.reason === "pre-truncate");
+  assert.equal(first.totalRows, 92);
+  assert.equal(bucket.objects.size, 1);
+  assert.equal(store.countPendingBackup(), 1); // audit log row
+
+  // 2. Repeated sweeps with only 1..8 new rows in the 90%-100% band MUST NOT trigger tiny backups!
+  for (let i = 1; i <= 8; i++) {
+    nowMs += 60_000;
+    store.append({ ts: nowMs, category: "relay", level: "info", action: "key", status: 200, summary: `trickle-${i}` });
+    const trig = await mgr.maybeTriggerPreTruncation();
+    assert.equal(trig, null);
+  }
+  assert.equal(bucket.objects.size, 1);
+  assert.equal(store.countPendingBackup(), 9); // 1 audit + 8 trickle
+
+  // 3. The 10th unbacked row crosses minPreTruncateBatch=10 -> triggers one clean batch upload, then stays quiet again!
+  nowMs += 60_000;
+  store.append({ ts: nowMs, category: "relay", level: "info", action: "key", status: 200, summary: "trickle-9" });
+  const second = await mgr.maybeTriggerPreTruncation();
+  assert.ok(second && second.ok && second.reason === "pre-truncate");
+  assert.equal(second.totalRows, 10);
+  assert.equal(bucket.objects.size, 2);
+
+  // Immediately after, the new 1-row audit log must NOT trigger a 3rd backup!
+  nowMs += 60_000;
+  assert.equal(await mgr.maybeTriggerPreTruncation(), null);
+  assert.equal(bucket.objects.size, 2);
+});
+
 test("admin R2 backup APIs support manual trigger, archive listing, intact binary gzip download, and path-traversal rejection", async () => {
   const sql = makeDoSqlAdapter();
   const bucket = makeMemoryR2Bucket();

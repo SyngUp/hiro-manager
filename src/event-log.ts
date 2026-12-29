@@ -4,6 +4,7 @@ export const LOG_RETENTION_HOURS = 144;
 export const LOG_RETENTION_MS = LOG_RETENTION_HOURS * 3_600_000;
 const DEFAULT_MAX_LOG_ROWS = 50_000;
 const LOG_TRIM_BATCH = 1_000;
+const MAX_PRE_TRUNCATE_MIN_BATCH = 5_000;
 const MAX_DETAIL_JSON_BYTES = 16_384;
 
 export type LogCategory = "relay" | "edge" | "probe" | "admin";
@@ -532,6 +533,13 @@ export class EventLogStore {
     const cutoff = nowMs - this.retentionMs;
     const lastBackedUpId = this.getBackupState().lastBackedUpId;
     const highWater = Math.max(1, Math.floor(this.maxRows * 0.9));
+    // Require a meaningful batch of unbacked rows (10% of maxRows, capped at 5,000, min 2)
+    // before triggering pre-truncate so the 90%-100% hysteresis band and the backup audit
+    // log itself never create a self-triggering loop of tiny 2-row archives.
+    const minPreTruncateBatch = Math.min(
+      MAX_PRE_TRUNCATE_MIN_BATCH,
+      Math.max(2, Math.floor(this.maxRows * 0.1)),
+    );
 
     if (!this.sql) {
       let unbackedCount = 0;
@@ -543,13 +551,15 @@ export class EventLogStore {
         }
       }
       const totalRows = this.mem.length;
+      const blockingTruncation = totalRows > this.maxRows && unbackedCount >= highWater;
       return {
         lastBackedUpId,
         totalRows,
         maxRows: this.maxRows,
         unbackedCount,
         expiredUnbackedCount,
-        needsPreTruncate: totalRows >= highWater && unbackedCount > 0,
+        needsPreTruncate:
+          (totalRows >= highWater && unbackedCount >= minPreTruncateBatch) || blockingTruncation,
         needsPreExpire: expiredUnbackedCount > 0,
       };
     }
@@ -576,13 +586,15 @@ export class EventLogStore {
     } catch {
       // Best effort.
     }
+    const blockingTruncation = totalRows > this.maxRows && unbackedCount >= highWater;
     return {
       lastBackedUpId,
       totalRows,
       maxRows: this.maxRows,
       unbackedCount,
       expiredUnbackedCount,
-      needsPreTruncate: totalRows >= highWater && unbackedCount > 0,
+      needsPreTruncate:
+        (totalRows >= highWater && unbackedCount >= minPreTruncateBatch) || blockingTruncation,
       needsPreExpire: expiredUnbackedCount > 0,
     };
   }
