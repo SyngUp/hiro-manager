@@ -2095,7 +2095,6 @@ export class HiroManagerCoordinator {
           trace,
           clientKey: telemetryClientKey,
           subjectKey,
-          clientCountry: reqMeta.country,
           keyFormat: resolvedKeyFormat,
           requestBody: normalizedRequestBody,
           adamIdOverride: adamId,
@@ -2179,7 +2178,6 @@ export class HiroManagerCoordinator {
       trace?: PoolExecutionTrace;
       clientKey?: string;
       subjectKey?: string;
-      clientCountry?: string;
       keyFormat?: string;
       requestBody?: string;
       adamIdOverride?: string;
@@ -2305,7 +2303,6 @@ export class HiroManagerCoordinator {
           fallbackAffinityKey,
           allowedRegions,
           subjectKey: opts.subjectKey,
-          clientCountry: opts.clientCountry,
           region: targetRegion,
           instance: targetInstance,
           hasExplicitLanguage,
@@ -2337,7 +2334,6 @@ export class HiroManagerCoordinator {
                 fallbackAffinityKey,
                 allowedRegions,
                 subjectKey: opts.subjectKey,
-                clientCountry: opts.clientCountry,
                 region: targetRegion,
                 instance: targetInstance,
                 hasExplicitLanguage,

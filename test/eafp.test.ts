@@ -1588,7 +1588,7 @@ test("per-subject dynamic region preference binds Demo by IP and TG users by API
   assert.equal(nativeHits.length, 1);
 });
 
-test("per-subject preference unwinds on album switch, expires on TTL, spills over on overload, and treats GeoIP as a mild cold-start hint", async () => {
+test("per-subject preference unwinds on album switch, expires on TTL, spills over on overload, and stays purely behavior-driven without cold-start GeoIP bias", async () => {
   let now = 4_000_000;
   const nativeHits: string[] = [];
   const fakeJwt = `eyJhbGciOiJFUzI1NiJ9.${Buffer.from(JSON.stringify({ exp: Math.floor((now + 86_400_000) / 1000) })).toString("base64url")}.sig`;
@@ -1667,10 +1667,11 @@ test("per-subject preference unwinds on album switch, expires on TTL, spills ove
   coordinator.configStore.save({ defaultSourceId: "nat-us", routingStrategy: "round-robin" });
   const env = makeEnv(coordinator);
 
-  // 1. Cold-start GeoIP weak hint: CN user playing 9 global songs gives CN a mild 3/9 edge without starving us/au/jp!
+  // 1. Cold start stays purely behavior-driven: even with cf-ipcountry=CN, playing 8 global songs
+  //    balances evenly (2/2/2/2) across all 4 native accounts without premature GeoIP bias toward CN.
   const cnGeoHeaders = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.70", "cf-ipcountry": "CN" };
   nativeHits.length = 0;
-  for (let i = 1; i <= 9; i++) {
+  for (let i = 1; i <= 8; i++) {
     const r = await handleFetch(new Request(`https://demo.amdl.dev/m3u8?adamId=800${i}`, { headers: cnGeoHeaders }), env, null, { cache: null });
     assert.equal(r.status, 200);
   }
@@ -1679,7 +1680,7 @@ test("per-subject preference unwinds on album switch, expires on TTL, spills ove
     const acc = h.split(":")[0]!;
     geoCounts[acc] = (geoCounts[acc] || 0) + 1;
   }
-  assert.equal(geoCounts["nat-cn"], 3);
+  assert.equal(geoCounts["nat-cn"], 2);
   assert.equal(geoCounts["nat-us"], 2);
   assert.equal(geoCounts["nat-au"], 2);
   assert.equal(geoCounts["nat-jp"], 2);

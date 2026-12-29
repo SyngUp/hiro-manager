@@ -25,13 +25,6 @@ const SUBJECT_PREF_POS_THRESHOLD = 0.75;
 const SUBJECT_PREF_NEG_THRESHOLD = -0.75;
 const SUBJECT_PREF_EPSILON = 0.05;
 const SUBJECT_PREF_MAX_INFLIGHT_LEAD = 2;
-const ISO_COUNTRY_RE = /^[a-z]{2}$/;
-
-function normalizeGeoCountry(raw?: string): string {
-  const code = String(raw || "").trim().toLowerCase();
-  if (!ISO_COUNTRY_RE.test(code) || code === "xx" || code === "t1") return "";
-  return code;
-}
 
 interface SourceHealthRecord {
   inFlight: number;
@@ -149,7 +142,6 @@ export interface SelectCandidateOptions {
   fallbackAffinityKey?: string;
   allowedRegions?: ReadonlySet<string> | null;
   subjectKey?: string;
-  clientCountry?: string;
   region: string;
   instance: string;
   hasExplicitLanguage?: boolean;
@@ -808,7 +800,6 @@ export class EafpPoolTracker {
           const prefPick = this.pickNativeWithSubjectPreference(
             pool,
             opts.subjectKey || "",
-            opts.clientCountry || "",
             opts.now,
           );
           if (prefPick) {
@@ -947,7 +938,6 @@ export class EafpPoolTracker {
     candidates: UnifiedSource[],
     strategy: RoutingStrategy,
     now: number,
-    geoHintCountry = "",
   ): UnifiedSource | null {
     if (candidates.length === 0) return null;
     if (candidates.length === 1) return candidates[0]!;
@@ -960,16 +950,12 @@ export class EafpPoolTracker {
       const degraded = Boolean(rec && cooldown > 0 && rec.hardDegraded);
       const tier = degraded ? 2 : cooldown > 0 ? 1 : 0;
       if (tier < bestTier) bestTier = tier;
-      const baseWeight = effectiveSourceWeight(cand);
-      const weight = geoHintCountry
-        ? baseWeight * (cand.regions.includes(geoHintCountry) ? 3 : 2)
-        : baseWeight;
       return {
         cand,
         tier,
         cooldown,
         load: rec ? rec.inFlight : 0,
-        weight,
+        weight: effectiveSourceWeight(cand),
       };
     });
 
@@ -1173,84 +1159,67 @@ export class EafpPoolTracker {
   private pickNativeWithSubjectPreference(
     pool: UnifiedSource[],
     subjectKey: string,
-    clientCountry: string,
     now: number,
   ): { source: UnifiedSource; reason: string } | null {
+    const key = String(subjectKey || "").trim();
+    if (!key) return null;
+
     const healthy = pool.filter((s) => !this.isCoolingDown(s.id, now));
     if (healthy.length < 2) return null;
 
     const distinctRegions = new Set(healthy.flatMap((s) => s.regions));
     if (distinctRegions.size < 2) return null;
 
-    const key = String(subjectKey || "").trim();
-    const scores = key ? this.getDecayedSubjectScores(key, now, false) : null;
+    const scores = this.getDecayedSubjectScores(key, now, false);
+    if (!scores || scores.size === 0) return null;
 
-    if (scores && scores.size > 0) {
-      let minHealthyLoad = Infinity;
-      for (const s of healthy) {
-        const load = this.records.get(s.id)?.inFlight ?? 0;
-        if (load < minHealthyLoad) minHealthyLoad = load;
-      }
-
-      const preferred: Array<{ source: UnifiedSource; score: number }> = [];
-      const neutral: UnifiedSource[] = [];
-      const deprioritized: UnifiedSource[] = [];
-
-      for (const s of healthy) {
-        if (s.regions.length === 0) {
-          neutral.push(s);
-          continue;
-        }
-        let maxScore = -Infinity;
-        let allNegative = true;
-        for (const r of s.regions) {
-          const sc = scores.get(r) ?? 0;
-          if (sc > maxScore) maxScore = sc;
-          if (sc > SUBJECT_PREF_NEG_THRESHOLD) allNegative = false;
-        }
-        const load = this.records.get(s.id)?.inFlight ?? 0;
-        if (maxScore >= SUBJECT_PREF_POS_THRESHOLD && load <= minHealthyLoad + SUBJECT_PREF_MAX_INFLIGHT_LEAD) {
-          preferred.push({ source: s, score: maxScore });
-        } else if (allNegative) {
-          deprioritized.push(s);
-        } else {
-          neutral.push(s);
-        }
-      }
-
-      if (preferred.length > 0) {
-        let topScore = -Infinity;
-        for (const item of preferred) {
-          if (item.score > topScore) topScore = item.score;
-        }
-        const topBand = preferred
-          .filter((item) => item.score >= topScore - 0.5)
-          .map((item) => item.source);
-        const chosen = this.rankBest(topBand, "round-robin", now);
-        if (chosen) return { source: chosen, reason: "subject-pref" };
-      }
-
-      if (neutral.length > 0 && deprioritized.length > 0) {
-        const chosen = this.rankBest(neutral, "round-robin", now);
-        if (chosen) return { source: chosen, reason: "subject-avoid" };
-      }
-      return null;
+    let minHealthyLoad = Infinity;
+    for (const s of healthy) {
+      const load = this.records.get(s.id)?.inFlight ?? 0;
+      if (load < minHealthyLoad) minHealthyLoad = load;
     }
 
-    // Cold-start weak GeoIP hint: only when no behavioral history exists yet, give the matching
-    // native region a gentle 3:2 SWRR weight edge (never hard-locking all traffic to one account).
-    const geo = normalizeGeoCountry(clientCountry);
-    if (geo) {
-      const geoMatched = healthy.filter((s) => s.regions.includes(geo));
-      if (geoMatched.length > 0 && geoMatched.length < healthy.length) {
-        const chosen = this.rankBest(healthy, "round-robin", now, geo);
-        if (chosen) {
-          return {
-            source: chosen,
-            reason: chosen.regions.includes(geo) ? "geo-hint" : "swrr",
-          };
-        }
+    const preferred: Array<{ source: UnifiedSource; score: number }> = [];
+    const neutral: UnifiedSource[] = [];
+    const deprioritized: UnifiedSource[] = [];
+
+    for (const s of healthy) {
+      if (s.regions.length === 0) {
+        neutral.push(s);
+        continue;
       }
+      let maxScore = -Infinity;
+      let allNegative = true;
+      for (const r of s.regions) {
+        const sc = scores.get(r) ?? 0;
+        if (sc > maxScore) maxScore = sc;
+        if (sc > SUBJECT_PREF_NEG_THRESHOLD) allNegative = false;
+      }
+      const load = this.records.get(s.id)?.inFlight ?? 0;
+      if (maxScore >= SUBJECT_PREF_POS_THRESHOLD && load <= minHealthyLoad + SUBJECT_PREF_MAX_INFLIGHT_LEAD) {
+        preferred.push({ source: s, score: maxScore });
+      } else if (allNegative) {
+        deprioritized.push(s);
+      } else {
+        neutral.push(s);
+      }
+    }
+
+    if (preferred.length > 0) {
+      let topScore = -Infinity;
+      for (const item of preferred) {
+        if (item.score > topScore) topScore = item.score;
+      }
+      const topBand = preferred
+        .filter((item) => item.score >= topScore - 0.5)
+        .map((item) => item.source);
+      const chosen = this.rankBest(topBand, "round-robin", now);
+      if (chosen) return { source: chosen, reason: "subject-pref" };
+    }
+
+    if (neutral.length > 0 && deprioritized.length > 0) {
+      const chosen = this.rankBest(neutral, "round-robin", now);
+      if (chosen) return { source: chosen, reason: "subject-avoid" };
     }
 
     return null;
