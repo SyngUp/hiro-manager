@@ -342,7 +342,7 @@ Input sources and output key formats are completely independent:
 
 ### 2. L2 Durable Object Cache (In-Memory LRU + DO SQLite)
 
-- Backed by an in-memory LRU (`max 2,048 entries`) layered over DO SQLite table `relay_cache` (`max 100,000 entries`, automatic expiry sweep, stale-epoch zombie cleanup, and oldest-touched trimming). Source pool and capability changes bump `statusEpoch` (refreshing `/status` only) without evicting cached `/key` (365d L2 / 7d L1), `/lyrics`, or `/m3u8` media entries.
+- Backed by a small-object in-memory LRU (`max 16,384 entries / 12 MiB`, skipping `> 2 KiB` payloads so hot keys and playlists stay resident in RAM) layered over tiered DO SQLite table `relay_cache` (`key`: 1M, `media`: 300k, `large`: 200k, `other`: 10k; `1.5 GiB` byte rail; transparent gzip compression for `> 2 KiB` entries; 6h lazy `touched_at` updates; automatic expiry and stale-epoch zombie cleanup). Source pool, account, and capability changes bump `statusEpoch` (refreshing `/status` only) without evicting cached `/key` (365d L2 / 30d L1), `/m3u8` & `/webplayback` (14d L2 / 72h L1), or `/lyrics` (30d L2 / 7d L1) media entries.
 - **Compact canonical key storage**: for `/key`, L2 **always stores only the ~115 B `aes128cbc` envelope** (~500× smaller than storing 55 KB white-box templates). When a client requests `x86` on a cold PoP, the DO serves `DO-HIT` from SQLite and synthesizes the `x86` template in ~0.12 ms — **one single upstream/native fetch serves both `aes128cbc` and `x86` clients**.
 - Cold PoP misses and DO restarts hit `DO-HIT` without calling Apple or upstream bridges, **spend zero origin-miss quota**, and backfill the caller PoP's L1 cache capped to the remaining L2 TTL (`x-relay-l2-remaining`).
 

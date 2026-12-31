@@ -342,7 +342,7 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 
 ### 2. L2 Durable Object 缓存（内存 LRU + DO SQLite）
 
-- 由内存 LRU（最多 `2,048` 条）叠加 DO SQLite `relay_cache` 表（最多 `100,000` 条，自动清理过期、旧版本僵尸行与最久未访问条目）构成；源池与能力开关变动仅递增 `statusEpoch`（只刷新 `/status`），不误杀已缓存的 `/key`（L2 365 天 / L1 7 天）、`/lyrics` 与 `/m3u8` 媒体缓存。
+- 由小对象常驻内存 LRU（最多 `16,384` 条 / `12 MiB`，跳过 `> 2 KiB` 大响应以保热 Key 与清单常驻）叠加 DO SQLite 分桶 `relay_cache` 表（`key` 100 万、`media` 30 万、`large` 20 万、`other` 1 万，`1.5 GiB` 总字节护栏，`> 2 KiB` 正文自动 gzip 压缩存储，6 小时懒更新 `touched_at`，自动清理过期与旧版本僵尸行）构成；源池、账号与能力开关变动仅递增 `statusEpoch`（只刷新 `/status`），不误杀已缓存的 `/key`（L2 365 天 / L1 30 天）、`/m3u8` & `/webplayback`（L2 14 天 / L1 72 小时）与 `/lyrics`（L2 30 天 / L1 7 天）媒体缓存。
 - **紧凑规范存储**：`/key` 在 L2 中**永远只存 ~115 B `aes128cbc` 载荷**（体积较存储 55 KB 白盒模板缩小约 500 倍）。冷 PoP 收到 `x86` 请求时直接命中 `DO-HIT` 并在 ~0.12 ms 内实时合成 —— **一次上游/原生回源即可同时服务 `aes128cbc` 与 `x86` 两类客户端**。
 - 冷 PoP 穿透或 DO 重启命中 `DO-HIT` 时**不消耗任何回源配额**，并按剩余 L2 TTL（`x-relay-l2-remaining`）回填当前 PoP 的 L1 缓存。
 

@@ -1761,16 +1761,21 @@ test("admin can assign unlimited tier to TG users (bypasses per-user limits whil
   assert.match(uiHtml, /tgTierUnlimited/);
 });
 
-test("media cache survives source pool / statusEpoch changes, uses 365d /key L2 & 100k L2 capacity, and sweeps stale-epoch zombies", async () => {
+test("media cache survives source pool / statusEpoch / account delete changes, uses tiered L2 capacity & extended TTLs, and sweeps stale-epoch zombies", async () => {
   const sql = makeSql();
   const h = makeHarness({ sql });
   const adminHeaders = { authorization: "Bearer super-admin-password", "content-type": "application/json" };
   const demoHeaders = { origin: "https://demo.amdl.dev" };
 
-  // 1. Verify expanded L2 capacity (2048 mem / 100000 SQLite) and 365d /key TTL.
+  // 1. Verify expanded small-object RAM LRU (16,384 entries / 12 MiB) and tiered SQLite capacity (1.51M entries / 1.5 GiB).
   const stats = h.coord.l2.stats();
-  assert.equal(stats.maxMemoryEntries, 2_048);
-  assert.equal(stats.maxSqliteEntries, 100_000);
+  assert.equal(stats.maxMemoryEntries, 16_384);
+  assert.equal(stats.maxMemoryBytes, 12 * 1024 * 1024);
+  assert.equal(stats.maxSqliteEntries, 1_510_000);
+  assert.equal(stats.maxSqliteBytes, 1_500 * 1024 * 1024);
+  assert.equal(stats.tiers.key.maxEntries, 1_000_000);
+  assert.equal(stats.tiers.media.maxEntries, 300_000);
+  assert.equal(stats.tiers.large.maxEntries, 200_000);
 
   const keyRoute = parseWrapperRoute(
     new URL("https://demo.amdl.dev/key?adamId=55555&uri=skd://itunes.apple.com/P55555/s1/e1&format=aes128cbc"),
@@ -1778,8 +1783,36 @@ test("media cache survives source pool / statusEpoch changes, uses 365d /key L2 
   assert.equal(keyRoute.ok, true);
   if (keyRoute.ok) {
     assert.equal(keyRoute.doTTL, 365 * 86400);
-    assert.equal(keyRoute.edgeTTL, 7 * 86400);
+    assert.equal(keyRoute.edgeTTL, 30 * 86400);
     assert.equal(keyRoute.browserTTL, 86400);
+  }
+
+  const m3u8Route = parseWrapperRoute(new URL("https://demo.amdl.dev/m3u8?adamId=55555"));
+  assert.equal(m3u8Route.ok, true);
+  if (m3u8Route.ok) {
+    assert.equal(m3u8Route.edgeTTL, 72 * 3600);
+    assert.equal(m3u8Route.doTTL, 14 * 86400);
+  }
+
+  const wpRoute = parseWrapperRoute(new URL("https://demo.amdl.dev/webplayback?adamId=55555"));
+  assert.equal(wpRoute.ok, true);
+  if (wpRoute.ok) {
+    assert.equal(wpRoute.edgeTTL, 72 * 3600);
+    assert.equal(wpRoute.doTTL, 14 * 86400);
+  }
+
+  const lyricsRoute = parseWrapperRoute(new URL("https://demo.amdl.dev/lyrics?adamId=55555"));
+  assert.equal(lyricsRoute.ok, true);
+  if (lyricsRoute.ok) {
+    assert.equal(lyricsRoute.edgeTTL, 7 * 86400);
+    assert.equal(lyricsRoute.doTTL, 30 * 86400);
+  }
+
+  const classicRoute = parseWrapperRoute(new URL("https://demo.amdl.dev/classic?adamId=55555"));
+  assert.equal(classicRoute.ok, true);
+  if (classicRoute.ok) {
+    assert.equal(classicRoute.edgeTTL, 6 * 3600);
+    assert.equal(classicRoute.doTTL, 24 * 3600);
   }
 
   // 2. Warm both /key and /status in L2 & L1.
@@ -1815,6 +1848,19 @@ test("media cache survives source pool / statusEpoch changes, uses 365d /key L2 
   assert.equal(h.coord.effectiveConfig().cacheEpoch, prevCacheEpoch);
   assert.equal(h.coord.effectiveConfig().statusEpoch, prevStatusEpoch + 1);
 
+  // 3b. Deleting a native account also bumps statusEpoch ONLY (never wipes media cacheEpoch!).
+  const delAcc = await handleFetch(
+    new Request("https://demo.amdl.dev/_admin/accounts/delete", {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ id: "jp-native" }),
+    }),
+    h.env,
+  );
+  assert.equal(delAcc.status, 200);
+  assert.equal(h.coord.effectiveConfig().cacheEpoch, prevCacheEpoch);
+  assert.equal(h.coord.effectiveConfig().statusEpoch, prevStatusEpoch + 2);
+
   // /key still hits L1 (and L2) with ZERO origin miss, while /status refreshes with new statusEpoch!
   const k2 = await handleFetch(
     new Request("https://demo.amdl.dev/key?adamId=55555&uri=skd://itunes.apple.com/P55555/s1/e1&format=aes128cbc", {
@@ -1849,12 +1895,12 @@ test("media cache survives source pool / statusEpoch changes, uses 365d /key L2 
 
   // 4. Stale-epoch zombie rows in L2 SQLite are automatically removed by sweep().
   const now = Date.now();
-  h.coord.l2.set("e999:https://hiro-manager-cache.internal/v1/key?adamId=old", { status: 200, bodyText: "{}" }, 86400, now);
-  h.coord.l2.set("s0:https://hiro-manager-cache.internal/v1/status", { status: 200, bodyText: "{}" }, 86400, now);
+  await h.coord.l2.set("e999:https://hiro-manager-cache.internal/v1/key?adamId=old", { status: 200, bodyText: "{}" }, 86400, now);
+  await h.coord.l2.set("s0:https://hiro-manager-cache.internal/v1/status", { status: 200, bodyText: "{}" }, 86400, now);
   const curCfg = h.coord.effectiveConfig();
   h.coord.l2.sweep(now, { mediaEpoch: curCfg.cacheEpoch, statusEpoch: curCfg.statusEpoch });
-  assert.equal(h.coord.l2.get("e999:https://hiro-manager-cache.internal/v1/key?adamId=old", now), null);
-  assert.equal(h.coord.l2.get("s0:https://hiro-manager-cache.internal/v1/status", now), null);
+  assert.equal(await h.coord.l2.get("e999:https://hiro-manager-cache.internal/v1/key?adamId=old", now), null);
+  assert.equal(await h.coord.l2.get("s0:https://hiro-manager-cache.internal/v1/status", now), null);
   assert.ok(h.coord.l2.stats(now).sqliteEntries >= 1);
 
   // 5. Explicit /_admin/cache/purge bumps cacheEpoch and clears media cache.

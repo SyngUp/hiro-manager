@@ -1588,7 +1588,7 @@ export class HiroManagerCoordinator {
     };
 
     if (!noCache) {
-      const l2Hit = this.l2.get(scopedFlightKey, this.now());
+      const l2Hit = await this.l2.get(scopedFlightKey, this.now());
       if (l2Hit) {
         return respondDoHit(l2Hit);
       }
@@ -1631,7 +1631,7 @@ export class HiroManagerCoordinator {
 
     // Re-check L2 & in-flight after async source listing so simultaneous arrivals coalesce before spending quota.
     if (!noCache) {
-      const l2AfterList = this.l2.get(scopedFlightKey, this.now());
+      const l2AfterList = await this.l2.get(scopedFlightKey, this.now());
       if (l2AfterList) {
         return respondDoHit(l2AfterList);
       }
@@ -2208,7 +2208,7 @@ export class HiroManagerCoordinator {
           trace.errorMsg = extractEnvelopeErrorMsg(res.status, res.bodyText);
         }
         if (!opts.skipL2Write) {
-          const ttl = this.maybeCacheL2(scopedFlightKey, routeKind, res);
+          const ttl = await this.maybeCacheL2(scopedFlightKey, routeKind, res);
           if (trace && ttl > 0) {
             trace.l2Cached = true;
             trace.l2TtlSec = ttl;
@@ -2488,7 +2488,7 @@ export class HiroManagerCoordinator {
             accessProfile: opts.accessProfile,
           });
           let l2Ttl = 0;
-          if (!opts.skipL2Write) l2Ttl = this.maybeCacheL2(scopedFlightKey, routeKind, res);
+          if (!opts.skipL2Write) l2Ttl = await this.maybeCacheL2(scopedFlightKey, routeKind, res);
           if (trace) {
             trace.winningSourceId = source.id;
             trace.winningSourceName = source.name;
@@ -2615,7 +2615,7 @@ export class HiroManagerCoordinator {
           accessProfile: opts.accessProfile,
         });
         let l2Ttl = 0;
-        if (!opts.skipL2Write) l2Ttl = this.maybeCacheL2(scopedFlightKey, routeKind, finalRes);
+        if (!opts.skipL2Write) l2Ttl = await this.maybeCacheL2(scopedFlightKey, routeKind, finalRes);
         if (trace) {
           trace.winningSourceId = finalSource?.id || "";
           trace.winningSourceName = finalSource?.name || "";
@@ -2656,17 +2656,22 @@ export class HiroManagerCoordinator {
     }
   }
 
-  private maybeCacheL2(scopedFlightKey: string, routeKind: WrapperRouteKind, res: RelayResult): number {
+  private async maybeCacheL2(
+    scopedFlightKey: string,
+    routeKind: WrapperRouteKind,
+    res: RelayResult,
+  ): Promise<number> {
     const { doTTL } = cacheTTLsForKind(routeKind, res.status, res.bodyText);
     if (doTTL > 0) {
       const keyFormat = res.extraHeaders["x-relay-key-format"] || "";
-      this.l2.set(
+      await this.l2.set(
         scopedFlightKey,
         {
           status: res.status,
           contentType: res.contentType,
           bodyText: res.bodyText,
           keyFormat,
+          routeKind,
         },
         doTTL,
         this.now(),
@@ -3591,7 +3596,7 @@ export class HiroManagerCoordinator {
       const adamId = probeAdamId;
 
       if (!bypassCache && !route.instance && scopedKey) {
-        const hit = this.l2.get(scopedKey, t0);
+        const hit = await this.l2.get(scopedKey, t0);
         if (hit) {
           const base: RelayResult = {
             status: hit.status,
@@ -3842,9 +3847,9 @@ export class HiroManagerCoordinator {
         }
         const cfg = this.configStore.load();
         if (cfg.defaultSourceId === id) {
-          this.configStore.save({ defaultSourceId: "", cacheEpoch: cfg.cacheEpoch + 1 });
+          this.configStore.save({ defaultSourceId: "", statusEpoch: cfg.statusEpoch + 1 });
         } else {
-          this.configStore.bumpCacheEpoch();
+          this.configStore.bumpStatusEpoch();
         }
         logAdmin({
           action: "admin.account.delete",
