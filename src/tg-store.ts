@@ -1244,6 +1244,64 @@ export class TgAccessStore {
     return { utcDay: day, subjects: out };
   }
 
+  listIpDailyTotalExceeded(
+    nowMs: number,
+    ipTotalPerDay: number,
+    maxItems = 2000,
+  ): { utcDay: string; subjects: string[] } {
+    const day = utcDayKey(nowMs);
+    if (ipTotalPerDay <= 0) return { utcDay: day, subjects: [] };
+    const out: string[] = [];
+    if (!this.sql) {
+      for (const [k, usage] of this.memIpQuota) {
+        if (!k.endsWith(`|${day}`)) continue;
+        if (usage.totalRequests >= ipTotalPerDay) {
+          out.push(`ip:${k.slice(0, -(day.length + 1))}`);
+          if (out.length >= maxItems) break;
+        }
+      }
+      return { utcDay: day, subjects: out };
+    }
+    for (const row of this.sql.exec(
+      "SELECT client_key FROM ip_quota_daily WHERE utc_day = ? AND total_requests >= ? ORDER BY total_requests DESC LIMIT ?",
+      day,
+      ipTotalPerDay,
+      maxItems,
+    )) {
+      out.push(`ip:${String(row.client_key)}`);
+    }
+    return { utcDay: day, subjects: out };
+  }
+
+  listIpDailyMissExceeded(
+    nowMs: number,
+    ipPerDay: number,
+    maxItems = 2000,
+  ): { utcDay: string; subjects: string[] } {
+    const day = utcDayKey(nowMs);
+    if (ipPerDay <= 0) return { utcDay: day, subjects: [] };
+    const out: string[] = [];
+    if (!this.sql) {
+      for (const [k, usage] of this.memIpQuota) {
+        if (!k.endsWith(`|${day}`)) continue;
+        if (usage.totalMiss >= ipPerDay) {
+          out.push(`ip:${k.slice(0, -(day.length + 1))}`);
+          if (out.length >= maxItems) break;
+        }
+      }
+      return { utcDay: day, subjects: out };
+    }
+    for (const row of this.sql.exec(
+      "SELECT client_key FROM ip_quota_daily WHERE utc_day = ? AND total_miss >= ? ORDER BY total_miss DESC LIMIT ?",
+      day,
+      ipPerDay,
+      maxItems,
+    )) {
+      out.push(`ip:${String(row.client_key)}`);
+    }
+    return { utcDay: day, subjects: out };
+  }
+
   private rowToBan(row: Record<string, unknown>): IpBanRecord {
     return {
       clientKey: String(row.client_key || ""),

@@ -72,6 +72,8 @@ export const DEFAULT_RUNTIME_CONFIG: Readonly<StoredRuntimeConfig> = Object.free
   enforceOrigin: null,
   demoSessionRequired: null,
   demoDpopRequired: null,
+  demoUnverifiedIpPerDay: null,
+  demoUnverifiedIpTotalPerDay: null,
   demoSessionEpoch: 1,
   ipEdgeQps: null,
   ipOriginQps: null,
@@ -118,6 +120,12 @@ function parseOptionalPosInt(value: unknown): number | null {
   if (value === null || value === undefined || value === "") return null;
   const n = Number.parseInt(String(value).trim(), 10);
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function parseOptionalNonNegInt(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number.parseInt(String(value).trim(), 10);
+  return Number.isFinite(n) && n >= 0 ? Math.min(10_000, n) : null;
 }
 
 export function parseSourceWeight(value: unknown, fallback = 1): number {
@@ -344,6 +352,10 @@ export function sanitizeRuntimeConfig(
       ? parseOptionalBool(input.demoSessionRequired) : base.demoSessionRequired,
     demoDpopRequired: "demoDpopRequired" in input
       ? parseOptionalBool(input.demoDpopRequired) : base.demoDpopRequired,
+    demoUnverifiedIpPerDay: "demoUnverifiedIpPerDay" in input
+      ? parseOptionalNonNegInt(input.demoUnverifiedIpPerDay) : base.demoUnverifiedIpPerDay,
+    demoUnverifiedIpTotalPerDay: "demoUnverifiedIpTotalPerDay" in input
+      ? parseOptionalNonNegInt(input.demoUnverifiedIpTotalPerDay) : base.demoUnverifiedIpTotalPerDay,
     demoSessionEpoch: parseOptionalPosInt(input.demoSessionEpoch) ?? base.demoSessionEpoch,
     ipEdgeQps,
     ipOriginQps,

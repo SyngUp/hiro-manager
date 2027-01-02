@@ -73,6 +73,8 @@ export default defineConfig({
       ENFORCE_ORIGIN: bindings.text(process.env.ENFORCE_ORIGIN || "true"),
       DEMO_SESSION_REQUIRED: bindings.text(process.env.DEMO_SESSION_REQUIRED || "false"),
       DEMO_DPOP_REQUIRED: bindings.text(process.env.DEMO_DPOP_REQUIRED || "false"),
+      DEMO_UNVERIFIED_IP_PER_DAY: bindings.text(process.env.DEMO_UNVERIFIED_IP_PER_DAY ?? "5"),
+      DEMO_UNVERIFIED_IP_TOTAL_PER_DAY: bindings.text(process.env.DEMO_UNVERIFIED_IP_TOTAL_PER_DAY ?? "20"),
       DEMO_SESSION_TTL_SECONDS: bindings.text(process.env.DEMO_SESSION_TTL_SECONDS || "3600"),
       DEMO_SESSION_MAX_AGE_SECONDS: bindings.text(process.env.DEMO_SESSION_MAX_AGE_SECONDS || "21600"),
       ...(enableDemoSession

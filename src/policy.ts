@@ -179,6 +179,12 @@ export function parseAllowedOrigins(raw?: string): Set<string> {
   return set;
 }
 
+function parseNonNegInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const n = Number.parseInt(String(raw).trim(), 10);
+  return Number.isFinite(n) && n >= 0 ? Math.min(10_000, n) : fallback;
+}
+
 export function resolveDemoSessionPolicy(
   env?: Partial<WorkerEnv>,
   overrides?: Partial<Pick<StoredRuntimeConfig, keyof DemoSessionPolicy>> | null,
@@ -186,6 +192,9 @@ export function resolveDemoSessionPolicy(
   return {
     demoSessionRequired: overrides?.demoSessionRequired ?? (env?.DEMO_SESSION_REQUIRED?.trim().toLowerCase() === "true"),
     demoDpopRequired: overrides?.demoDpopRequired ?? (env?.DEMO_DPOP_REQUIRED?.trim().toLowerCase() === "true"),
+    demoUnverifiedIpPerDay: overrides?.demoUnverifiedIpPerDay ?? parseNonNegInt(env?.DEMO_UNVERIFIED_IP_PER_DAY, 0),
+    demoUnverifiedIpTotalPerDay:
+      overrides?.demoUnverifiedIpTotalPerDay ?? parseNonNegInt(env?.DEMO_UNVERIFIED_IP_TOTAL_PER_DAY, 0),
     demoSessionEpoch: overrides?.demoSessionEpoch ?? 1,
   };
 }

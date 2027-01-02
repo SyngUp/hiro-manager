@@ -2342,6 +2342,27 @@ export function renderAdminHtml({
           </div>
 
           <div class="m3-item slab-pad">
+            <p class="sub-section-label" data-i18n="demoUnverifiedSub">Demo unverified grace quota (set 0 to require verification immediately)</p>
+            <div class="grid-3">
+              <div class="field">
+                <label class="field-label" for="cfgDemoUnverifiedMiss" data-i18n="demoUnverifiedMissLabel">Unverified daily misses</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgDemoUnverifiedMiss" class="num-input" type="number" min="0" max="10000" placeholder="5" />
+                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfgDemoUnverifiedTotal" data-i18n="demoUnverifiedTotalLabel">Unverified daily total</label>
+                <div class="input-unit-wrap">
+                  <input id="cfgDemoUnverifiedTotal" class="num-input" type="number" min="0" max="10000" placeholder="20" />
+                  <span class="input-unit" data-i18n="unitRpd">req/d</span>
+                </div>
+              </div>
+              <div></div>
+            </div>
+          </div>
+
+          <div class="m3-item slab-pad">
             <p class="sub-section-label" data-i18n="quotasSub">Demo 4D per-IP limits & auto-scaling global caps (leave global blank for auto)</p>
             <div class="grid-3" style="margin-bottom:16px">
               <div class="field">
@@ -2877,6 +2898,9 @@ const I18N = {
     demoDpopHelp: "For Demo sessions only. When off, log results without blocking.",
     demoEpoch: "Demo session epoch #{epoch}",
     demoRevokeHelp: "All Demo users will need to verify again.",
+    demoUnverifiedSub: "Demo unverified grace quota (set 0 to require verification immediately)",
+    demoUnverifiedMissLabel: "Unverified daily misses",
+    demoUnverifiedTotalLabel: "Unverified daily total",
     revokeDemo: "Revoke all",
     confirmRevokeDemo: "Confirm",
     revokedDemo: "Demo sessions revoked",
@@ -3294,6 +3318,9 @@ const I18N = {
     demoDpopHelp: "仅限 Demo 会话，关闭时只记录结果。",
     demoEpoch: "Demo 会话代次 #{epoch}",
     demoRevokeHelp: "Demo 用户需重新验证。",
+    demoUnverifiedSub: "Demo 未验证宽限日额（填 0 表示首请求即强制验证）",
+    demoUnverifiedMissLabel: "未验证每日回源",
+    demoUnverifiedTotalLabel: "未验证每日总请求",
     revokeDemo: "全部撤销",
     confirmRevokeDemo: "确认撤销",
     revokedDemo: "已撤销全部 Demo 会话",
@@ -4226,6 +4253,8 @@ function renderOverview(ov, opts = {}) {
   if (!opts.skipPolicyInputs) {
     $("cfgDemoSessionRequired").checked = Boolean(ov.access?.demoSessionRequired);
     $("cfgDemoDpopRequired").checked = Boolean(ov.access?.demoDpopRequired);
+    $("cfgDemoUnverifiedMiss").value = ov.access?.demoUnverifiedIpPerDay ?? 0;
+    $("cfgDemoUnverifiedTotal").value = ov.access?.demoUnverifiedIpTotalPerDay ?? 0;
     $("cfgOrigins").value = ov.overrides?.allowedOrigins || ov.access?.allowedOrigins || "";
     $("cfgEnforceOrigin").checked = Boolean(ov.access?.enforceOrigin);
     $("cfgIpEdgeQps").value = lim.ipEdgeQps ?? 20;
@@ -6136,6 +6165,8 @@ function wireEvents() {
       enforceOrigin: $("cfgEnforceOrigin").checked,
       demoSessionRequired: $("cfgDemoSessionRequired").checked,
       demoDpopRequired: $("cfgDemoDpopRequired").checked,
+      demoUnverifiedIpPerDay: Math.max(0, Math.floor(Number($("cfgDemoUnverifiedMiss").value) || 0)),
+      demoUnverifiedIpTotalPerDay: Math.max(0, Math.floor(Number($("cfgDemoUnverifiedTotal").value) || 0)),
       ipEdgeQps: Number($("cfgIpEdgeQps").value) || 20,
       ipOriginQps: Number($("cfgIpOriginQps").value) || 10,
       ipPerMinute: Number($("cfgIpMin").value) || 120,
@@ -6160,7 +6191,7 @@ function wireEvents() {
       publicMaxAccountsPerUser: Number($("cfgPubMaxAcc").value) || 3,
     };
     // Keep inherited values nullable when saving unrelated settings.
-    for (const key of ["demoSessionRequired", "demoDpopRequired"]) {
+    for (const key of ["demoSessionRequired", "demoDpopRequired", "demoUnverifiedIpPerDay", "demoUnverifiedIpTotalPerDay"]) {
       if (payload[key] === state.overview?.access?.[key]) delete payload[key];
     }
     optimisticMutate({
@@ -6170,6 +6201,8 @@ function wireEvents() {
           ...ov.access,
           demoSessionRequired: payload.demoSessionRequired ?? ov.access?.demoSessionRequired,
           demoDpopRequired: payload.demoDpopRequired ?? ov.access?.demoDpopRequired,
+          demoUnverifiedIpPerDay: payload.demoUnverifiedIpPerDay ?? ov.access?.demoUnverifiedIpPerDay,
+          demoUnverifiedIpTotalPerDay: payload.demoUnverifiedIpTotalPerDay ?? ov.access?.demoUnverifiedIpTotalPerDay,
           allowedOrigins: payload.allowedOrigins,
           enforceOrigin: payload.enforceOrigin,
           publicApiHosts: payload.publicApiHosts,

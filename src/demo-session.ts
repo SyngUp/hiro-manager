@@ -43,7 +43,17 @@ export interface DemoAccess {
   renew?: () => Promise<string>;
 }
 
-type Denied = { ok: false; response: Response; dpopState?: DpopState };
+type Denied = { ok: false; response: Response; dpopState?: DpopState; hasValidSession?: boolean; clockSkew?: boolean };
+
+export function demoRefreshRequiredResponse(origin: string, msg = "Refresh the Demo session"): Response {
+  return jsonResponse(401, {
+    code: 401,
+    msg,
+    error: "refresh",
+  }, origin, {
+    "x-demo-auth": "refresh",
+  });
+}
 
 function seconds(value: string | undefined, fallback: number): number {
   const n = Number(value);
@@ -252,20 +262,83 @@ async function checkProof(ctx: DemoContext, session: Session): Promise<DpopState
   return acceptNonce(session.sid, nonce, ts, nowSec) ? "valid" : "invalid";
 }
 
+export async function inspectDemoSession(ctx: DemoContext): Promise<Response> {
+  const { request, url, env, policy, nowSec } = ctx;
+  const allowed = parseAllowedOrigins(env.ALLOWED_ORIGINS);
+  const originHeader = request.headers.get("origin")?.trim() || "";
+  const origin = originHeader || url.origin;
+  if (request.headers.get("sec-fetch-site")?.trim().toLowerCase() !== "same-origin" || !allowed.has(origin)) {
+    return jsonResponse(403, { code: 403, msg: "Allowed same-origin browser request required" });
+  }
+  const secret = env.DEMO_SESSION_SECRET?.trim();
+  const raw = parseCookies(request.headers.get("cookie") || "").get(COOKIE_NAME);
+  if (!secret || !raw || raw.length > 4096) {
+    return jsonResponse(200, {
+      ok: true,
+      active: false,
+      sessionRequired: policy.demoSessionRequired,
+      dpopRequired: policy.demoDpopRequired,
+    }, origin);
+  }
+  const key = await hmacKey(secret);
+  const session = await readSession(raw, ctx, key, origin);
+  if (!session) {
+    return jsonResponse(200, {
+      ok: true,
+      active: false,
+      sessionRequired: policy.demoSessionRequired,
+      dpopRequired: policy.demoDpopRequired,
+    }, origin);
+  }
+  const requestedJkt = (url.searchParams.get("jkt") || request.headers.get("x-demo-jkt") || "").trim();
+  if (requestedJkt && session.jkt && session.jkt !== requestedJkt) {
+    return jsonResponse(200, {
+      ok: true,
+      active: false,
+      reason: "jkt-mismatch",
+      sessionRequired: policy.demoSessionRequired,
+      dpopRequired: policy.demoDpopRequired,
+    }, origin);
+  }
+  if (policy.demoDpopRequired && (!session.jkt || (requestedJkt && session.jkt !== requestedJkt))) {
+    return jsonResponse(200, {
+      ok: true,
+      active: false,
+      reason: "dpop-unbound",
+      sessionRequired: policy.demoSessionRequired,
+      dpopRequired: policy.demoDpopRequired,
+    }, origin);
+  }
+  return jsonResponse(200, {
+    ok: true,
+    active: true,
+    expiresAt: session.exp * 1000,
+    maxExpiresAt: session.max * 1000,
+    refreshAfterMs: Math.max(0, Math.floor((session.exp - nowSec) * 2000 / 3)),
+    dpopBound: Boolean(session.jkt),
+    dpopRequired: policy.demoDpopRequired,
+  }, origin);
+}
+
 export async function authorizeDemo(ctx: DemoContext, origin: string): Promise<DemoAccess | Denied> {
   const { nowSec, env, policy } = ctx;
-  const deny = (dpopState?: DpopState, skew = false): Denied => ({
-    ok: false,
-    dpopState,
-    response: jsonResponse(401, {
-      code: 401,
-      msg: skew ? "Demo proof timestamp out of range" : "Refresh the Demo session",
-      error: skew ? "dpop-clock-skew" : "refresh",
-    }, origin, {
-      "x-demo-auth": skew ? "dpop-clock-skew" : "refresh",
-      ...(skew ? { "x-server-time": String(nowSec) } : {}),
-    }),
-  });
+  const deny = (opts?: { dpopState?: DpopState; skew?: boolean; hasValidSession?: boolean }): Denied => {
+    const skew = Boolean(opts?.skew);
+    return {
+      ok: false,
+      dpopState: opts?.dpopState,
+      hasValidSession: opts?.hasValidSession,
+      clockSkew: skew,
+      response: jsonResponse(401, {
+        code: 401,
+        msg: skew ? "Demo proof timestamp out of range" : "Refresh the Demo session",
+        error: skew ? "dpop-clock-skew" : "refresh",
+      }, origin, {
+        "x-demo-auth": skew ? "dpop-clock-skew" : "refresh",
+        ...(skew ? { "x-server-time": String(nowSec) } : {}),
+      }),
+    };
+  };
   const secret = env.DEMO_SESSION_SECRET?.trim();
   const raw = parseCookies(ctx.request.headers.get("cookie") || "").get(COOKIE_NAME);
   if (!secret || !raw || raw.length > 4096) return deny();
@@ -274,7 +347,9 @@ export async function authorizeDemo(ctx: DemoContext, origin: string): Promise<D
   if (!session) return deny();
   const proof = await checkProof(ctx, session);
   const dpopState = proof === "clock-skew" ? "invalid" : proof;
-  if (policy.demoDpopRequired && proof !== "valid") return deny(dpopState, proof === "clock-skew");
+  if (policy.demoDpopRequired && proof !== "valid") {
+    return deny({ dpopState, skew: proof === "clock-skew", hasValidSession: true });
+  }
 
   const ttl = seconds(env.DEMO_SESSION_TTL_SECONDS, 3600);
   const nextExp = Math.min(session.max, nowSec + ttl);

@@ -122,6 +122,8 @@ export interface WorkerEnv {
   DEMO_TURNSTILE_SECRET?: string;
   DEMO_SESSION_REQUIRED?: string;
   DEMO_DPOP_REQUIRED?: string;
+  DEMO_UNVERIFIED_IP_PER_DAY?: string;
+  DEMO_UNVERIFIED_IP_TOTAL_PER_DAY?: string;
   DEMO_SESSION_TTL_SECONDS?: string;
   DEMO_SESSION_MAX_AGE_SECONDS?: string;
   DO_INSTANCE_NAME?: string;
@@ -229,6 +231,8 @@ export interface StoredRuntimeConfig {
   enforceOrigin: boolean | null;
   demoSessionRequired: boolean | null;
   demoDpopRequired: boolean | null;
+  demoUnverifiedIpPerDay: number | null;
+  demoUnverifiedIpTotalPerDay: number | null;
   demoSessionEpoch: number;
   ipEdgeQps: number | null;
   ipOriginQps: number | null;
@@ -257,6 +261,8 @@ export interface StoredRuntimeConfig {
 export interface DemoSessionPolicy {
   demoSessionRequired: boolean;
   demoDpopRequired: boolean;
+  demoUnverifiedIpPerDay: number;
+  demoUnverifiedIpTotalPerDay: number;
   demoSessionEpoch: number;
 }
 
@@ -387,6 +393,14 @@ export interface EdgeMeta extends Partial<DemoSessionPolicy> {
     subjects: string[];
   };
   dailyMissBlocked?: {
+    utcDay: string;
+    subjects: string[];
+  };
+  unverifiedDailyTotalBlocked?: {
+    utcDay: string;
+    subjects: string[];
+  };
+  unverifiedDailyMissBlocked?: {
     utcDay: string;
     subjects: string[];
   };

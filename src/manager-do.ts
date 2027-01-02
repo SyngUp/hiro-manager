@@ -759,6 +759,8 @@ export class HiroManagerCoordinator {
         enforceOrigin: eff.enforceOrigin,
         demoSessionRequired: eff.demoSessionRequired,
         demoDpopRequired: eff.demoDpopRequired,
+        demoUnverifiedIpPerDay: eff.demoUnverifiedIpPerDay,
+        demoUnverifiedIpTotalPerDay: eff.demoUnverifiedIpTotalPerDay,
         demoSessionEpoch: eff.demoSessionEpoch,
         publicApiHosts: eff.publicApiHosts,
         publicApiBaseUrl: eff.publicApiBaseUrl,
@@ -779,6 +781,8 @@ export class HiroManagerCoordinator {
         enforceOrigin: eff.stored.enforceOrigin,
         demoSessionRequired: eff.stored.demoSessionRequired,
         demoDpopRequired: eff.stored.demoDpopRequired,
+        demoUnverifiedIpPerDay: eff.stored.demoUnverifiedIpPerDay,
+        demoUnverifiedIpTotalPerDay: eff.stored.demoUnverifiedIpTotalPerDay,
         demoSessionEpoch: eff.stored.demoSessionEpoch,
         publicApiHosts: eff.stored.publicApiHosts,
         publicApiBaseUrl: eff.stored.publicApiBaseUrl,
@@ -994,6 +998,14 @@ export class HiroManagerCoordinator {
       eff.limits.globalConcurrency,
     );
     const bannedClients = this.tgStore.listActiveBanKeys(now);
+    const hasUnverifiedGrace =
+      eff.demoSessionRequired && eff.demoUnverifiedIpPerDay > 0 && eff.demoUnverifiedIpTotalPerDay > 0;
+    const unverifiedDailyTotalBlocked = hasUnverifiedGrace
+      ? this.tgStore.listIpDailyTotalExceeded(now, eff.demoUnverifiedIpTotalPerDay)
+      : undefined;
+    const unverifiedDailyMissBlocked = hasUnverifiedGrace
+      ? this.tgStore.listIpDailyMissExceeded(now, eff.demoUnverifiedIpPerDay)
+      : undefined;
     return jsonReply(200, {
       cacheEpoch: eff.cacheEpoch,
       statusEpoch: eff.statusEpoch,
@@ -1002,6 +1014,8 @@ export class HiroManagerCoordinator {
       enforceOrigin: eff.enforceOrigin,
       demoSessionRequired: eff.demoSessionRequired,
       demoDpopRequired: eff.demoDpopRequired,
+      demoUnverifiedIpPerDay: eff.demoUnverifiedIpPerDay,
+      demoUnverifiedIpTotalPerDay: eff.demoUnverifiedIpTotalPerDay,
       demoSessionEpoch: eff.demoSessionEpoch,
       publicApiHosts: eff.publicApiHosts,
       publicApiBaseUrl: eff.publicApiBaseUrl,
@@ -1028,6 +1042,8 @@ export class HiroManagerCoordinator {
       },
       dailyTotalBlocked,
       dailyMissBlocked,
+      ...(unverifiedDailyTotalBlocked ? { unverifiedDailyTotalBlocked } : {}),
+      ...(unverifiedDailyMissBlocked ? { unverifiedDailyMissBlocked } : {}),
       bannedClients,
     });
   }
@@ -1259,6 +1275,7 @@ export class HiroManagerCoordinator {
     const clientKey = String(payload?.clientKey || "unknown");
     const accessProfile: AccessProfile = payload?.accessProfile === "public" ? "public" : "demo";
     const authUserId = String(payload?.authUserId || "").trim();
+    const demoUnverified = accessProfile === "demo" && Boolean(payload?.demoUnverified);
     const quotaExempt = Boolean(payload?.quotaExempt);
     const requestBody = typeof payload?.requestBody === "string" ? payload.requestBody : "";
     const drmType = String(payload?.drmType || "").trim().toLowerCase();
@@ -1315,7 +1332,13 @@ export class HiroManagerCoordinator {
             routeKind,
             upstreamPath,
             accessProfile,
-            authKind: accessProfile === "public" ? "api-key" : reqMeta.dpopState ? "demo-session" : "origin",
+            authKind: accessProfile === "public"
+              ? "api-key"
+              : demoUnverified
+                ? "demo-unverified"
+                : reqMeta.dpopState
+                  ? "demo-session"
+                  : "origin",
             ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId } : {}),
             ...(authUserObj?.tgUsername ? { tgUsername: authUserObj.tgUsername } : {}),
             ...(authUserObj?.tgDisplayName ? { tgDisplayName: authUserObj.tgDisplayName } : {}),
@@ -1453,8 +1476,35 @@ export class HiroManagerCoordinator {
       }
     } else {
       const nowMs = this.now();
-      const totalCheck = this.tgStore.checkIpDailyTotalAllowed(clientKey, eff.limits.ipTotalPerDay, nowMs);
+      const effectiveIpTotalPerDay = demoUnverified ? eff.demoUnverifiedIpTotalPerDay : eff.limits.ipTotalPerDay;
+      const totalCheck = this.tgStore.checkIpDailyTotalAllowed(clientKey, effectiveIpTotalPerDay, nowMs);
       if (!totalCheck.ok) {
+        if (demoUnverified) {
+          logRelay({
+            level: "info",
+            status: 401,
+            cacheState: "NONE",
+            summary: `401 Demo unverified total grace exhausted (${clientKey})`,
+            detail: {
+              limitKind: "demo-unverified-total",
+              totalRequests: totalCheck.usage.totalRequests,
+              demoUnverifiedIpTotalPerDay: effectiveIpTotalPerDay,
+            },
+          });
+          return jsonReply(
+            401,
+            {
+              code: 401,
+              msg: "Demo unverified grace quota reached; complete Turnstile verification to continue",
+              error: "refresh",
+            },
+            {
+              "x-demo-auth": "refresh",
+              "x-relay-limit-kind": "demo-unverified-total",
+              "x-relay-unverified-total-exhausted": "1",
+            },
+          );
+        }
         this.telemetry.recordEvent({
           nowMs,
           routeKind,
@@ -1997,14 +2047,47 @@ export class HiroManagerCoordinator {
             );
           }
 
+          const effectiveIpPerDay = demoUnverified ? eff.demoUnverifiedIpPerDay : eff.limits.ipPerDay;
+          const effectiveIpTotalPerDay = demoUnverified ? eff.demoUnverifiedIpTotalPerDay : eff.limits.ipTotalPerDay;
           const ipDailyCheck = this.tgStore.checkIpDailyMissAllowed(
             clientKey,
-            eff.limits.ipPerDay,
-            eff.limits.ipTotalPerDay,
+            effectiveIpPerDay,
+            effectiveIpTotalPerDay,
             nowMs,
           );
           if (!ipDailyCheck.ok) {
             releaseGlobal(0);
+            if (demoUnverified) {
+              const isTotal = ipDailyCheck.limitKind === "daily-total";
+              logRelay({
+                level: "info",
+                status: 401,
+                cacheState: "MISS",
+                summary: `401 Demo unverified grace exhausted (${clientKey})`,
+                detail: {
+                  limitKind: isTotal ? "demo-unverified-total" : "demo-unverified-miss",
+                  totalMiss: ipDailyCheck.usage.totalMiss,
+                  demoUnverifiedIpPerDay: effectiveIpPerDay,
+                  totalRequests: ipDailyCheck.usage.totalRequests,
+                  demoUnverifiedIpTotalPerDay: effectiveIpTotalPerDay,
+                },
+              });
+              return jsonReply(
+                401,
+                {
+                  code: 401,
+                  msg: "Demo unverified grace quota reached; complete Turnstile verification to continue",
+                  error: "refresh",
+                },
+                {
+                  "x-demo-auth": "refresh",
+                  "x-relay-limit-kind": isTotal ? "demo-unverified-total" : "demo-unverified-miss",
+                  ...(isTotal
+                    ? { "x-relay-unverified-total-exhausted": "1" }
+                    : { "x-relay-unverified-miss-exhausted": "1" }),
+                },
+              );
+            }
             this.telemetry.recordEvent({
               nowMs,
               routeKind,
@@ -3177,6 +3260,8 @@ export class HiroManagerCoordinator {
         "enforceOrigin",
         "demoSessionRequired",
         "demoDpopRequired",
+        "demoUnverifiedIpPerDay",
+        "demoUnverifiedIpTotalPerDay",
         "demoSessionEpoch",
         "ipEdgeQps",
         "ipOriginQps",

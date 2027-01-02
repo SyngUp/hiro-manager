@@ -3,13 +3,47 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { RuntimeConfigStore, resolveEffectiveConfig } from "../src/do-store.ts";
 import { HiroManagerCoordinator } from "../src/manager-do.ts";
-import type { AnalyticsEngineDataPoint, SqlStorageLike, WorkerEnv } from "../src/types.ts";
+import type { NativeEngineLike, NativeWrapperResponse } from "../src/native-engine.ts";
+import type { AnalyticsEngineDataPoint, NativeAccountView, SqlStorageLike, WorkerEnv } from "../src/types.ts";
 import { handleFetch, type HandleFetchDeps } from "../src/worker.ts";
 
 const origin = "https://demo.amdl.dev";
 const ip = "2001:db8:ab:1234::123";
 const browser = { "sec-fetch-site": "same-origin", "cf-connecting-ip": ip };
 const success = { success: true, hostname: "demo.amdl.dev", action: "demo-wrapper" };
+
+function makeStubNativeEngine(): NativeEngineLike {
+  const accounts: NativeAccountView[] = [
+    {
+      id: "acc-us-1",
+      username: "us@example.com",
+      region: "us",
+      dsid: "1001",
+      storefront: "143441-1,31",
+      isDefault: true,
+      hasAmpToken: true,
+      guid: "guid-us-1",
+      subscription: { status: "Enabled", isSubscribed: true, isActive: true },
+    },
+  ];
+  return {
+    listAccounts: async () => accounts,
+    loginAccount: async () => ({ ok: false, status: 400, msg: "unused" }),
+    importAccount: async () => ({ ok: false, status: 400, msg: "unused" }),
+    exportAccount: async () => { throw new Error("unused"); },
+    removeAccount: async () => accounts,
+    setDefaultAccount: async () => accounts,
+    checkAccount: async () => ({ valid: true, subscription: accounts[0]!.subscription }),
+    listDeviceSlots: async () => ({ slots: [] }) as never,
+    removeDeviceSlot: async () => ({ slots: [] }) as never,
+    executeWrapperRequest: async (_routeKind, upstreamPath): Promise<NativeWrapperResponse> => ({
+      status: 200,
+      bodyText: JSON.stringify({ code: 0, msg: "SUCCESS", data: { path: upstreamPath } }),
+      contentType: "application/json; charset=utf-8",
+      keyFormat: "aes128cbc",
+    }),
+  };
+}
 
 function setup(extra: WorkerEnv = {}) {
   const db = new DatabaseSync(":memory:");
@@ -64,7 +98,11 @@ function setup(extra: WorkerEnv = {}) {
       async put(req, res) { responses.set(req.url, res.clone()); },
     },
   };
-  const coordinator = new HiroManagerCoordinator(env, { sql, now: deps.now });
+  const coordinator = new HiroManagerCoordinator(env, {
+    sql,
+    nativeEngine: makeStubNativeEngine(),
+    now: deps.now,
+  });
   const send = (path: string, headers: Record<string, string> = {}, body?: string, method = body === undefined ? "GET" : "POST") =>
     handleFetch(new Request(origin + env.MOUNT_PREFIX + path, { method, headers: { ...browser, ...headers }, body }), env, null, deps);
   const mint = (dpopJwk?: unknown, headers?: Record<string, string>) =>
@@ -90,12 +128,17 @@ function cookieOf(res: Response): string {
 async function signer() {
   const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
   const jwk = await crypto.subtle.exportKey("jwk", keys.publicKey);
-  async function sign(ts: number, nonce: string, path = "/wrapper/status", method = "GET") {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y })),
+  );
+  const jkt = Buffer.from(digest).toString("base64url");
+  async function sign(ts: number, nonce: string, path = "/wrapper/m3u8?adamId=1", method = "GET") {
     const input = new TextEncoder().encode(`v1\n${method}\n${path}\n${ts}\n${nonce}`);
     const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keys.privateKey, input);
     return `v1.${ts}.${nonce}.${Buffer.from(sig).toString("base64url")}`;
   }
-  return { jwk, sign };
+  return { jwk, jkt, sign };
 }
 
 test("mint enforces origin even with origin policy off, checks Turnstile result and handles outages", async () => {
@@ -201,9 +244,12 @@ test("AMDL Desktop gets the effective public API URL in a Demo 403 only when con
   assert.ok(!h.calls.includes("/relay"));
 });
 
-test("only Demo wrapper APIs require cookies, before parsing or relaying, including HEAD and POST", async () => {
-  const h = setup({ AUTO_BAN_429_THRESHOLD: "1", IP_EDGE_QPS: "1" });
-  for (const path of ["/status", "/m3u8", "/key", "/lyrics", "/webplayback", "/license", "/classic"]) {
+test("only heavy Demo wrapper APIs require cookies (while /status stays exempt), before parsing or relaying, including HEAD and POST", async () => {
+  const h = setup({ AUTO_BAN_429_THRESHOLD: "1", IP_EDGE_QPS: "100" });
+  // Read-only /status is exempt from L1 session gating so startup capability probes stay green.
+  assert.equal((await h.send("/status")).status, 200);
+  assert.equal((await h.send("/status", {}, undefined, "HEAD")).status, 200);
+  for (const path of ["/m3u8", "/key", "/lyrics", "/webplayback", "/license", "/classic"]) {
     const denied = await h.send(path, {}, path === "/license" ? "{}" : undefined);
     assert.equal(denied.status, 401);
     assert.equal(denied.headers.get("cache-control"), "no-store");
@@ -211,8 +257,8 @@ test("only Demo wrapper APIs require cookies, before parsing or relaying, includ
     assert.equal(denied.headers.get("x-demo-auth"), "refresh");
     assert.equal((await denied.json() as { code: number }).code, 401);
   }
-  assert.equal((await h.send("/status", {}, undefined, "HEAD")).status, 401);
-  assert.equal((await h.send("/status", { origin }, undefined, "OPTIONS")).status, 204);
+  assert.equal((await h.send("/m3u8?adamId=1", {}, undefined, "HEAD")).status, 401);
+  assert.equal((await h.send("/m3u8", { origin }, undefined, "OPTIONS")).status, 204);
   for (const [path, status] of [["/", 302], ["/admin", 200], ["/favicon.ico", 200], ["/icon.png", 200],
     ["/_admin/auth/session", 200], ["/_tg/webhook", 405], ["/unknown", 404]] as const) {
     assert.equal((await h.send(path)).status, status);
@@ -220,9 +266,9 @@ test("only Demo wrapper APIs require cookies, before parsing or relaying, includ
   const pub = await handleFetch(new Request("https://hm.amdl.dev/status"), h.env, null, h.deps);
   assert.match(pub.headers.get("www-authenticate")!, /Bearer/);
   assert.equal(pub.headers.get("x-demo-auth"), null);
-  assert.ok(!h.calls.includes("/relay") && !h.calls.includes("/bans/auto"));
+  assert.ok(!h.calls.includes("/bans/auto"));
   const cookie = cookieOf(await h.mint());
-  assert.equal((await h.send("/status", { cookie })).status, 200);
+  assert.equal((await h.send("/m3u8?adamId=1", { cookie })).status, 200);
 });
 
 test("sliding on DO miss stops at the absolute expiry, preserves /48 rotation and leaves shared L1 clean", async () => {
@@ -233,29 +279,29 @@ test("sliding on DO miss stops at the absolute expiry, preserves /48 rotation an
   assert.equal(original.expiresAt, (h.now() + 90) * 1000);
   assert.equal(original.maxExpiresAt, (h.now() + 120) * 1000);
   h.advance(60);
-  const miss = await h.send("/status", { cookie, "cf-connecting-ip": "2001:db8:ab:4567::987" });
+  const miss = await h.send("/m3u8?adamId=1", { cookie, "cf-connecting-ip": "2001:db8:ab:4567::987" });
   const renewed = cookieOf(miss);
   assert.match(miss.headers.get("set-cookie")!, /Max-Age=60;/);
   assert.equal(miss.headers.get("cache-control"), "private, no-store");
   assert.equal(h.responses.size, 1);
   for (const response of h.responses.values()) assert.equal(response.headers.get("set-cookie"), null);
   const other = cookieOf(await h.mint());
-  const hit = await h.send("/status", { cookie: other });
+  const hit = await h.send("/m3u8?adamId=1", { cookie: other });
   assert.equal(hit.headers.get("x-relay-cache"), "EDGE-HIT");
   assert.equal(hit.headers.get("set-cookie"), null);
   assert.match(hit.headers.get("cache-control")!, /^private, max-age=/);
   const tampered = renewed.replace(/\.(.)/, (_, first) => first === "A" ? ".B" : ".A");
   for (const headers of [{ cookie: tampered }, { cookie: renewed, origin: "https://other.example" },
     { cookie: renewed, "cf-connecting-ip": "2001:db8:ac::123" }] as Record<string, string>[]) {
-    assert.equal((await h.send("/status", headers)).status, 401);
+    assert.equal((await h.send("/m3u8?adamId=1", headers)).status, 401);
   }
   h.advance(59);
-  const last = await h.send("/status", { cookie: renewed });
+  const last = await h.send("/m3u8?adamId=1", { cookie: renewed });
   assert.equal(last.status, 200);
   assert.equal(last.headers.get("set-cookie"), null);
   assert.equal(last.headers.get("cache-control"), "private, max-age=1");
   h.advance(1);
-  assert.equal((await h.send("/status", { cookie: renewed })).status, 401);
+  assert.equal((await h.send("/m3u8?adamId=1", { cookie: renewed })).status, 401);
   assert.equal(h.calls.filter((p) => p === "/relay").length, 1);
 });
 
@@ -264,14 +310,16 @@ test("Demo policy overrides persist independently, revoke invalidates warm L1 ac
   const defaults = resolveEffectiveConfig({}, {});
   assert.equal(defaults.demoSessionRequired, false);
   assert.equal(defaults.demoDpopRequired, false);
+  assert.equal(defaults.demoUnverifiedIpPerDay, 0);
+  assert.equal(defaults.demoUnverifiedIpTotalPerDay, 0);
   assert.equal(defaults.demoSessionEpoch, 1);
-  assert.equal((await h.send("/status")).status, 200);
+  assert.equal((await h.send("/m3u8?adamId=1")).status, 200);
   const cookie = cookieOf(await h.mint());
   assert.equal((await h.admin("config", { demoSessionRequired: true, demoDpopRequired: false })).status, 200);
-  assert.equal((await h.send("/status")).status, 401);
-  assert.equal((await h.send("/status", { cookie })).status, 200);
+  assert.equal((await h.send("/m3u8?adamId=1")).status, 401);
+  assert.equal((await h.send("/m3u8?adamId=1", { cookie })).status, 200);
   assert.equal((await h.send("/_admin/demo-sessions/revoke", {}, "{}")).status, 401);
-  assert.equal((await h.send("/status", { cookie })).status, 200);
+  assert.equal((await h.send("/m3u8?adamId=1", { cookie })).status, 200);
   const res = await h.admin("demo-sessions/revoke", {});
   const revoked = await res.json() as {
     demoSessionEpoch: number;
@@ -287,16 +335,16 @@ test("Demo policy overrides persist independently, revoke invalidates warm L1 ac
   assert.equal(persisted.demoSessionEpoch, 2);
   assert.equal(persisted.demoSessionRequired, true);
   assert.equal(persisted.demoDpopRequired, false);
-  assert.equal((await h.send("/status", { cookie })).status, 401);
+  assert.equal((await h.send("/m3u8?adamId=1", { cookie })).status, 401);
   assert.equal((await h.admin("config", { demoSessionEpoch: 1 })).status, 400);
   const next = cookieOf(await h.mint());
-  assert.equal((await h.send("/status", { cookie: next })).headers.get("x-relay-cache"), "EDGE-HIT");
+  assert.equal((await h.send("/m3u8?adamId=1", { cookie: next })).headers.get("x-relay-cache"), "EDGE-HIT");
   const logs = await (await h.admin("logs?category=admin")).json() as { items: { action: string; detail: { actor: string } }[] };
   assert.ok(logs.items.some((item) => item.action === "admin.demo-sessions.revoke" && item.detail.actor === "bearer:admin"));
   h.advance(11);
   h.failPolicy();
-  assert.equal((await h.send("/status", { cookie })).status, 503);
-  assert.equal((await h.send("/status")).status, 503);
+  assert.equal((await h.send("/m3u8?adamId=1", { cookie })).status, 503);
+  assert.equal((await h.send("/m3u8?adamId=1")).status, 503);
   assert.equal((await h.admin("config", { demoSessionRequired: null, demoDpopRequired: null })).status, 200);
   const reset = new RuntimeConfigStore(h.sql).load();
   assert.equal(reset.demoSessionRequired, null);
@@ -310,7 +358,7 @@ test("DPoP shadow state reaches WAE and both relay and edge logs without exposin
   const cookie = cookieOf(await h.mint(key.jwk));
   const proof = await key.sign(h.now(), "shadow");
   for (const value of ["", "malformed", proof, proof]) {
-    const res = await h.send("/status", { cookie, "x-demo-proof": value });
+    const res = await h.send("/m3u8?adamId=1", { cookie, "x-demo-proof": value });
     assert.equal(res.status, 200);
   }
   assert.deepEqual(h.points.map((point) => point.blobs?.[13]), ["missing", "invalid", "valid", "invalid"]);
@@ -324,7 +372,7 @@ test("DPoP signs the complete mounted URL and method, is single-use even concurr
   const h = setup({ DEMO_DPOP_REQUIRED: "true" });
   const key = await signer();
   const cookie = cookieOf(await h.mint(key.jwk));
-  const path = "/status?ignored=" + "a".repeat(550) + "&b=%2f";
+  const path = "/m3u8?adamId=1&ignored=" + "a".repeat(550) + "&b=%2f";
   const proof = await key.sign(h.now(), "exact", "/wrapper" + path);
   const headers = { cookie, "x-demo-proof": proof };
   assert.equal((await h.send(path, { ...headers, cookie: cookieOf(await h.mint()) })).status, 401);
@@ -337,10 +385,10 @@ test("DPoP signs the complete mounted URL and method, is single-use even concurr
   assert.equal((await h.send(path, { ...headers, cookie: cookieOf(await h.mint(key.jwk)) })).status, 200);
   const future = await key.sign(h.now() + 60, "ahead");
   const past = await key.sign(h.now() - 60, "behind");
-  assert.equal((await h.send("/status", { cookie, "x-demo-proof": future })).status, 200);
-  assert.equal((await h.send("/status", { cookie, "x-demo-proof": past })).status, 200);
+  assert.equal((await h.send("/m3u8?adamId=1", { cookie, "x-demo-proof": future })).status, 200);
+  assert.equal((await h.send("/m3u8?adamId=1", { cookie, "x-demo-proof": past })).status, 200);
   h.advance(120);
-  assert.equal((await h.send("/status", { cookie, "x-demo-proof": future })).status, 401);
+  assert.equal((await h.send("/m3u8?adamId=1", { cookie, "x-demo-proof": future })).status, 401);
 });
 
 test("mounted admin login and logout use the single canonical cookie at the mount path", async () => {
@@ -379,11 +427,107 @@ test("a late /meta response cannot authorize a session after concurrent revocati
       return res;
     },
   });
-  const slow = h.send("/status", { cookie });
+  const slow = h.send("/m3u8?adamId=1", { cookie });
   await ready;
   const revoke = await h.admin("demo-sessions/revoke", {});
   release();
   assert.equal(revoke.status, 200);
   assert.equal((await slow).status, 401);
   assert.ok(!h.calls.includes("/relay"));
+});
+
+test("GET /_session inspects active session cookie and key binding at edge without DO calls", async () => {
+  const h = setup();
+  const key = await signer();
+  const otherKey = await signer();
+
+  // Unauthenticated same-origin probe -> active: false
+  const before = await h.send("/_session");
+  assert.equal(before.status, 200);
+  assert.equal(before.headers.get("cache-control"), "no-store");
+  const beforeBody = await before.json() as Record<string, unknown>;
+  assert.equal(beforeBody.ok, true);
+  assert.equal(beforeBody.active, false);
+
+  // Non-same-origin probe -> 403; Public API host -> 404
+  const crossSite = await handleFetch(
+    new Request(origin + "/wrapper/_session", { headers: { "cf-connecting-ip": ip } }),
+    h.env,
+    null,
+    h.deps,
+  );
+  assert.equal(crossSite.status, 403);
+  const pub = await handleFetch(new Request("https://hm.amdl.dev/_session"), h.env, null, h.deps);
+  assert.equal(pub.status, 404);
+
+  // After mint with DPoP JWK -> matching jkt reports active: true, mismatched jkt reports active: false
+  const cookie = cookieOf(await h.mint(key.jwk));
+  const activeRes = await h.send(`/_session?jkt=${encodeURIComponent(key.jkt)}`, { cookie });
+  assert.equal(activeRes.status, 200);
+  const activeBody = await activeRes.json() as Record<string, unknown>;
+  assert.equal(activeBody.active, true);
+  assert.equal(activeBody.dpopBound, true);
+  assert.ok((activeBody.refreshAfterMs as number) > 0);
+
+  const mismatchRes = await h.send(`/_session?jkt=${encodeURIComponent(otherKey.jkt)}`, { cookie });
+  assert.equal(mismatchRes.status, 200);
+  assert.equal((await mismatchRes.json() as { active: boolean }).active, false);
+
+  // Wrong IP or expired -> active: false
+  const wrongIp = await h.send("/_session", { cookie, "cf-connecting-ip": "2001:db8:ac::999" });
+  assert.equal((await wrongIp.json() as { active: boolean }).active, false);
+  assert.ok(!h.calls.includes("/relay"));
+});
+
+test("unverified Demo grace quota allows small miss/total trial, returns 401 refresh on exhaustion without auto-ban, and unlocks full quota after verification", async () => {
+  const h = setup({
+    DEMO_SESSION_REQUIRED: "true",
+    DEMO_DPOP_REQUIRED: "false",
+    DEMO_UNVERIFIED_IP_PER_DAY: "2",
+    DEMO_UNVERIFIED_IP_TOTAL_PER_DAY: "5",
+    AUTO_BAN_429_THRESHOLD: "1",
+  });
+
+  // 2 unverified cache misses succeed under demo-unverified tier
+  assert.equal((await h.send("/m3u8?adamId=101")).status, 200);
+  assert.equal((await h.send("/m3u8?adamId=102")).status, 200);
+
+  // 3rd unverified miss exceeds 2-miss grace -> 401 X-Demo-Auth: refresh (NOT 429, no auto-ban)
+  const missBlocked = await h.send("/m3u8?adamId=103");
+  assert.equal(missBlocked.status, 401);
+  assert.equal(missBlocked.headers.get("x-demo-auth"), "refresh");
+  assert.ok(!h.calls.includes("/bans/auto"));
+
+  // Subsequent unverified miss is blocked right at Edge (zero extra /relay calls)
+  const relayBefore = h.calls.filter((p) => p === "/relay").length;
+  const edgeBlocked = await h.send("/m3u8?adamId=104");
+  assert.equal(edgeBlocked.status, 401);
+  assert.equal(edgeBlocked.headers.get("x-demo-auth"), "refresh");
+  assert.equal(h.calls.filter((p) => p === "/relay").length, relayBefore);
+
+  // L1 cache hits on already-cached tracks still work up to total grace (5), then return 401 refresh
+  assert.equal((await h.send("/m3u8?adamId=101")).status, 200); // total 3
+  assert.equal((await h.send("/m3u8?adamId=101")).status, 200); // total 4
+  assert.equal((await h.send("/m3u8?adamId=101")).status, 200); // total 5
+  const totalBlocked = await h.send("/m3u8?adamId=101");        // total 6 > 5 -> 401 at Edge
+  assert.equal(totalBlocked.status, 401);
+  assert.equal(totalBlocked.headers.get("x-demo-auth"), "refresh");
+
+  // Once the same IP completes Turnstile verification, full 500/2500 Demo quota unlocks immediately
+  const key = await signer();
+  const cookie = cookieOf(await h.mint(key.jwk));
+  const verified = await h.send("/m3u8?adamId=103", { cookie });
+  assert.equal(verified.status, 200);
+
+  // Valid cookie with missing/bad proof under DPoP enforcement must NOT downgrade to unverified grace
+  assert.equal((await h.admin("config", { demoDpopRequired: true })).status, 200);
+  const badDpop = await h.send("/m3u8?adamId=105", { cookie, "cf-connecting-ip": ip });
+  assert.equal(badDpop.status, 401);
+  assert.equal(badDpop.headers.get("x-demo-auth"), "refresh");
+
+  // Setting unverified grace to 0 via /admin/config switches another IP straight to strict 401
+  assert.equal((await h.admin("config", { demoDpopRequired: false, demoUnverifiedIpPerDay: 0, demoUnverifiedIpTotalPerDay: 0 })).status, 200);
+  const strict = await h.send("/m3u8?adamId=201", { "cf-connecting-ip": "203.0.113.77" });
+  assert.equal(strict.status, 401);
+  assert.equal(strict.headers.get("x-demo-auth"), "refresh");
 });

@@ -12,7 +12,13 @@ import {
   injectStatusLimits,
   stripStatusLimits,
 } from "./connect-protocol.ts";
-import { authorizeDemo, mintDemoSession, type DemoAccess } from "./demo-session.ts";
+import {
+  authorizeDemo,
+  demoRefreshRequiredResponse,
+  inspectDemoSession,
+  mintDemoSession,
+  type DemoAccess,
+} from "./demo-session.ts";
 import type { EventLogInput } from "./event-log.ts";
 import { getAmdlFaviconIco, getAmdlFaviconPng } from "./favicon.ts";
 import { HiroManager } from "./manager-do.ts";
@@ -90,6 +96,18 @@ const localDailyMissBlockedByBinding = new WeakMap<
 const localDailyTotalBlockedByBinding = new WeakMap<
   DurableObjectNamespaceLike,
   { utcDay: string; subjects: Set<string> }
+>();
+const localUnverifiedMissBlockedByBinding = new WeakMap<
+  DurableObjectNamespaceLike,
+  { utcDay: string; subjects: Set<string> }
+>();
+const localUnverifiedTotalBlockedByBinding = new WeakMap<
+  DurableObjectNamespaceLike,
+  { utcDay: string; subjects: Set<string> }
+>();
+const localUnverifiedTotalCountByBinding = new WeakMap<
+  DurableObjectNamespaceLike,
+  { utcDay: string; counts: Map<string, number> }
 >();
 const localBannedClientsByBinding = new WeakMap<
   DurableObjectNamespaceLike,
@@ -417,6 +435,9 @@ function invalidateEdgeMeta(env: WorkerEnv): void {
     apiKeyAuthByBinding.delete(ns);
     localDailyMissBlockedByBinding.delete(ns);
     localDailyTotalBlockedByBinding.delete(ns);
+    localUnverifiedMissBlockedByBinding.delete(ns);
+    localUnverifiedTotalBlockedByBinding.delete(ns);
+    localUnverifiedTotalCountByBinding.delete(ns);
     localBannedClientsByBinding.delete(ns);
   }
 }
@@ -595,6 +616,39 @@ function isLocallyEdgeBlocked(
   if (!ns || !subject) return false;
   const entry = weak.get(ns);
   return Boolean(entry && entry.utcDay === utcDay && entry.subjects.has(subject));
+}
+
+function getLocalUnverifiedTotalCount(env: WorkerEnv, utcDay: string, subject: string): number {
+  const ns = env.HIRO_MANAGER;
+  if (!ns || !subject) return 0;
+  const entry = localUnverifiedTotalCountByBinding.get(ns);
+  if (!entry || entry.utcDay !== utcDay) return 0;
+  return entry.counts.get(subject) ?? 0;
+}
+
+function incrementLocalUnverifiedTotalCount(
+  env: WorkerEnv,
+  utcDay: string,
+  subject: string,
+  limit: number,
+): number {
+  const ns = env.HIRO_MANAGER;
+  if (!ns || !subject) return 0;
+  let entry = localUnverifiedTotalCountByBinding.get(ns);
+  if (!entry || entry.utcDay !== utcDay) {
+    entry = { utcDay, counts: new Map() };
+    localUnverifiedTotalCountByBinding.set(ns, entry);
+  }
+  if (entry.counts.size >= 4096 && !entry.counts.has(subject)) {
+    const oldest = entry.counts.keys().next().value;
+    if (oldest !== undefined) entry.counts.delete(oldest);
+  }
+  const next = (entry.counts.get(subject) ?? 0) + 1;
+  entry.counts.set(subject, next);
+  if (limit > 0 && next >= limit) {
+    markLocalEdgeBlocked(localUnverifiedTotalBlockedByBinding, env, utcDay, subject);
+  }
+  return next;
 }
 
 function recordThrottledEdgeRateLimitLog(
@@ -1553,8 +1607,11 @@ export async function handleFetch(
     nowSec: Math.floor(startedAt / 1000),
   });
   if (pathname === "/_session" && method !== "OPTIONS") {
-    if (method !== "POST") return jsonResponse(405, { code: 405, msg: "Method not allowed" });
+    if (method !== "GET" && method !== "POST") {
+      return jsonResponse(405, { code: 405, msg: "Method not allowed" });
+    }
     if (!edgeMeta && env.HIRO_MANAGER) return jsonResponse(503, { code: 503, msg: "Demo policy unavailable" });
+    if (method === "GET") return inspectDemoSession(demoContext());
     return mintDemoSession(demoContext(), deps.fetchImpl ?? globalThis.fetch);
   }
 
@@ -1660,6 +1717,8 @@ export async function handleFetch(
     : undefined;
 
   let demoAccess: DemoAccess | undefined;
+  let demoUnverified = false;
+  let demoUnverifiedTotalLimit = 0;
   let accessOrigin = "";
   let authUserId = "";
   let authUsername = "";
@@ -1882,26 +1941,40 @@ export async function handleFetch(
         },
       });
     }
-    if (isDemoApi) {
+    if (isDemoApi && pathname !== "/status") {
       // Never fall back to a disabled static switch or epoch 1 on a failed /meta refresh.
       if (!edgeMeta && env.HIRO_MANAGER) return jsonResponse(503, { code: 503, msg: "Demo policy unavailable" });
       const demo = demoContext();
       if (demo.policy.demoSessionRequired) {
         const auth = await authorizeDemo(demo, accessOrigin);
         meta.dpopState = auth.dpopState;
-        if (!auth.ok) {
+        if (auth.ok) {
+          demoAccess = auth;
+        } else if (
+          !auth.hasValidSession &&
+          demo.policy.demoUnverifiedIpPerDay > 0 &&
+          demo.policy.demoUnverifiedIpTotalPerDay > 0
+        ) {
+          demoUnverified = true;
+          demoUnverifiedTotalLimit = demo.policy.demoUnverifiedIpTotalPerDay;
+        } else {
           writeHiroAnalytics(env, meta, {
             routeKind: pathname.slice(1), cacheState: "NONE", outcome: "auth-reject",
             accessProfile, authTier: "demo-session", status: 401, latencyMs: now() - startedAt,
           });
           return auth.response;
         }
-        demoAccess = auth;
       }
     }
   }
 
-  const authKind = isPublicProfile ? "api-key" : demoAccess ? "demo-session" : "origin";
+  const authKind = isPublicProfile
+    ? "api-key"
+    : demoAccess
+      ? "demo-session"
+      : demoUnverified
+        ? "demo-unverified"
+        : "origin";
   const analyticsTier = isPublicProfile ? (authTier || "user") : authKind;
   const profileOutput = isPublicProfile
     ? (edgeMeta?.publicOutput ?? DEFAULT_PUBLIC_OUTPUT_FLAGS)
@@ -2069,6 +2142,33 @@ export async function handleFetch(
   }
 
   const todayUtc = utcDayKey(startedAt);
+  if (demoUnverified) {
+    const unverifiedTotalBlocked =
+      isLocallyEdgeBlocked(localUnverifiedTotalBlockedByBinding, env, todayUtc, quotaSubject) ||
+      Boolean(
+        edgeMeta?.unverifiedDailyTotalBlocked &&
+          edgeMeta.unverifiedDailyTotalBlocked.utcDay === todayUtc &&
+          edgeMeta.unverifiedDailyTotalBlocked.subjects.includes(quotaSubject),
+      ) ||
+      (demoUnverifiedTotalLimit > 0 &&
+        getLocalUnverifiedTotalCount(env, todayUtc, quotaSubject) >= demoUnverifiedTotalLimit);
+    if (unverifiedTotalBlocked) {
+      writeHiroAnalytics(env, meta, {
+        routeKind: route.kind,
+        cacheState: "NONE",
+        outcome: "auth-reject",
+        limitKind: "demo-unverified-total",
+        accessProfile,
+        authTier: "demo-unverified",
+        status: 401,
+        latencyMs: Math.max(0, now() - startedAt),
+      });
+      return demoRefreshRequiredResponse(
+        accessOrigin,
+        "Demo unverified grace quota reached; complete Turnstile verification to continue",
+      );
+    }
+  }
   const blockedAtEdge =
     !isUnlimitedPublicUser &&
     (verifiedDailyTotalExceeded ||
@@ -2154,6 +2254,9 @@ export async function handleFetch(
         clientKey: quotaSubject,
       });
       recordEdgeQuotaTotalInIsolate(env, quotaSubject, ctx);
+      if (demoUnverified) {
+        incrementLocalUnverifiedTotalCount(env, todayUtc, quotaSubject, demoUnverifiedTotalLimit);
+      }
       let bodyText = method === "HEAD" ? null : await cached.text();
       if (route.kind === "status" && cached.status === 200 && bodyText !== null) {
         const callerLimits = computeStatusLimitsFromEdgeMeta(accessProfile, authTier, edgeMeta);
@@ -2236,6 +2339,32 @@ export async function handleFetch(
         extraHeaders,
         corsOpts,
       });
+    }
+  }
+
+  if (demoUnverified && !route.quotaExempt) {
+    const unverifiedMissBlocked =
+      isLocallyEdgeBlocked(localUnverifiedMissBlockedByBinding, env, todayUtc, quotaSubject) ||
+      Boolean(
+        edgeMeta?.unverifiedDailyMissBlocked &&
+          edgeMeta.unverifiedDailyMissBlocked.utcDay === todayUtc &&
+          edgeMeta.unverifiedDailyMissBlocked.subjects.includes(quotaSubject),
+      );
+    if (unverifiedMissBlocked) {
+      writeHiroAnalytics(env, meta, {
+        routeKind: route.kind,
+        cacheState: "NONE",
+        outcome: "auth-reject",
+        limitKind: "demo-unverified-miss",
+        accessProfile,
+        authTier: "demo-unverified",
+        status: 401,
+        latencyMs: Math.max(0, now() - startedAt),
+      });
+      return demoRefreshRequiredResponse(
+        accessOrigin,
+        "Demo unverified grace quota reached; complete Turnstile verification to continue",
+      );
     }
   }
 
@@ -2339,6 +2468,7 @@ export async function handleFetch(
       instance: route.instance || "",
       clientKey: meta.clientKey,
       accessProfile,
+      ...(demoUnverified ? { demoUnverified: true } : {}),
       ...(authUserId ? { authUserId } : {}),
       quotaExempt: route.quotaExempt,
       ...(validatedLicense
@@ -2369,6 +2499,19 @@ export async function handleFetch(
   if (attemptsHdr) extraHeaders["x-relay-attempts"] = attemptsHdr;
   const limitKindHdr = doResponse.headers.get("x-relay-limit-kind") || "";
   if (limitKindHdr) extraHeaders["x-relay-limit-kind"] = limitKindHdr;
+  const demoAuthHdr = doResponse.headers.get("x-demo-auth") || "";
+  if (demoAuthHdr) extraHeaders["x-demo-auth"] = demoAuthHdr;
+
+  if (doResponse.status === 401 && demoAuthHdr === "refresh") {
+    if (doResponse.headers.get("x-relay-unverified-miss-exhausted") === "1") {
+      markLocalEdgeBlocked(localUnverifiedMissBlockedByBinding, env, todayUtc, quotaSubject);
+    }
+    if (doResponse.headers.get("x-relay-unverified-total-exhausted") === "1") {
+      markLocalEdgeBlocked(localUnverifiedTotalBlockedByBinding, env, todayUtc, quotaSubject);
+    }
+  } else if (demoUnverified && doResponse.status === 200) {
+    incrementLocalUnverifiedTotalCount(env, todayUtc, quotaSubject, demoUnverifiedTotalLimit);
+  }
 
   if (doResponse.status === 429) {
     const dailyMissExhausted = doResponse.headers.get("x-relay-daily-miss-exhausted") === "1";
@@ -2387,13 +2530,15 @@ export async function handleFetch(
     routeKind: route.kind,
     cacheState,
     outcome:
-      doResponse.status === 429
-        ? "rate-limited"
-        : doResponse.status >= 500
-          ? "server-error"
-          : doResponse.status >= 400
-            ? "client-error"
-            : "ok",
+      doResponse.status === 401 && demoAuthHdr
+        ? "auth-reject"
+        : doResponse.status === 429
+          ? "rate-limited"
+          : doResponse.status >= 500
+            ? "server-error"
+            : doResponse.status >= 400
+              ? "client-error"
+              : "ok",
     sourceId: sourceHdr ? sourceHdr.replace(/^(?:native|relay):/, "") : "",
     region: route.region,
     keyFormat: keyFmt || route.targetKeyFormat || "",
