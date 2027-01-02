@@ -429,7 +429,7 @@ test("dual-profile access enforces independent capabilities, hides /admin on pub
 
   // Demo /status shows license=false & keyFormats=["aes128cbc"]
   const demoStatus = await handleFetch(
-    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev" } }),
+    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin" } }),
     env,
     null,
     { cache },
@@ -456,7 +456,7 @@ test("dual-profile access enforces independent capabilities, hides /admin on pub
   // Demo rejects x86 key format (400) and POST /license (404)
   const demoX86 = await handleFetch(
     new Request("https://demo.amdl.dev/key?adamId=1001&uri=skd://itunes.apple.com/P1/s1/e1&format=x86", {
-      headers: { origin: "https://demo.amdl.dev" },
+      headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin" },
     }),
     env,
     null,
@@ -467,7 +467,7 @@ test("dual-profile access enforces independent capabilities, hides /admin on pub
   const demoLic = await handleFetch(
     new Request("https://demo.amdl.dev/license", {
       method: "POST",
-      headers: { origin: "https://demo.amdl.dev", "content-type": "application/json" },
+      headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin", "content-type": "application/json" },
       body: JSON.stringify({
         adamId: "1440857781",
         challenge: Buffer.from("challenge-1").toString("base64"),
@@ -483,7 +483,7 @@ test("dual-profile access enforces independent capabilities, hides /admin on pub
   // Demo fetches /key (aes128cbc) -> origin miss (execCalls=1), populates shared L2 cache
   const demoKey = await handleFetch(
     new Request("https://demo.amdl.dev/key?adamId=1001&uri=skd://itunes.apple.com/P1/s1/e1", {
-      headers: { origin: "https://demo.amdl.dev" },
+      headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin" },
     }),
     env,
     null,
@@ -917,19 +917,19 @@ test("Edge 4D limits enforce full QPS (including /status), optional Rate Limit b
 
   // 1. /status is exempt from origin quota but still constrained by Edge QPS
   const s1 = await handleFetch(
-    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev" } }),
+    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin" } }),
     env,
     null,
     { cache },
   );
   const s2 = await handleFetch(
-    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev" } }),
+    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin" } }),
     env,
     null,
     { cache },
   );
   const s3 = await handleFetch(
-    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev" } }),
+    new Request("https://demo.amdl.dev/status", { headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin" } }),
     env,
     null,
     { cache },
@@ -1028,7 +1028,7 @@ test("DO origin QPS, persistent IP daily quotas across restarts, async daily-tot
   // 1. Demo IP hits DO origin QPS (2/s) on 3rd distinct track without consuming extra daily miss
   const d1 = await handleFetch(
     new Request("https://demo.amdl.dev/m3u8?adamId=7001", {
-      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.10" },
+      headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.10" },
     }),
     h1.env,
     null,
@@ -1036,7 +1036,7 @@ test("DO origin QPS, persistent IP daily quotas across restarts, async daily-tot
   );
   const d2 = await handleFetch(
     new Request("https://demo.amdl.dev/m3u8?adamId=7002", {
-      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.10" },
+      headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.10" },
     }),
     h1.env,
     null,
@@ -1044,7 +1044,7 @@ test("DO origin QPS, persistent IP daily quotas across restarts, async daily-tot
   );
   const d3 = await handleFetch(
     new Request("https://demo.amdl.dev/m3u8?adamId=7003", {
-      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.10" },
+      headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.10" },
     }),
     h1.env,
     null,
@@ -1073,7 +1073,7 @@ test("DO origin QPS, persistent IP daily quotas across restarts, async daily-tot
   });
   const d4 = await handleFetch(
     new Request("https://demo.amdl.dev/m3u8?adamId=7004", {
-      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.10" },
+      headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.10" },
     }),
     h2.env,
     null,
@@ -1081,7 +1081,7 @@ test("DO origin QPS, persistent IP daily quotas across restarts, async daily-tot
   );
   const d5 = await handleFetch(
     new Request("https://demo.amdl.dev/m3u8?adamId=7005", {
-      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.10" },
+      headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.10" },
     }),
     h2.env,
     null,
@@ -1361,7 +1361,7 @@ test("telemetry, WAE, logs, landing link, and admin UI capture caller identity, 
 
   const demoRes = await handleFetch(
     new Request("https://demo.amdl.dev/m3u8?adamId=77001", {
-      headers: { origin: "https://demo.amdl.dev", "cf-connecting-ip": "198.51.100.77" },
+      headers: { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.77" },
     }),
     h.env,
     null,
@@ -1460,6 +1460,7 @@ test("daily-miss-exhausted clients are blocked at Edge with zero DO /relay calls
   });
   const ipHeaders = {
     origin: "https://demo.amdl.dev",
+    "sec-fetch-site": "same-origin",
     "cf-connecting-ip": "2a00:1d35:3d4d:7b00:1111:2222:3333:4444",
   };
   const adminHeaders = { authorization: "Bearer super-admin-password", "content-type": "application/json" };
@@ -1562,6 +1563,7 @@ test("auto-ban escalates 24h -> 7d on sustained 429 bursts, rejects with 403 at 
   const adminHeaders = { authorization: "Bearer super-admin-password", "content-type": "application/json" };
   const abuserHeaders = {
     origin: "https://demo.amdl.dev",
+    "sec-fetch-site": "same-origin",
     "cf-connecting-ip": "203.0.113.99",
   };
   const pendingWaitUntil: Promise<unknown>[] = [];
@@ -1646,6 +1648,7 @@ test("auto-ban escalates 24h -> 7d on sustained 429 bursts, rejects with 403 at 
     new Request("https://demo.amdl.dev/status", {
       headers: {
         origin: "https://demo.amdl.dev",
+        "sec-fetch-site": "same-origin",
         "cf-connecting-ip": "2a00:1d35:3d4d:9999:1111:2222:3333:4444",
       },
     }),
@@ -1670,6 +1673,7 @@ test("auto-ban escalates 24h -> 7d on sustained 429 bursts, rejects with 403 at 
     new Request("https://demo.amdl.dev/status", {
       headers: {
         origin: "https://demo.amdl.dev",
+        "sec-fetch-site": "same-origin",
         "cf-connecting-ip": "2a00:1d35:3d4d:9999:1111:2222:3333:4444",
       },
     }),
@@ -1765,7 +1769,7 @@ test("media cache survives source pool / statusEpoch / account delete changes, u
   const sql = makeSql();
   const h = makeHarness({ sql });
   const adminHeaders = { authorization: "Bearer super-admin-password", "content-type": "application/json" };
-  const demoHeaders = { origin: "https://demo.amdl.dev" };
+  const demoHeaders = { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin" };
 
   // 1. Verify expanded small-object RAM LRU (16,384 entries / 12 MiB) and tiered SQLite capacity (1.51M entries / 1.5 GiB).
   const stats = h.coord.l2.stats();
@@ -1932,7 +1936,7 @@ test("tiered auto-ban keeps strict 429 threshold for brute-force & daily exhaust
 
   // 1. Per-minute ip-quota (Demo gentle nudge) NEVER auto-bans even after repeated 429s.
   const demoIp = "198.51.100.77";
-  const demoHdrs = { origin: "https://demo.amdl.dev", "cf-connecting-ip": demoIp };
+  const demoHdrs = { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin", "cf-connecting-ip": demoIp };
   const firstOk = await handleFetch(
     new Request("https://demo.amdl.dev/m3u8?adamId=77001", { headers: demoHdrs }),
     h.env,
@@ -1980,7 +1984,7 @@ test("tiered auto-ban keeps strict 429 threshold for brute-force & daily exhaust
     },
   });
   const dailyIp = "198.51.100.89";
-  const dailyHdrs = { origin: "https://demo.amdl.dev", "cf-connecting-ip": dailyIp };
+  const dailyHdrs = { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin", "cf-connecting-ip": dailyIp };
   assert.equal(
     (await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=89001", { headers: dailyHdrs }), hDaily.env, ctx, { cache: null })).status,
     200,
@@ -2011,7 +2015,7 @@ test("tiered auto-ban keeps strict 429 threshold for brute-force & daily exhaust
     },
   });
   const innocentIp = "198.51.100.90";
-  const innocentHdrs = { origin: "https://demo.amdl.dev", "cf-connecting-ip": innocentIp };
+  const innocentHdrs = { origin: "https://demo.amdl.dev", "sec-fetch-site": "same-origin", "cf-connecting-ip": innocentIp };
   assert.equal(
     (await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=90001", { headers: innocentHdrs }), hGlobal.env, ctx, { cache: null })).status,
     200,

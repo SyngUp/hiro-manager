@@ -1471,7 +1471,7 @@ test("per-subject dynamic region preference binds Demo by IP and TG users by API
   const env = makeEnv(coordinator, { PUBLIC_API_HOSTS: "hm.amdl.dev" });
 
   // A. Demo IP A learns CN-exclusive preference after 1 failover; next CN-only track hits nat-cn on attempt #1.
-  const demoIpA = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.10" };
+  const demoIpA = { ...PUBLIC_HEADERS, "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.10" };
   const rA1 = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=1001", { headers: demoIpA }), env, null, { cache: null });
   assert.equal(rA1.status, 200);
   assert.equal(rA1.headers.get("x-relay-attempts"), "2");
@@ -1484,7 +1484,7 @@ test("per-subject dynamic region preference binds Demo by IP and TG users by API
   assert.deepEqual(nativeHits, ["nat-cn:1002"]);
 
   // B. Demo IP B plays 4 global songs -> zero 404s, stays unaffected by IP A, evenly balances 4 native regions (anti-Matthew-effect).
-  const demoIpB = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.20" };
+  const demoIpB = { ...PUBLIC_HEADERS, "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.20" };
   nativeHits.length = 0;
   for (const id of ["2001", "2002", "2003", "2004"]) {
     const r = await handleFetch(new Request(`https://demo.amdl.dev/m3u8?adamId=${id}`, { headers: demoIpB }), env, null, { cache: null });
@@ -1496,7 +1496,7 @@ test("per-subject dynamic region preference binds Demo by IP and TG users by API
   assert.deepEqual(coordinator.eafp.getSubjectPreferenceSnapshot("ip:198.51.100.20", now), {});
 
   // C. Demo IP C hits CN catalog gap on Western track 3001 -> deprioritizes CN (-2) while keeping us/au/jp tied in SWRR!
-  const demoIpC = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.30" };
+  const demoIpC = { ...PUBLIC_HEADERS, "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.30" };
   // Ensure attempt #1 lands on nat-cn by advancing SWRR until cn is next, or simply trigger until cn 404s once.
   for (let i = 0; i < 4; i++) {
     const r = await handleFetch(new Request(`https://demo.amdl.dev/m3u8?adamId=300${i}`, { headers: demoIpC }), env, null, { cache: null });
@@ -1573,7 +1573,7 @@ test("per-subject dynamic region preference binds Demo by IP and TG users by API
   assert.deepEqual(nativeHits, ["nat-jp:4002"]);
 
   // E. Relay rescue for IN-only track 5001 NEVER promotes relay ahead of healthy native accounts for next song.
-  const demoIpD = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.40" };
+  const demoIpD = { ...PUBLIC_HEADERS, "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.40" };
   relayHits.length = 0;
   const rRelay = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=5001", { headers: demoIpD }), env, null, { cache: null });
   assert.equal(rRelay.status, 200);
@@ -1669,7 +1669,7 @@ test("per-subject preference unwinds on album switch, expires on TTL, spills ove
 
   // 1. Cold start stays purely behavior-driven: even with cf-ipcountry=CN, playing 8 global songs
   //    balances evenly (2/2/2/2) across all 4 native accounts without premature GeoIP bias toward CN.
-  const cnGeoHeaders = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.70", "cf-ipcountry": "CN" };
+  const cnGeoHeaders = { ...PUBLIC_HEADERS, "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.70", "cf-ipcountry": "CN" };
   nativeHits.length = 0;
   for (let i = 1; i <= 8; i++) {
     const r = await handleFetch(new Request(`https://demo.amdl.dev/m3u8?adamId=800${i}`, { headers: cnGeoHeaders }), env, null, { cache: null });
@@ -1686,7 +1686,7 @@ test("per-subject preference unwinds on album switch, expires on TTL, spills ove
   assert.equal(geoCounts["nat-jp"], 2);
 
   // 2. Album switch: learn CN preference (+2), then switch to JP-only track 7001 -> CN unwinds to 0 and JP jumps to +2!
-  const switchHeaders = { ...PUBLIC_HEADERS, "cf-connecting-ip": "198.51.100.80", "cf-ipcountry": "IN" };
+  const switchHeaders = { ...PUBLIC_HEADERS, "sec-fetch-site": "same-origin", "cf-connecting-ip": "198.51.100.80", "cf-ipcountry": "IN" };
   const rCn1 = await handleFetch(new Request("https://demo.amdl.dev/m3u8?adamId=6001", { headers: switchHeaders }), env, null, { cache: null });
   assert.equal(rCn1.status, 200);
   assert.equal(coordinator.eafp.getSubjectPreferenceSnapshot("ip:198.51.100.80", now).cn, 2);

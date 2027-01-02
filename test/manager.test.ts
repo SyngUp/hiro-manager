@@ -5,7 +5,7 @@ import { formatCompactAesCbc, parseTemplate } from "amcore-hiro-ts/fairplay";
 
 import { HiroManagerCoordinator } from "../src/manager-do.ts";
 import type { NativeEngineLike } from "../src/native-engine.ts";
-import { normalizeClientKey, parseBridgeUrl, parseWrapperRoute } from "../src/policy.ts";
+import { checkRequestAccess, normalizeClientKey, parseBridgeUrl, parseWrapperRoute } from "../src/policy.ts";
 import type { CacheLike, NativeAccountView, SqlStorageLike, WorkerEnv } from "../src/types.ts";
 import { handleFetch } from "../src/worker.ts";
 
@@ -558,4 +558,90 @@ test("concurrent cold-cache worker requests fetch DO /meta independently without
   releaseFirst();
   const r1 = await p1;
   assert.equal(r1.status, 200);
+});
+
+test("same-origin Demo mount requires Sec-Fetch-Site: same-origin and rejects spoofed Origin-only requests", () => {
+  const env: Partial<WorkerEnv> = {
+    ALLOWED_ORIGINS: "https://demo.amdl.dev",
+    ENFORCE_ORIGIN: "true",
+  };
+
+  // Spoofed Origin without Sec-Fetch-Site (e.g. Myspoti-Extension / okhttp) -> 403
+  const spoofedNoMeta = checkRequestAccess(
+    new Request("https://demo.amdl.dev/wrapper/m3u8?adamId=1", {
+      headers: {
+        origin: "https://demo.amdl.dev",
+        "user-agent": "Myspoti-Extension/1 (dev.amdl.atmos_lossless)",
+      },
+    }),
+    env,
+  );
+  assert.equal(spoofedNoMeta.ok, false);
+  if (!spoofedNoMeta.ok) {
+    assert.equal(spoofedNoMeta.status, 403);
+    assert.match(spoofedNoMeta.msg, /Same-origin browser fetch metadata required/i);
+  }
+
+  // Same-origin mount with Sec-Fetch-Site: same-site -> 403
+  const wrongFetchSite = checkRequestAccess(
+    new Request("https://demo.amdl.dev/wrapper/m3u8?adamId=1", {
+      headers: {
+        origin: "https://demo.amdl.dev",
+        "sec-fetch-site": "same-site",
+      },
+    }),
+    env,
+  );
+  assert.equal(wrongFetchSite.ok, false);
+  if (!wrongFetchSite.ok) {
+    assert.equal(wrongFetchSite.status, 403);
+  }
+
+  // Real browser same-origin GET (no Origin header, Sec-Fetch-Site: same-origin) -> 200
+  const browserGet = checkRequestAccess(
+    new Request("https://demo.amdl.dev/wrapper/m3u8?adamId=1", {
+      headers: {
+        "sec-fetch-site": "same-origin",
+      },
+    }),
+    env,
+  );
+  assert.deepEqual(browserGet, { ok: true, origin: "https://demo.amdl.dev" });
+
+  // Real browser same-origin POST (both Origin and Sec-Fetch-Site: same-origin) -> 200
+  const browserPost = checkRequestAccess(
+    new Request("https://demo.amdl.dev/wrapper/decryption", {
+      method: "POST",
+      headers: {
+        origin: "https://demo.amdl.dev",
+        "sec-fetch-site": "same-origin",
+      },
+    }),
+    env,
+  );
+  assert.deepEqual(browserPost, { ok: true, origin: "https://demo.amdl.dev" });
+
+  // CORS preflight OPTIONS without Sec-Fetch-Site -> allowed
+  const preflight = checkRequestAccess(
+    new Request("https://demo.amdl.dev/wrapper/m3u8?adamId=1", {
+      method: "OPTIONS",
+      headers: {
+        origin: "https://demo.amdl.dev",
+      },
+    }),
+    env,
+  );
+  assert.deepEqual(preflight, { ok: true, origin: "https://demo.amdl.dev" });
+
+  // Cross-origin mount (wrapper-demo.amdl.dev) with Origin + Sec-Fetch-Site: same-site -> allowed
+  const crossOriginMount = checkRequestAccess(
+    new Request("https://wrapper-demo.amdl.dev/m3u8?adamId=1", {
+      headers: {
+        origin: "https://demo.amdl.dev",
+        "sec-fetch-site": "same-site",
+      },
+    }),
+    env,
+  );
+  assert.deepEqual(crossOriginMount, { ok: true, origin: "https://demo.amdl.dev" });
 });

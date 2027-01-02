@@ -183,6 +183,26 @@ export function checkRequestAccess(
   const enforce = isOriginEnforced(env);
   const origin = (request.headers.get("origin") || "").trim();
   const fetchSite = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
+  const method = (request.method || "GET").toUpperCase();
+  let reqOrigin = "";
+  try {
+    reqOrigin = new URL(request.url).origin;
+  } catch {
+    reqOrigin = "";
+  }
+  const isSameOriginMount = Boolean(reqOrigin && allowedOrigins.has(reqOrigin));
+
+  // When mounted on the allowed origin itself (e.g. demo.amdl.dev/wrapper/*), real browsers
+  // always send `Sec-Fetch-Site: same-origin`. Reject spoofed `Origin`-only script/app requests
+  // that omit browser Fetch Metadata.
+  if (enforce && isSameOriginMount && method !== "OPTIONS" && fetchSite !== "same-origin") {
+    return {
+      ok: false,
+      status: 403,
+      msg: "Same-origin browser fetch metadata required",
+      origin: "",
+    };
+  }
 
   if (origin) {
     if (!allowedOrigins.has(origin)) {
@@ -197,15 +217,8 @@ export function checkRequestAccess(
   // Same-origin browser GET/HEAD requests omit the Origin header and send
   // Sec-Fetch-Site: same-origin. Allow them when the request's own origin is
   // explicitly on the allowlist (e.g. when mounted under demo.amdl.dev/wrapper).
-  if (fetchSite === "same-origin") {
-    try {
-      const reqOrigin = new URL(request.url).origin;
-      if (allowedOrigins.has(reqOrigin)) {
-        return { ok: true, origin: reqOrigin };
-      }
-    } catch {
-      // Fall through to enforce check.
-    }
+  if (fetchSite === "same-origin" && isSameOriginMount) {
+    return { ok: true, origin: reqOrigin };
   }
 
   if (enforce) {
