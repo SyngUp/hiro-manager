@@ -124,7 +124,7 @@ function setup(opts: {
   return { env, coordinator, points, cache };
 }
 
-test("LyjwpageInternal only allows GET /key (audio aes128cbc) and GET /lyrics without auth/origin/session", async () => {
+test("LyjwpageInternal only allows GET /key (audio aes128cbc) without auth/origin/session", async () => {
   const { env, points, cache } = setup();
 
   const keyRes = await handleInternalFetch(
@@ -142,17 +142,6 @@ test("LyjwpageInternal only allows GET /key (audio aes128cbc) and GET /lyrics wi
   assert.equal(keyBody.code, 0);
   assert.ok(keyBody.data.key);
 
-  const lyricsRes = await handleInternalFetch(
-    new Request("https://hiro-manager.internal/lyrics?adamId=1001&syllable=1&region=jp", {
-      headers: { "x-hiro-client-ip": "203.0.113.10" },
-    }),
-    env,
-    null,
-    { clientName: "lyjwpage" },
-    { cache },
-  );
-  assert.equal(lyricsRes.status, 200);
-
   const prefetchRes = await handleInternalFetch(
     new Request(
       `https://hiro-manager.internal/key?adamId=0&uri=${encodeURIComponent(PREFETCH_KEY_URI)}&format=aes128cbc`,
@@ -167,6 +156,7 @@ test("LyjwpageInternal only allows GET /key (audio aes128cbc) and GET /lyrics wi
 
   for (const [path, method, expectedStatus] of [
     ["/status", "GET", 404],
+    ["/lyrics?adamId=1001&syllable=1&region=jp", "GET", 404],
     ["/m3u8?adamId=1001", "GET", 404],
     ["/classic?adamId=1001", "GET", 404],
     ["/webplayback?adamId=1001", "GET", 404],
@@ -192,7 +182,7 @@ test("LyjwpageInternal only allows GET /key (audio aes128cbc) and GET /lyrics wi
   }
 
   const okPoints = points.filter((p) => p.blobs?.[2] === "ok");
-  assert.ok(okPoints.length >= 3);
+  assert.ok(okPoints.length >= 2);
   for (const p of okPoints) {
     assert.equal(p.blobs?.[9], "internal");
     assert.equal(p.blobs?.[11], "service-binding");

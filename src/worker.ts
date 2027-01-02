@@ -2785,7 +2785,7 @@ export interface InternalFetchOptions {
   clientName?: string;
 }
 
-const INTERNAL_ALLOWED_PATHS = new Set(["/key", "/lyrics"]);
+const INTERNAL_ALLOWED_PATHS = new Set(["/key"]);
 const DEFAULT_INTERNAL_IP_CONCURRENCY = 2;
 
 export async function handleInternalFetch(
@@ -2871,7 +2871,7 @@ export async function handleInternalFetch(
   }
 
   const route = parseWrapperRoute(url, INTERNAL_OUTPUT_FLAGS, method, accessProfile);
-  if (!route.ok || (route.kind !== "key" && route.kind !== "prefetch-key" && route.kind !== "lyrics")) {
+  if (!route.ok || (route.kind !== "key" && route.kind !== "prefetch-key")) {
     const status = route.ok ? 404 : route.status;
     const msg = route.ok ? "Endpoint not available" : route.msg;
     const elapsedMs = Math.max(0, now() - startedAt);
