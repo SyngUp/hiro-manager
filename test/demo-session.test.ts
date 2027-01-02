@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { renderAdminHtml } from "../src/admin-ui.ts";
 import { RuntimeConfigStore, resolveEffectiveConfig } from "../src/do-store.ts";
 import { HiroManagerCoordinator } from "../src/manager-do.ts";
 import type { NativeEngineLike, NativeWrapperResponse } from "../src/native-engine.ts";
@@ -361,7 +362,12 @@ test("DPoP shadow state reaches WAE and both relay and edge logs without exposin
     const res = await h.send("/m3u8?adamId=1", { cookie, "x-demo-proof": value });
     assert.equal(res.status, 200);
   }
-  assert.deepEqual(h.points.map((point) => point.blobs?.[13]), ["missing", "invalid", "valid", "invalid"]);
+  assert.equal(h.points[0]?.blobs?.[0], "session");
+  assert.equal(h.points[0]?.blobs?.[2], "ok");
+  assert.deepEqual(
+    h.points.filter((point) => point.blobs?.[0] === "m3u8").map((point) => point.blobs?.[13]),
+    ["missing", "invalid", "valid", "invalid"],
+  );
   const log = await (await h.admin("logs")).json() as { items: { category: string; detail: { dpopState: string } }[] };
   assert.ok(log.items.some((r) => r.category === "relay" && r.detail.dpopState === "missing"));
   assert.ok(log.items.some((r) => r.category === "edge" && r.detail.dpopState === "valid"));
@@ -530,4 +536,92 @@ test("unverified Demo grace quota allows small miss/total trial, returns 401 ref
   const strict = await h.send("/m3u8?adamId=201", { "cf-connecting-ip": "203.0.113.77" });
   assert.equal(strict.status, 401);
   assert.equal(strict.headers.get("x-demo-auth"), "refresh");
+});
+
+test("POST /_session mint events and Edge 401 rejections are logged cleanly with throttling and zero secret leaks, while GET /_session stays quiet", async () => {
+  const h = setup({
+    DEMO_SESSION_REQUIRED: "true",
+    DEMO_DPOP_REQUIRED: "false",
+    DEMO_UNVERIFIED_IP_PER_DAY: "1",
+    DEMO_UNVERIFIED_IP_TOTAL_PER_DAY: "2",
+  });
+  const key = await signer();
+  const secretToken = "turnstile-raw-secret-token-should-never-appear-in-logs";
+
+  // 1. GET /_session probe stays unlogged to avoid log noise
+  assert.equal((await h.send("/_session")).status, 200);
+  const afterProbe = await (await h.admin("logs?category=edge")).json() as { items: Array<{ action: string }> };
+  assert.equal(afterProbe.items.length, 0);
+
+  // 2. POST /_session failure logs Turnstile error codes & throttles repeats without leaking raw token
+  h.setVerify(() => Response.json({ success: false, hostname: "demo.amdl.dev", "error-codes": ["timeout-or-duplicate"] }));
+  assert.equal((await h.send("/_session", { origin }, JSON.stringify({ turnstileToken: secretToken }))).status, 403);
+  assert.equal((await h.send("/_session", { origin }, JSON.stringify({ turnstileToken: secretToken }))).status, 403);
+  h.advance(61);
+  assert.equal((await h.send("/_session", { origin }, JSON.stringify({ turnstileToken: secretToken }))).status, 403);
+
+  // 3. POST /_session success (DPoP bound & unbound) logs immediately + writes WAE session point
+  h.setVerify(() => Response.json(success));
+  const boundRes = await h.send("/_session", { origin }, JSON.stringify({ turnstileToken: secretToken, dpopJwk: key.jwk }));
+  const boundCookie = cookieOf(boundRes);
+  const unboundRes = await h.send("/_session", { origin }, JSON.stringify({ turnstileToken: secretToken }));
+  const unboundCookie = cookieOf(unboundRes);
+
+  // 4. Unverified grace exhaustion at Edge writes throttled edge demo-auth 401 log
+  const graceIp = "203.0.113.55";
+  assert.equal((await h.send("/m3u8?adamId=301", { "cf-connecting-ip": graceIp })).status, 200); // miss 1
+  assert.equal((await h.send("/m3u8?adamId=302", { "cf-connecting-ip": graceIp })).status, 401); // DO miss exhausted -> marks Edge block
+  assert.equal((await h.send("/m3u8?adamId=303", { "cf-connecting-ip": graceIp })).status, 401); // Edge miss blocked (logged)
+  assert.equal((await h.send("/m3u8?adamId=304", { "cf-connecting-ip": graceIp })).status, 401); // Edge miss blocked (suppressed within 60s)
+
+  // 5. DPoP clock-skew 401 at Edge logs demo-auth reason without leaking raw proof or cookie
+  assert.equal((await h.admin("config", { demoDpopRequired: true })).status, 200);
+  const skewedProof = await key.sign(h.now() + 180, "skewed", "/wrapper/m3u8?adamId=305");
+  const skewRes = await h.send("/m3u8?adamId=305", { cookie: boundCookie, "x-demo-proof": skewedProof });
+  assert.equal(skewRes.status, 401);
+  assert.equal(skewRes.headers.get("x-demo-auth"), "dpop-clock-skew");
+
+  const logsPayload = await (await h.admin("logs?category=edge&limit=50")).json() as {
+    items: Array<{ action: string; status: number; level: string; summary: string; detail: Record<string, unknown> }>;
+  };
+  const rawJson = JSON.stringify(logsPayload);
+  assert.ok(!rawJson.includes(secretToken), "raw Turnstile token must never appear in logs");
+  assert.ok(!rawJson.includes(boundCookie), "raw session cookie must never appear in logs");
+  assert.ok(!rawJson.includes(unboundCookie), "raw unbound cookie must never appear in logs");
+  assert.ok(!rawJson.includes(skewedProof), "raw DPoP proof must never appear in logs");
+  assert.ok(!rawJson.includes(h.env.DEMO_SESSION_SECRET!), "session secret must never appear in logs");
+  assert.ok(!rawJson.includes(h.env.DEMO_TURNSTILE_SECRET!), "turnstile secret must never appear in logs");
+
+  const mintLogs = logsPayload.items.filter((item) => item.action === "demo-session");
+  assert.equal(mintLogs.filter((item) => item.status === 200 && item.detail.dpopBound === true).length, 1);
+  assert.equal(mintLogs.filter((item) => item.status === 200 && item.detail.dpopBound === false).length, 1);
+  const failedMints = mintLogs.filter((item) => item.status === 403 && item.detail.reason === "turnstile-failed");
+  assert.equal(failedMints.length, 2, "2nd failure within 60s should be throttled and reported on the 3rd");
+  assert.ok(failedMints.some((item) => item.detail.suppressedCount === 1 && Array.isArray(item.detail.turnstileErrorCodes)));
+
+  const authLogs = logsPayload.items.filter((item) => item.action === "demo-auth");
+  assert.equal(
+    authLogs.filter((item) => item.status === 401 && item.detail.reason === "demo-unverified-miss").length,
+    1,
+    "repeat Edge unverified-miss 401 within 60s should throttle to 1 log",
+  );
+  const skewLog = authLogs.find((item) => item.status === 401 && item.detail.reason === "dpop-clock-skew");
+  assert.ok(skewLog);
+  assert.equal(skewLog.detail.authKind, "demo-session");
+  assert.equal(skewLog.detail.dpopState, "invalid");
+  assert.equal(skewLog.detail.clockSkew, true);
+
+  // Verify WAE recorded session mint points and Edge 401 limitKind reasons
+  const sessionPoints = h.points.filter((p) => p.blobs?.[0] === "session");
+  assert.equal(sessionPoints.filter((p) => p.blobs?.[2] === "ok").length, 2);
+  assert.equal(sessionPoints.filter((p) => p.blobs?.[2] === "auth-reject" && p.blobs?.[8] === "turnstile-failed").length, 3);
+  assert.ok(h.points.some((p) => p.blobs?.[2] === "auth-reject" && p.blobs?.[8] === "dpop-clock-skew"));
+
+  // Verify Admin UI embeds valid JS with 401 filter option and verification badge helpers
+  const html = renderAdminHtml({ adminEnabled: true, authenticated: true, origin });
+  assert.match(html, /<option value="401">401 Auth<\/option>/);
+  assert.match(html, /function formatLogAuthBadge\(rec\)/);
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch?.[1]);
+  assert.doesNotThrow(() => new Function(scriptMatch[1]));
 });

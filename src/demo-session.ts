@@ -36,6 +36,36 @@ interface Session {
   jwk?: Coordinates;
 }
 
+export type DemoSessionMintReason =
+  | "ok"
+  | "origin-reject"
+  | "not-configured"
+  | "mint-rate-limit"
+  | "missing-token"
+  | "invalid-jwk"
+  | "siteverify-unavailable"
+  | "turnstile-failed";
+
+export interface DemoSessionMintResult {
+  response: Response;
+  ok: boolean;
+  reason: DemoSessionMintReason;
+  dpopBound: boolean;
+  retryAfterSec?: number;
+  siteverifyStatus?: number;
+  turnstileErrorCodes?: string[];
+  turnstileAction?: string;
+  turnstileHostname?: string;
+}
+
+export type DemoAuthDenyReason =
+  | "not-configured"
+  | "session-missing"
+  | "session-invalid"
+  | "dpop-missing"
+  | "dpop-invalid"
+  | "dpop-clock-skew";
+
 export interface DemoAccess {
   ok: true;
   dpopState: DpopState;
@@ -43,7 +73,14 @@ export interface DemoAccess {
   renew?: () => Promise<string>;
 }
 
-type Denied = { ok: false; response: Response; dpopState?: DpopState; hasValidSession?: boolean; clockSkew?: boolean };
+type Denied = {
+  ok: false;
+  response: Response;
+  reason: DemoAuthDenyReason;
+  dpopState?: DpopState;
+  hasValidSession?: boolean;
+  clockSkew?: boolean;
+};
 
 export function demoRefreshRequiredResponse(origin: string, msg = "Refresh the Demo session"): Response {
   return jsonResponse(401, {
@@ -159,33 +196,64 @@ async function readMintBody(request: Request): Promise<{ turnstileToken?: unknow
   }
 }
 
-export async function mintDemoSession(ctx: DemoContext, fetchImpl: typeof globalThis.fetch): Promise<Response> {
+function sanitizeTurnstileCodes(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && /^[a-z0-9_-]{1,48}$/i.test(item)) {
+      out.push(item);
+      if (out.length >= 4) break;
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export async function mintDemoSession(
+  ctx: DemoContext,
+  fetchImpl: typeof globalThis.fetch,
+): Promise<DemoSessionMintResult> {
   const { request, env, policy, nowSec } = ctx;
+  const fail = (
+    reason: DemoSessionMintReason,
+    response: Response,
+    extra: Partial<Omit<DemoSessionMintResult, "response" | "ok" | "reason" | "dpopBound">> = {},
+  ): DemoSessionMintResult => ({
+    response,
+    ok: false,
+    reason,
+    dpopBound: false,
+    ...extra,
+  });
+
   const origin = request.headers.get("origin")?.trim() || "";
   const allowed = parseAllowedOrigins(env.ALLOWED_ORIGINS);
   if (request.headers.get("sec-fetch-site")?.trim().toLowerCase() !== "same-origin" || !allowed.has(origin)) {
-    return jsonResponse(403, { code: 403, msg: "Allowed same-origin browser request required" });
+    return fail("origin-reject", jsonResponse(403, { code: 403, msg: "Allowed same-origin browser request required" }));
   }
   const secret = env.DEMO_SESSION_SECRET?.trim();
   const turnstileSecret = env.DEMO_TURNSTILE_SECRET?.trim();
   if (!secret || !turnstileSecret) {
-    return jsonResponse(503, { code: 503, msg: "Demo sessions are not configured" }, origin);
+    return fail("not-configured", jsonResponse(503, { code: 503, msg: "Demo sessions are not configured" }, origin));
   }
   const retryAfter = mintRetryAfter(ctx);
   if (retryAfter) {
-    return jsonResponse(429, { code: 429, msg: "Too many session requests" }, origin, { "retry-after": String(retryAfter) });
+    return fail(
+      "mint-rate-limit",
+      jsonResponse(429, { code: 429, msg: "Too many session requests" }, origin, { "retry-after": String(retryAfter) }),
+      { retryAfterSec: retryAfter },
+    );
   }
   const body = await readMintBody(request);
   const token = body?.turnstileToken;
   if (typeof token !== "string" || !token.trim() || token.length > 2048) {
-    return jsonResponse(400, { code: 400, msg: "Expected a Turnstile token" }, origin);
+    return fail("missing-token", jsonResponse(400, { code: 400, msg: "Expected a Turnstile token" }, origin));
   }
   const binding = body?.dpopJwk == null ? undefined : await bindPublicKey(body.dpopJwk);
   if (binding === null) {
-    return jsonResponse(400, { code: 400, msg: "Expected a public EC P-256 JWK" }, origin);
+    return fail("invalid-jwk", jsonResponse(400, { code: 400, msg: "Expected a public EC P-256 JWK" }, origin));
   }
 
-  let result: { success?: boolean; hostname?: string; action?: string };
+  let result: { success?: boolean; hostname?: string; action?: string; "error-codes"?: unknown };
   let status: number | undefined;
   try {
     const response = await fetchImpl(SITEVERIFY, {
@@ -201,11 +269,26 @@ export async function mintDemoSession(ctx: DemoContext, fetchImpl: typeof global
     result = await response.json();
   } catch (error) {
     console.warn("Demo Siteverify unavailable", { status, error: error instanceof Error ? error.name : "unknown" });
-    return jsonResponse(503, { code: 503, msg: "Turnstile verification unavailable" }, origin);
+    return fail(
+      "siteverify-unavailable",
+      jsonResponse(503, { code: 503, msg: "Turnstile verification unavailable" }, origin),
+      status !== undefined ? { siteverifyStatus: status } : {},
+    );
   }
+  const turnstileAction = typeof result?.action === "string" ? result.action.trim().slice(0, 64) : "";
+  const turnstileHostname = typeof result?.hostname === "string" ? result.hostname.trim().slice(0, 128) : "";
+  const turnstileErrorCodes = sanitizeTurnstileCodes(result?.["error-codes"]);
   if (result?.success !== true || ![...allowed].some((o) => new URL(o).hostname === result.hostname) ||
       (result.action && result.action !== "demo-wrapper")) {
-    return jsonResponse(403, { code: 403, msg: "Turnstile verification failed" }, origin);
+    return fail(
+      "turnstile-failed",
+      jsonResponse(403, { code: 403, msg: "Turnstile verification failed" }, origin),
+      {
+        ...(turnstileErrorCodes ? { turnstileErrorCodes } : {}),
+        ...(turnstileAction ? { turnstileAction } : {}),
+        ...(turnstileHostname ? { turnstileHostname } : {}),
+      },
+    );
   }
 
   const max = nowSec + seconds(env.DEMO_SESSION_MAX_AGE_SECONDS, 21600);
@@ -215,14 +298,22 @@ export async function mintDemoSession(ctx: DemoContext, fetchImpl: typeof global
     iat: nowSec, exp, max, ep: policy.demoSessionEpoch, ...binding,
   };
   const cookie = await issueCookie(ctx, await hmacKey(secret), session);
-  return jsonResponse(200, {
+  const dpopBound = Boolean(binding);
+  return {
     ok: true,
-    expiresAt: exp * 1000,
-    maxExpiresAt: max * 1000,
-    refreshAfterMs: Math.floor((exp - nowSec) * 2000 / 3),
-    dpopBound: Boolean(binding),
-    dpopRequired: policy.demoDpopRequired,
-  }, origin, { "set-cookie": cookie });
+    reason: "ok",
+    dpopBound,
+    ...(turnstileAction ? { turnstileAction } : {}),
+    ...(turnstileHostname ? { turnstileHostname } : {}),
+    response: jsonResponse(200, {
+      ok: true,
+      expiresAt: exp * 1000,
+      maxExpiresAt: max * 1000,
+      refreshAfterMs: Math.floor((exp - nowSec) * 2000 / 3),
+      dpopBound,
+      dpopRequired: policy.demoDpopRequired,
+    }, origin, { "set-cookie": cookie }),
+  };
 }
 
 const replayCache = new Map<string, number>();
@@ -322,10 +413,14 @@ export async function inspectDemoSession(ctx: DemoContext): Promise<Response> {
 
 export async function authorizeDemo(ctx: DemoContext, origin: string): Promise<DemoAccess | Denied> {
   const { nowSec, env, policy } = ctx;
-  const deny = (opts?: { dpopState?: DpopState; skew?: boolean; hasValidSession?: boolean }): Denied => {
+  const deny = (
+    reason: DemoAuthDenyReason,
+    opts?: { dpopState?: DpopState; skew?: boolean; hasValidSession?: boolean },
+  ): Denied => {
     const skew = Boolean(opts?.skew);
     return {
       ok: false,
+      reason,
       dpopState: opts?.dpopState,
       hasValidSession: opts?.hasValidSession,
       clockSkew: skew,
@@ -340,15 +435,18 @@ export async function authorizeDemo(ctx: DemoContext, origin: string): Promise<D
     };
   };
   const secret = env.DEMO_SESSION_SECRET?.trim();
+  if (!secret) return deny("not-configured");
   const raw = parseCookies(ctx.request.headers.get("cookie") || "").get(COOKIE_NAME);
-  if (!secret || !raw || raw.length > 4096) return deny();
+  if (!raw || raw.length > 4096) return deny("session-missing");
   const key = await hmacKey(secret);
   const session = await readSession(raw, ctx, key, origin);
-  if (!session) return deny();
+  if (!session) return deny("session-invalid");
   const proof = await checkProof(ctx, session);
   const dpopState = proof === "clock-skew" ? "invalid" : proof;
   if (policy.demoDpopRequired && proof !== "valid") {
-    return deny({ dpopState, skew: proof === "clock-skew", hasValidSession: true });
+    const reason: DemoAuthDenyReason =
+      proof === "clock-skew" ? "dpop-clock-skew" : proof === "missing" ? "dpop-missing" : "dpop-invalid";
+    return deny(reason, { dpopState, skew: proof === "clock-skew", hasValidSession: true });
   }
 
   const ttl = seconds(env.DEMO_SESSION_TTL_SECONDS, 3600);

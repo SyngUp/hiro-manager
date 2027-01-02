@@ -1458,6 +1458,28 @@ export function renderAdminHtml({
   .log-cache-txt.edge { color: var(--emerald); }
   .log-cache-txt.do { color: var(--primary); }
   .log-cache-txt.failover { color: var(--warn); }
+  .log-auth-tag {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--surface-high);
+    color: var(--fg-secondary);
+  }
+  .log-auth-tag.ok {
+    background: var(--emerald-soft);
+    color: var(--emerald);
+  }
+  .log-auth-tag.warn {
+    background: color-mix(in srgb, var(--warn) 14%, transparent);
+    color: var(--warn);
+  }
+  .log-auth-tag.err {
+    background: color-mix(in srgb, var(--err) 14%, transparent);
+    color: var(--err);
+  }
 
   .log-dur {
     font-family: var(--mono);
@@ -2266,6 +2288,7 @@ export function renderAdminHtml({
               <option value="" data-i18n="logsStatusAll">All statuses</option>
               <option value="2xx">2xx OK</option>
               <option value="4xx">4xx Client</option>
+              <option value="401">401 Auth</option>
               <option value="403">403 Origin</option>
               <option value="404">404 Not Found</option>
               <option value="429">429 Rate Limit</option>
@@ -2967,6 +2990,11 @@ const I18N = {
     logsMetaPath: "Request",
     logsMetaActor: "Admin Actor",
     logsMetaSource: "Source & Identity",
+    logsCallerDemoVerified: "Verified",
+    logsCallerDemoGrace: "Unverified",
+    logsCallerDemoTurnstile: "Turnstile",
+    logsCallerDemoDpopBad: "DPoP invalid",
+    logsCallerDemoNoDpop: "No DPoP",
     ovProfileMixK: "Demo / Public API",
     ovTgUsersK: "TG Users",
     ovTgUsersVal: "{total} · {sponsors} sponsor",
@@ -3387,6 +3415,11 @@ const I18N = {
     logsMetaPath: "请求路径",
     logsMetaActor: "操作者",
     logsMetaSource: "来源与身份",
+    logsCallerDemoVerified: "已验证",
+    logsCallerDemoGrace: "未验宽限",
+    logsCallerDemoTurnstile: "人机验证",
+    logsCallerDemoDpopBad: "DPoP 异常",
+    logsCallerDemoNoDpop: "无 DPoP",
     ovProfileMixK: "Demo / 独立 API",
     ovTgUsersK: "TG 用户",
     ovTgUsersVal: "{total} 人 · {sponsors} 贡献",
@@ -5316,9 +5349,56 @@ function formatLogCallerShort(rec) {
     return d.host ? "Public (" + d.host + ")" : "Public API";
   }
   if (d.accessProfile === "demo") {
+    if (rec.action === "demo-session") {
+      return "Demo · " + t("logsCallerDemoTurnstile") + (d.dpopBound === true ? " · DPoP" : "");
+    }
+    if (d.authKind === "demo-session") {
+      const dpopNote = d.dpopState === "valid"
+        ? " · DPoP"
+        : d.dpopState === "invalid"
+          ? " · " + t("logsCallerDemoDpopBad")
+          : d.dpopState === "missing"
+            ? " · " + t("logsCallerDemoNoDpop")
+            : "";
+      return "Demo · " + t("logsCallerDemoVerified") + dpopNote;
+    }
+    if (d.authKind === "demo-unverified") {
+      return "Demo · " + t("logsCallerDemoGrace");
+    }
     return "Demo";
   }
   return "";
+}
+
+function formatLogAuthBadge(rec) {
+  const d = rec.detail || {};
+  if (rec.action === "demo-session") {
+    if (rec.status === 200) {
+      return { text: d.dpopBound === true ? "MINT·DPoP" : "MINT", cls: "ok" };
+    }
+    if (rec.status === 429) return { text: "MINT 429", cls: "warn" };
+    if (rec.status >= 500) return { text: "MINT ERR", cls: "err" };
+    return { text: "MINT FAIL", cls: "warn" };
+  }
+  if (rec.action === "demo-auth") {
+    if (d.reason === "dpop-clock-skew") return { text: "DPoP SKEW", cls: "warn" };
+    if (d.reason === "dpop-invalid" || d.reason === "dpop-missing") return { text: "DPoP DENY", cls: "warn" };
+    if (d.reason === "demo-unverified-miss" || d.reason === "demo-unverified-total") {
+      return { text: "GRACE 401", cls: "warn" };
+    }
+    return { text: "AUTH 401", cls: "warn" };
+  }
+  if (d.accessProfile === "demo") {
+    if (d.authKind === "demo-session") {
+      if (d.dpopState === "valid") return { text: "VERIFIED·DPoP", cls: "ok" };
+      if (d.dpopState === "invalid") return { text: "VERIFIED·DPoP!", cls: "warn" };
+      return { text: "VERIFIED", cls: "ok" };
+    }
+    if (d.authKind === "demo-unverified") {
+      return { text: rec.status === 401 ? "GRACE 401" : "UNVERIFIED", cls: "warn" };
+    }
+  }
+  return null;
 }
 
 function formatLogCallerDetail(rec) {
@@ -5370,6 +5450,11 @@ function renderLogDetailHtml(rec) {
   const traceParts = [
     rec.cacheState || "",
     d.dpopState ? "DPoP=" + d.dpopState : "",
+    typeof d.dpopBound === "boolean" ? "dpopBound=" + (d.dpopBound ? "yes" : "no") : "",
+    d.reason && (rec.action === "demo-session" || rec.action === "demo-auth") ? "reason=" + d.reason : "",
+    Array.isArray(d.turnstileErrorCodes) && d.turnstileErrorCodes.length
+      ? "turnstile=" + d.turnstileErrorCodes.join(",")
+      : "",
     d.keyFormat ? "fmt=" + d.keyFormat : "",
     d.routingStrategy ? "strat=" + d.routingStrategy : "",
     d.cacheEpoch ? "epoch=#" + d.cacheEpoch : "",
@@ -5489,6 +5574,7 @@ function renderLogsList() {
     const tagText = isFailover
       ? "FAILOVER×" + (rec.detail?.attemptsCount || 2)
       : (rec.cacheState || (rec.region ? rec.region.toUpperCase() : ""));
+    const authBadge = formatLogAuthBadge(rec);
     const durText = rec.durationMs !== null && rec.durationMs !== undefined ? rec.durationMs + " ms" : "—";
     const callerShort = formatLogCallerShort(rec);
     const pathOrIp = rec.path && rec.path !== rec.summary ? rec.path : (rec.clientIp && rec.clientIp !== "unknown" ? rec.clientIp : "");
@@ -5508,7 +5594,10 @@ function renderLogsList() {
             '<span class="log-summary-main">' + escapeHtml(rec.summary || rec.path || rec.action) + "</span>" +
             (subText ? '<span class="log-summary-sub">' + escapeHtml(subText) + "</span>" : "") +
           "</span>" +
-          '<span class="log-tags">' + (tagText ? '<span class="' + cacheCls + '">' + escapeHtml(tagText) + "</span>" : "") + "</span>" +
+          '<span class="log-tags">' +
+            (authBadge ? '<span class="log-auth-tag ' + authBadge.cls + '">' + escapeHtml(authBadge.text) + "</span>" : "") +
+            (tagText ? '<span class="' + cacheCls + '">' + escapeHtml(tagText) + "</span>" : "") +
+          "</span>" +
           '<span class="log-dur">' + escapeHtml(durText) + "</span>" +
           '<span class="log-chev" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>' +
         "</button>" +

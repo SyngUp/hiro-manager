@@ -1612,7 +1612,88 @@ export async function handleFetch(
     }
     if (!edgeMeta && env.HIRO_MANAGER) return jsonResponse(503, { code: 503, msg: "Demo policy unavailable" });
     if (method === "GET") return inspectDemoSession(demoContext());
-    return mintDemoSession(demoContext(), deps.fetchImpl ?? globalThis.fetch);
+    const mint = await mintDemoSession(demoContext(), deps.fetchImpl ?? globalThis.fetch);
+    const elapsedMs = Math.max(0, now() - startedAt);
+    const status = mint.response.status;
+    writeHiroAnalytics(env, meta, {
+      routeKind: "session",
+      cacheState: "NONE",
+      outcome: mint.ok
+        ? "ok"
+        : status === 429
+          ? "rate-limited"
+          : status >= 500
+            ? "server-error"
+            : "auth-reject",
+      limitKind: mint.ok ? "" : mint.reason,
+      accessProfile: "demo",
+      authTier: "demo-session",
+      status,
+      latencyMs: elapsedMs,
+    });
+    if (mint.ok) {
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "edge",
+          level: "info",
+          action: "demo-session",
+          method,
+          path: meta.requestPath,
+          status,
+          cacheState: "NONE",
+          clientIp: meta.clientIp,
+          durationMs: elapsedMs,
+          summary: `200 Demo session minted (${mint.dpopBound ? "DPoP bound" : "unbound"})`,
+          detail: {
+            routeKind: "session",
+            accessProfile: "demo",
+            authKind: "demo-session",
+            reason: mint.reason,
+            dpopBound: mint.dpopBound,
+            ...(mint.turnstileAction ? { turnstileAction: mint.turnstileAction } : {}),
+            ...(mint.turnstileHostname ? { turnstileHostname: mint.turnstileHostname } : {}),
+            ...meta,
+          },
+        },
+        ctx,
+        true,
+      );
+    } else {
+      recordThrottledEdgeRateLimitLog(
+        env,
+        `ip:${meta.clientKey}|demo-session|${mint.reason}`,
+        (suppressed) => ({
+          category: "edge",
+          level: status >= 500 ? "error" : "warn",
+          action: "demo-session",
+          method,
+          path: meta.requestPath,
+          status,
+          cacheState: "NONE",
+          clientIp: meta.clientIp,
+          durationMs: elapsedMs,
+          summary: `${status} Demo session mint failed (${mint.reason})${mint.turnstileErrorCodes?.length ? ` [${mint.turnstileErrorCodes.join(",")}]` : ""}${suppressed > 0 ? ` (+${suppressed} suppressed)` : ""}`,
+          detail: {
+            routeKind: "session",
+            accessProfile: "demo",
+            authKind: "demo-session",
+            reason: mint.reason,
+            dpopBound: false,
+            ...(mint.retryAfterSec ? { retryAfterSec: mint.retryAfterSec } : {}),
+            ...(mint.siteverifyStatus ? { siteverifyStatus: mint.siteverifyStatus } : {}),
+            ...(mint.turnstileErrorCodes?.length ? { turnstileErrorCodes: mint.turnstileErrorCodes } : {}),
+            ...(mint.turnstileAction ? { turnstileAction: mint.turnstileAction } : {}),
+            ...(mint.turnstileHostname ? { turnstileHostname: mint.turnstileHostname } : {}),
+            ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
+            ...meta,
+          },
+        }),
+        ctx,
+        startedAt,
+      );
+    }
+    return mint.response;
   }
 
   if (pathname === "/connect/redeem") {
@@ -1958,10 +2039,47 @@ export async function handleFetch(
           demoUnverified = true;
           demoUnverifiedTotalLimit = demo.policy.demoUnverifiedIpTotalPerDay;
         } else {
+          const elapsedMs = Math.max(0, now() - startedAt);
+          const routeKind = pathname.slice(1) || "unknown";
           writeHiroAnalytics(env, meta, {
-            routeKind: pathname.slice(1), cacheState: "NONE", outcome: "auth-reject",
-            accessProfile, authTier: "demo-session", status: 401, latencyMs: now() - startedAt,
+            routeKind,
+            cacheState: "NONE",
+            outcome: "auth-reject",
+            limitKind: auth.reason,
+            accessProfile,
+            authTier: auth.hasValidSession ? "demo-session" : "demo-unverified",
+            status: 401,
+            latencyMs: elapsedMs,
           });
+          recordThrottledEdgeRateLimitLog(
+            env,
+            `ip:${meta.clientKey}|demo-auth|${auth.reason}`,
+            (suppressed) => ({
+              category: "edge",
+              level: "warn",
+              action: "demo-auth",
+              method,
+              path: meta.requestPath,
+              status: 401,
+              cacheState: "NONE",
+              clientIp: meta.clientIp,
+              durationMs: elapsedMs,
+              summary: `401 Demo auth rejected (${auth.reason})${suppressed > 0 ? ` (+${suppressed} suppressed)` : ""}`,
+              detail: {
+                routeKind,
+                reason: auth.reason,
+                limitKind: auth.reason,
+                edgeBlocked: true,
+                accessProfile,
+                authKind: auth.hasValidSession ? "demo-session" : "demo-unverified",
+                ...(auth.clockSkew ? { clockSkew: true } : {}),
+                ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
+                ...meta,
+              },
+            }),
+            ctx,
+            startedAt,
+          );
           return auth.response;
         }
       }
@@ -2153,6 +2271,7 @@ export async function handleFetch(
       (demoUnverifiedTotalLimit > 0 &&
         getLocalUnverifiedTotalCount(env, todayUtc, quotaSubject) >= demoUnverifiedTotalLimit);
     if (unverifiedTotalBlocked) {
+      const elapsedMs = Math.max(0, now() - startedAt);
       writeHiroAnalytics(env, meta, {
         routeKind: route.kind,
         cacheState: "NONE",
@@ -2161,8 +2280,36 @@ export async function handleFetch(
         accessProfile,
         authTier: "demo-unverified",
         status: 401,
-        latencyMs: Math.max(0, now() - startedAt),
+        latencyMs: elapsedMs,
       });
+      recordThrottledEdgeRateLimitLog(
+        env,
+        `${quotaSubject}|demo-unverified-total`,
+        (suppressed) => ({
+          category: "edge",
+          level: "warn",
+          action: "demo-auth",
+          method,
+          path: meta.requestPath,
+          status: 401,
+          cacheState: "NONE",
+          clientIp: meta.clientIp,
+          durationMs: elapsedMs,
+          summary: `401 Demo unverified total grace exhausted at edge (${quotaSubject})${suppressed > 0 ? ` (+${suppressed} suppressed)` : ""}`,
+          detail: {
+            routeKind: route.kind,
+            reason: "demo-unverified-total",
+            limitKind: "demo-unverified-total",
+            edgeBlocked: true,
+            ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
+            accessProfile,
+            authKind,
+            ...meta,
+          },
+        }),
+        ctx,
+        startedAt,
+      );
       return demoRefreshRequiredResponse(
         accessOrigin,
         "Demo unverified grace quota reached; complete Turnstile verification to continue",
@@ -2351,6 +2498,7 @@ export async function handleFetch(
           edgeMeta.unverifiedDailyMissBlocked.subjects.includes(quotaSubject),
       );
     if (unverifiedMissBlocked) {
+      const elapsedMs = Math.max(0, now() - startedAt);
       writeHiroAnalytics(env, meta, {
         routeKind: route.kind,
         cacheState: "NONE",
@@ -2359,8 +2507,36 @@ export async function handleFetch(
         accessProfile,
         authTier: "demo-unverified",
         status: 401,
-        latencyMs: Math.max(0, now() - startedAt),
+        latencyMs: elapsedMs,
       });
+      recordThrottledEdgeRateLimitLog(
+        env,
+        `${quotaSubject}|demo-unverified-miss`,
+        (suppressed) => ({
+          category: "edge",
+          level: "warn",
+          action: "demo-auth",
+          method,
+          path: meta.requestPath,
+          status: 401,
+          cacheState: "NONE",
+          clientIp: meta.clientIp,
+          durationMs: elapsedMs,
+          summary: `401 Demo unverified miss grace exhausted at edge (${quotaSubject})${suppressed > 0 ? ` (+${suppressed} suppressed)` : ""}`,
+          detail: {
+            routeKind: route.kind,
+            reason: "demo-unverified-miss",
+            limitKind: "demo-unverified-miss",
+            edgeBlocked: true,
+            ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
+            accessProfile,
+            authKind,
+            ...meta,
+          },
+        }),
+        ctx,
+        startedAt,
+      );
       return demoRefreshRequiredResponse(
         accessOrigin,
         "Demo unverified grace quota reached; complete Turnstile verification to continue",
