@@ -28,6 +28,7 @@ import {
   corsHeaders,
   DEFAULT_PUBLIC_OUTPUT_FLAGS,
   extractApiKeyFromRequest,
+  INTERNAL_OUTPUT_FLAGS,
   jsonResponse,
   MAX_LICENSE_BODY_BYTES,
   normalizeClientKey,
@@ -169,8 +170,13 @@ interface EdgeRequestMeta {
   requestPath: string;
 }
 
-function extractRequestMeta(request: Request, url: URL): EdgeRequestMeta {
+function extractRequestMeta(
+  request: Request,
+  url: URL,
+  opts?: { trustInternalIpHeader?: boolean },
+): EdgeRequestMeta {
   const rawIp = (
+    (opts?.trustInternalIpHeader ? request.headers.get("x-hiro-client-ip") : null) ||
     request.headers.get("cf-connecting-ip") ||
     request.headers.get("x-forwarded-for")?.split(",")[0] ||
     ""
@@ -349,7 +355,12 @@ function recordEdgeHitInIsolate(
   const kind = dims?.kind === "rate-limited" ? "rate-limited" : "edge-hit";
   const region = String(dims?.region || "").trim().toLowerCase();
   const keyFormat = String(dims?.keyFormat || "").trim().toLowerCase();
-  const accessProfile: AccessProfile = dims?.accessProfile === "public" ? "public" : "demo";
+  const accessProfile: AccessProfile =
+    dims?.accessProfile === "public"
+      ? "public"
+      : dims?.accessProfile === "internal"
+        ? "internal"
+        : "demo";
   const key = `${kind}|${routeKind}|${accessProfile}|${region}|${keyFormat}`;
   let entry = buf.counts.get(key);
   if (!entry) {
@@ -2767,6 +2778,324 @@ export async function handleFetch(
     cacheState,
     extraHeaders,
     corsOpts,
+  });
+}
+
+export interface InternalFetchOptions {
+  clientName?: string;
+}
+
+const INTERNAL_ALLOWED_PATHS = new Set(["/key", "/lyrics"]);
+const DEFAULT_INTERNAL_IP_CONCURRENCY = 2;
+
+export async function handleInternalFetch(
+  request: Request,
+  env: WorkerEnv,
+  ctx?: ExecutionContextLike | null,
+  opts: InternalFetchOptions = {},
+  deps: HandleFetchDeps = {},
+): Promise<Response> {
+  const now = deps.now ?? Date.now;
+  const startedAt = now();
+  const clientName = String(opts.clientName || "internal").trim().slice(0, 64) || "internal";
+  const url = new URL(request.url);
+  const pathname = url.pathname.replace(/\/+$/, "") || "/";
+  const method = (request.method || "GET").toUpperCase();
+  const meta = extractRequestMeta(request, url, { trustInternalIpHeader: true });
+  const accessProfile: AccessProfile = "internal";
+  const authKind = "service-binding";
+  const telemetrySubject = `internal:${clientName}:${meta.clientKey}`;
+
+  if (method !== "GET" && method !== "HEAD") {
+    const elapsedMs = Math.max(0, now() - startedAt);
+    writeHiroAnalytics(env, meta, {
+      routeKind: "reject",
+      cacheState: "NONE",
+      outcome: "method-reject",
+      accessProfile,
+      authTier: authKind,
+      userLabel: clientName,
+      status: 405,
+      latencyMs: elapsedMs,
+    });
+    recordEdgeLogInIsolate(
+      env,
+      {
+        category: "edge",
+        level: "warn",
+        action: "method-reject",
+        method,
+        path: meta.requestPath,
+        status: 405,
+        clientIp: meta.clientIp,
+        durationMs: elapsedMs,
+        summary: `405 Method ${method} not allowed (${clientName})`,
+        detail: { reason: "Method not allowed", accessProfile, authKind, userLabel: clientName, ...meta },
+      },
+      ctx,
+      true,
+    );
+    return jsonResponse(405, { code: 405, msg: "Method not allowed" });
+  }
+
+  if (!INTERNAL_ALLOWED_PATHS.has(pathname)) {
+    const elapsedMs = Math.max(0, now() - startedAt);
+    writeHiroAnalytics(env, meta, {
+      routeKind: "reject",
+      cacheState: "NONE",
+      outcome: "route-reject",
+      accessProfile,
+      authTier: authKind,
+      userLabel: clientName,
+      status: 404,
+      latencyMs: elapsedMs,
+    });
+    recordEdgeLogInIsolate(
+      env,
+      {
+        category: "edge",
+        level: "warn",
+        action: "route-reject",
+        method,
+        path: meta.requestPath,
+        status: 404,
+        clientIp: meta.clientIp,
+        durationMs: elapsedMs,
+        summary: `404 Internal endpoint not available (${clientName}: ${pathname})`,
+        detail: { reason: "Endpoint not available", accessProfile, authKind, userLabel: clientName, ...meta },
+      },
+      ctx,
+      true,
+    );
+    return jsonResponse(404, { code: 404, msg: "Endpoint not available" });
+  }
+
+  const route = parseWrapperRoute(url, INTERNAL_OUTPUT_FLAGS, method, accessProfile);
+  if (!route.ok || (route.kind !== "key" && route.kind !== "prefetch-key" && route.kind !== "lyrics")) {
+    const status = route.ok ? 404 : route.status;
+    const msg = route.ok ? "Endpoint not available" : route.msg;
+    const elapsedMs = Math.max(0, now() - startedAt);
+    writeHiroAnalytics(env, meta, {
+      routeKind: "reject",
+      cacheState: "NONE",
+      outcome: "route-reject",
+      accessProfile,
+      authTier: authKind,
+      userLabel: clientName,
+      status,
+      latencyMs: elapsedMs,
+    });
+    recordEdgeLogInIsolate(
+      env,
+      {
+        category: "edge",
+        level: "warn",
+        action: "route-reject",
+        method,
+        path: meta.requestPath,
+        status,
+        clientIp: meta.clientIp,
+        durationMs: elapsedMs,
+        summary: `${status} ${msg} (${clientName})`,
+        detail: { reason: msg, accessProfile, authKind, userLabel: clientName, ...meta },
+      },
+      ctx,
+      true,
+    );
+    return jsonResponse(status, { code: status, msg });
+  }
+
+  const edgeMeta = await loadEdgeMeta(env, startedAt);
+  const globalCaches = (globalThis as { caches?: { default?: CacheLike } }).caches;
+  const cache: CacheLike | null = deps.cache !== undefined ? deps.cache : (globalCaches?.default ?? null);
+  const noCache = Boolean(route.noCache) || !route.cacheKey;
+  const l1Key = noCache ? "" : scopedL1CacheKey(route.cacheKey, edgeMeta, route);
+  const cacheRequest = l1Key ? new Request(l1Key, { method: "GET" }) : null;
+
+  if (cache && cacheRequest) {
+    const cached = await cache.match(cacheRequest);
+    if (cached) {
+      const keyFmt = cached.headers.get("x-relay-key-format");
+      recordEdgeHitInIsolate(env, route.kind, ctx, {
+        kind: "edge-hit",
+        region: route.region,
+        keyFormat: keyFmt || route.targetKeyFormat || "",
+        accessProfile,
+        clientKey: telemetrySubject,
+      });
+      const bodyText = method === "HEAD" ? null : await cached.text();
+      const extraHeaders: Record<string, string> = {};
+      if (keyFmt) extraHeaders["x-relay-key-format"] = keyFmt;
+      const sourceHdr = cached.headers.get("x-relay-source");
+      if (sourceHdr) extraHeaders["x-relay-source"] = sourceHdr;
+      const elapsedMs = Math.max(0, now() - startedAt);
+      const adamId = (url.searchParams.get("adamId") || "").trim();
+      const sourceIdOnly = sourceHdr ? sourceHdr.replace(/^(?:native|relay):/, "") : "";
+      writeHiroAnalytics(env, meta, {
+        routeKind: route.kind,
+        cacheState: "EDGE-HIT",
+        outcome: cached.status === 200 ? "ok" : cached.status >= 500 ? "server-error" : "client-error",
+        sourceId: sourceIdOnly,
+        region: route.region,
+        keyFormat: keyFmt || route.targetKeyFormat || "",
+        accessProfile,
+        authTier: authKind,
+        userLabel: clientName,
+        status: cached.status,
+        latencyMs: elapsedMs,
+        responseBytes: bodyText ? bodyText.length : 0,
+      });
+      recordEdgeLogInIsolate(
+        env,
+        {
+          category: "edge",
+          level: cached.status >= 500 ? "error" : cached.status >= 400 ? "warn" : "info",
+          action: route.kind,
+          method,
+          path: route.upstreamPath,
+          status: cached.status,
+          cacheState: "EDGE-HIT",
+          sourceId: sourceIdOnly,
+          region: route.region,
+          clientIp: meta.clientIp,
+          durationMs: elapsedMs,
+          summary: [
+            "EDGE-HIT",
+            clientName,
+            route.kind,
+            adamId ? `adamId=${adamId}` : "",
+            keyFmt || route.targetKeyFormat || "",
+            sourceHdr || "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+          detail: {
+            routeKind: route.kind,
+            accessProfile,
+            authKind,
+            userLabel: clientName,
+            internalClient: clientName,
+            adamId: adamId || undefined,
+            region: route.region || undefined,
+            instance: route.instance || undefined,
+            keyFormat: keyFmt || route.targetKeyFormat || undefined,
+            cachedSource: sourceHdr || undefined,
+            cacheEpoch: edgeMeta?.cacheEpoch,
+            responseBytes: bodyText ? bodyText.length : 0,
+            ...meta,
+          },
+        },
+        ctx,
+      );
+      return buildClientResponse({
+        status: cached.status,
+        contentType: cached.headers.get("content-type"),
+        bodyText,
+        origin: "",
+        browserTTL: route.browserTTL,
+        cacheState: "EDGE-HIT",
+        extraHeaders,
+      });
+    }
+  }
+
+  if (!env.HIRO_MANAGER) {
+    return jsonResponse(503, { code: 503, msg: "HiroManager DO binding missing" });
+  }
+
+  const internalIpConcurrency = parseEnvPositiveInt(env.INTERNAL_IP_CONCURRENCY, DEFAULT_INTERNAL_IP_CONCURRENCY);
+  const stub = getDoStub(env);
+  const doResponse = await stub.fetch("https://hiro-manager.internal/relay", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      upstreamPath: route.upstreamPath,
+      routeKind: route.kind,
+      flightKey: route.cacheKey,
+      targetKeyFormat: route.targetKeyFormat || "",
+      region: route.region || "",
+      instance: route.instance || "",
+      clientKey: meta.clientKey,
+      accessProfile,
+      internalClient: clientName,
+      internalIpConcurrency,
+      quotaExempt: route.quotaExempt,
+      requestMeta: meta,
+    }),
+  });
+
+  const bodyText = await doResponse.text();
+  const contentType = doResponse.headers.get("content-type") || "application/json; charset=utf-8";
+  const cacheState = doResponse.headers.get("x-relay-cache") || "MISS";
+  const extraHeaders: Record<string, string> = {};
+  const retryAfter = doResponse.headers.get("retry-after");
+  if (retryAfter) extraHeaders["retry-after"] = retryAfter;
+  const keyFmt = doResponse.headers.get("x-relay-key-format");
+  if (keyFmt) extraHeaders["x-relay-key-format"] = keyFmt;
+  const sourceHdr = doResponse.headers.get("x-relay-source");
+  if (sourceHdr) extraHeaders["x-relay-source"] = sourceHdr;
+  const failoverHdr = doResponse.headers.get("x-relay-failover");
+  if (failoverHdr) extraHeaders["x-relay-failover"] = failoverHdr;
+  const attemptsHdr = doResponse.headers.get("x-relay-attempts");
+  if (attemptsHdr) extraHeaders["x-relay-attempts"] = attemptsHdr;
+  const limitKindHdr = doResponse.headers.get("x-relay-limit-kind") || "";
+  if (limitKindHdr) extraHeaders["x-relay-limit-kind"] = limitKindHdr;
+
+  writeHiroAnalytics(env, meta, {
+    routeKind: route.kind,
+    cacheState,
+    outcome:
+      doResponse.status === 429
+        ? "rate-limited"
+        : doResponse.status >= 500
+          ? "server-error"
+          : doResponse.status >= 400
+            ? "client-error"
+            : "ok",
+    sourceId: sourceHdr ? sourceHdr.replace(/^(?:native|relay):/, "") : "",
+    region: route.region,
+    keyFormat: keyFmt || route.targetKeyFormat || "",
+    limitKind: limitKindHdr,
+    accessProfile,
+    authTier: authKind,
+    userLabel: clientName,
+    status: doResponse.status,
+    latencyMs: Math.max(0, now() - startedAt),
+    attempts: Number(attemptsHdr) || 0,
+    failover: failoverHdr === "1",
+    responseBytes: bodyText.length,
+  });
+
+  const { edgeTTL: maxEdgeTTL } = cacheTTLsForKind(route.kind, doResponse.status, bodyText);
+  const l2Remaining = Number(doResponse.headers.get("x-relay-l2-remaining"));
+  const edgeTTL =
+    maxEdgeTTL > 0
+      ? Number.isFinite(l2Remaining) && l2Remaining > 0
+        ? Math.min(maxEdgeTTL, Math.floor(l2Remaining))
+        : maxEdgeTTL
+      : 0;
+
+  if (cache && cacheRequest && edgeTTL > 0) {
+    const cacheHeaders: Record<string, string> = {
+      "content-type": contentType,
+      "cache-control": `public, max-age=${edgeTTL}`,
+    };
+    if (keyFmt) cacheHeaders["x-relay-key-format"] = keyFmt;
+    if (sourceHdr) cacheHeaders["x-relay-source"] = sourceHdr;
+    const cacheable = new Response(bodyText, { status: doResponse.status, headers: cacheHeaders });
+    const write = cache.put(cacheRequest, cacheable).catch(() => {});
+    if (ctx?.waitUntil) ctx.waitUntil(write);
+    else await write;
+  }
+
+  return buildClientResponse({
+    status: doResponse.status,
+    contentType,
+    bodyText: method === "HEAD" ? null : bodyText,
+    origin: "",
+    browserTTL: edgeTTL > 0 ? Math.min(route.browserTTL, edgeTTL) : 0,
+    cacheState,
+    extraHeaders,
   });
 }
 

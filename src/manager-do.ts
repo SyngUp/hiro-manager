@@ -37,9 +37,11 @@ import { LogBackupManager, type LogBackupManagerOptions } from "./log-backup.ts"
 import { NativeWrapperEngine, type NativeEngineLike, type NativeImportInput, type NativeLoginInput } from "./native-engine.ts";
 import {
   cacheTTLsForKind,
+  INTERNAL_OUTPUT_FLAGS,
   isNativeOnlyRouteKind,
   parseBridgeUrl,
   parseWrapperRoute,
+  positiveInt,
   validateLicenseBody,
   type WrapperRouteKind,
 } from "./policy.ts";
@@ -86,6 +88,8 @@ const DEFAULT_MAX_RETRY_ATTEMPTS = 3;
 const DEFAULT_RETRY_BUDGET_MS = 18_000;
 const DEFAULT_ABANDONED_HOLD_MS = 15_000;
 const MAX_IP_WAITERS = 8;
+const DEFAULT_INTERNAL_IP_CONCURRENCY = 2;
+const MAX_INTERNAL_IP_WAITERS = 0;
 const MAX_USER_WAITERS = 32;
 const MAX_GLOBAL_WAITERS = 64;
 
@@ -507,6 +511,7 @@ export class HiroManagerCoordinator {
 
   private readonly globalSem: Semaphore;
   private readonly ipSemaphores = new Map<string, Semaphore>();
+  private readonly internalIpSemaphores = new Map<string, Semaphore>();
   private readonly ipSecond = new Map<string, number[]>();
   private readonly ipMinute = new Map<string, number[]>();
   private readonly userSemaphores = new Map<string, Semaphore>();
@@ -1273,7 +1278,19 @@ export class HiroManagerCoordinator {
     const region = String(payload?.region || "");
     const instance = String(payload?.instance || "");
     const clientKey = String(payload?.clientKey || "unknown");
-    const accessProfile: AccessProfile = payload?.accessProfile === "public" ? "public" : "demo";
+    const accessProfile: AccessProfile =
+      payload?.accessProfile === "public"
+        ? "public"
+        : payload?.accessProfile === "internal"
+          ? "internal"
+          : "demo";
+    const isInternalProfile = accessProfile === "internal";
+    const internalClient = isInternalProfile
+      ? String(payload?.internalClient || "internal").trim().slice(0, 64) || "internal"
+      : "";
+    const internalIpConcurrency = isInternalProfile
+      ? positiveInt(payload?.internalIpConcurrency ?? this.env.INTERNAL_IP_CONCURRENCY, DEFAULT_INTERNAL_IP_CONCURRENCY)
+      : 0;
     const authUserId = String(payload?.authUserId || "").trim();
     const demoUnverified = accessProfile === "demo" && Boolean(payload?.demoUnverified);
     const quotaExempt = Boolean(payload?.quotaExempt);
@@ -1289,20 +1306,36 @@ export class HiroManagerCoordinator {
       return jsonReply(400, { code: 400, msg: "Missing relay target" });
     }
 
+    if (isInternalProfile && routeKind !== "key" && routeKind !== "prefetch-key" && routeKind !== "lyrics") {
+      return jsonReply(404, { code: 404, msg: "Endpoint not available" });
+    }
+
     await this.ensureSourceSamples();
     let eff = this.effectiveConfig();
-    const profileOutput = accessProfile === "public" ? eff.publicOutput : eff.output;
+    const profileOutput =
+      accessProfile === "public"
+        ? eff.publicOutput
+        : isInternalProfile
+          ? INTERNAL_OUTPUT_FLAGS
+          : eff.output;
     this.syncLimits(eff);
     this.sweepIfNeeded();
 
     const authUserObj = accessProfile === "public" && authUserId ? this.tgStore.getUser(authUserId) : null;
-    const authUserLabel = authUserObj
-      ? formatTgUserLabel(authUserObj)
-      : authUserId
-        ? `tg:${authUserId}`
-        : "";
+    const authUserLabel = isInternalProfile
+      ? internalClient
+      : authUserObj
+        ? formatTgUserLabel(authUserObj)
+        : authUserId
+          ? `tg:${authUserId}`
+          : "";
     const authUserTier = authUserObj ? this.tgStore.getEffectiveTier(authUserObj) : "";
-    const telemetryClientKey = accessProfile === "public" && authUserId ? `tg:${authUserId}` : clientKey;
+    const telemetryClientKey =
+      accessProfile === "public" && authUserId
+        ? `tg:${authUserId}`
+        : isInternalProfile
+          ? `internal:${internalClient}:${clientKey}`
+          : clientKey;
 
     const logRelay = (opts: {
       level?: LogLevel;
@@ -1334,11 +1367,14 @@ export class HiroManagerCoordinator {
             accessProfile,
             authKind: accessProfile === "public"
               ? "api-key"
-              : demoUnverified
-                ? "demo-unverified"
-                : reqMeta.dpopState
-                  ? "demo-session"
-                  : "origin",
+              : isInternalProfile
+                ? "service-binding"
+                : demoUnverified
+                  ? "demo-unverified"
+                  : reqMeta.dpopState
+                    ? "demo-session"
+                    : "origin",
+            ...(internalClient ? { internalClient } : {}),
             ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId } : {}),
             ...(authUserObj?.tgUsername ? { tgUsername: authUserObj.tgUsername } : {}),
             ...(authUserObj?.tgDisplayName ? { tgDisplayName: authUserObj.tgDisplayName } : {}),
@@ -1474,7 +1510,7 @@ export class HiroManagerCoordinator {
           { "retry-after": String(totalCheck.retryAfterSec), "x-relay-limit-kind": "daily-total" },
         );
       }
-    } else {
+    } else if (!isInternalProfile) {
       const nowMs = this.now();
       const effectiveIpTotalPerDay = demoUnverified ? eff.demoUnverifiedIpTotalPerDay : eff.limits.ipTotalPerDay;
       const totalCheck = this.tgStore.checkIpDailyTotalAllowed(clientKey, effectiveIpTotalPerDay, nowMs);
@@ -1535,6 +1571,7 @@ export class HiroManagerCoordinator {
     }
 
     const recordTotalHit = () => {
+      if (isInternalProfile) return;
       const nowMs = this.now();
       if (accessProfile === "public" && authUserId) {
         this.tgStore.incrementUserTotalRequests(authUserId, 1, nowMs);
@@ -1745,6 +1782,44 @@ export class HiroManagerCoordinator {
           );
         }
       }
+    } else if (isInternalProfile && !quotaExempt) {
+      const semKey = `${internalClient}:${clientKey}`;
+      let internalSem = this.internalIpSemaphores.get(semKey);
+      if (!internalSem) {
+        internalSem = new Semaphore(internalIpConcurrency, MAX_INTERNAL_IP_WAITERS);
+        this.internalIpSemaphores.set(semKey, internalSem);
+      } else {
+        internalSem.setMax(internalIpConcurrency);
+      }
+      releaseClient = await internalSem.acquire();
+      if (!releaseClient) {
+        this.telemetry.recordEvent({
+          nowMs: this.now(),
+          routeKind,
+          kind: "rate-limited",
+          clientKey: telemetryClientKey,
+          region,
+          keyFormat: resolvedKeyFormat,
+          accessProfile,
+        });
+        logRelay({
+          level: "warn",
+          status: 429,
+          cacheState: "MISS",
+          summary: `429 Internal IP concurrency saturated (${internalClient}:${clientKey})`,
+          detail: {
+            limitKind: "internal-ip-concurrency",
+            retryAfterSec: 2,
+            limit: internalIpConcurrency,
+            activeGlobalInFlight: this.globalSem.active,
+          },
+        });
+        return jsonReply(
+          429,
+          { code: 429, msg: "Too many concurrent requests from this client" },
+          { "retry-after": "2", "x-relay-limit-kind": "internal-ip-concurrency" },
+        );
+      }
     } else if (!quotaExempt) {
       let ipSem = this.ipSemaphores.get(clientKey);
       if (!ipSem) {
@@ -1796,7 +1871,7 @@ export class HiroManagerCoordinator {
           nowMs: this.now(),
           routeKind,
           kind: "rate-limited",
-          clientKey: accessProfile === "public" && authUserId ? `tg:${authUserId}` : clientKey,
+          clientKey: telemetryClientKey,
           region,
           keyFormat: resolvedKeyFormat,
           accessProfile,
@@ -1985,6 +2060,37 @@ export class HiroManagerCoordinator {
             this.recordGlobalMinuteHit(nowMs);
             this.tgStore.recordDailyMiss(authUserId, routeKind, nowMs);
           }
+        } else if (isInternalProfile) {
+          const retryGlobal = this.checkGlobalMinuteQuota(eff.limits.globalPerMinute, nowMs);
+          if (retryGlobal > 0) {
+            releaseGlobal(0);
+            this.telemetry.recordEvent({
+              nowMs,
+              routeKind,
+              kind: "rate-limited",
+              clientKey: telemetryClientKey,
+              region,
+              keyFormat: resolvedKeyFormat,
+              accessProfile,
+            });
+            logRelay({
+              level: "warn",
+              status: 429,
+              cacheState: "MISS",
+              summary: `429 Global RPM quota exceeded (retry ${retryGlobal}s)`,
+              detail: {
+                limitKind: "global-per-minute",
+                retryAfterSec: retryGlobal,
+                globalPerMinute: eff.limits.globalPerMinute,
+              },
+            });
+            return jsonReply(
+              429,
+              { code: 429, msg: "Wrapper relay is busy; retry shortly" },
+              { "retry-after": String(retryGlobal), "x-relay-limit-kind": "global-per-minute" },
+            );
+          }
+          this.recordGlobalMinuteHit(nowMs);
         } else {
           const retryIpQps = this.checkIpOriginQps(clientKey, eff.limits.ipOriginQps, nowMs);
           if (retryIpQps > 0) {
@@ -2173,9 +2279,11 @@ export class HiroManagerCoordinator {
       const subjectKey =
         accessProfile === "public" && authUserId
           ? `tg:${authUserId}`
-          : clientKey && clientKey !== "unknown"
-            ? `ip:${clientKey}`
-            : "";
+          : isInternalProfile && clientKey && clientKey !== "unknown"
+            ? `internal:${internalClient}:${clientKey}`
+            : clientKey && clientKey !== "unknown"
+              ? `ip:${clientKey}`
+              : "";
       const trace = createEmptyPoolTrace();
       const flight = this.executePoolRequest(
         sources,
@@ -4414,6 +4522,9 @@ export class HiroManagerCoordinator {
     }
     for (const [key, sem] of this.ipSemaphores) {
       if (!sem.busy) this.ipSemaphores.delete(key);
+    }
+    for (const [key, sem] of this.internalIpSemaphores) {
+      if (!sem.busy) this.internalIpSemaphores.delete(key);
     }
     for (const [key, list] of this.userSecond) {
       pruneWindow(list, now - SECOND_MS);

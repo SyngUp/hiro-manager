@@ -31,6 +31,7 @@ export interface EndpointBreakdown {
 export interface ProfileBreakdown {
   demo: number;
   public: number;
+  internal: number;
 }
 
 export interface KeyFormatBreakdown {
@@ -122,6 +123,7 @@ type BucketRow = {
   epClassic: number;
   profDemo: number;
   profPublic: number;
+  profInternal: number;
   fmtAes: number;
   fmtX86: number;
 };
@@ -163,6 +165,7 @@ function emptyBucket(bucketTs: number): BucketRow {
     epClassic: 0,
     profDemo: 0,
     profPublic: 0,
+    profInternal: 0,
     fmtAes: 0,
     fmtX86: 0,
   };
@@ -279,6 +282,7 @@ const MIGRATION_BUCKET_COLUMNS = [
   "ep_classic",
   "prof_demo",
   "prof_public",
+  "prof_internal",
 ] as const;
 
 export class TelemetryStore {
@@ -323,6 +327,7 @@ export class TelemetryStore {
           ep_classic INTEGER NOT NULL DEFAULT 0,
           prof_demo INTEGER NOT NULL DEFAULT 0,
           prof_public INTEGER NOT NULL DEFAULT 0,
+          prof_internal INTEGER NOT NULL DEFAULT 0,
           fmt_aes INTEGER NOT NULL DEFAULT 0,
           fmt_x86 INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (granularity, bucket_ts)
@@ -403,6 +408,7 @@ export class TelemetryStore {
     }
     const fmt = normalizeKeyFormat(opts.keyFormat);
     const isPublic = opts.accessProfile === "public";
+    const isInternal = opts.accessProfile === "internal";
     const delta: Omit<BucketRow, "bucketTs"> = {
       total: n,
       edgeHits: opts.kind === "edge-hit" ? n : 0,
@@ -422,8 +428,9 @@ export class TelemetryStore {
       epWebplayback: 0,
       epLicense: 0,
       epClassic: 0,
-      profDemo: isPublic ? 0 : n,
+      profDemo: !isPublic && !isInternal ? n : 0,
       profPublic: isPublic ? n : 0,
+      profInternal: isInternal ? n : 0,
       fmtAes: fmt === "aes128cbc" ? n : 0,
       fmtX86: fmt === "x86" ? n : 0,
     };
@@ -611,6 +618,7 @@ export class TelemetryStore {
       target.epClassic += r.epClassic;
       target.profDemo += r.profDemo;
       target.profPublic += r.profPublic;
+      target.profInternal += r.profInternal;
       target.fmtAes += r.fmtAes;
       target.fmtX86 += r.fmtX86;
     }
@@ -635,7 +643,7 @@ export class TelemetryStore {
       license: 0,
       classic: 0,
     };
-    const profiles: ProfileBreakdown = { demo: 0, public: 0 };
+    const profiles: ProfileBreakdown = { demo: 0, public: 0, internal: 0 };
     const keyFormats: KeyFormatBreakdown = { aes128cbc: 0, x86: 0 };
 
     const series: TelemetryBucketPoint[] = [];
@@ -662,6 +670,7 @@ export class TelemetryStore {
       endpoints.classic += b.epClassic;
       profiles.demo += b.profDemo;
       profiles.public += b.profPublic;
+      profiles.internal += b.profInternal;
       keyFormats.aes128cbc += b.fmtAes;
       keyFormats.x86 += b.fmtX86;
 
@@ -879,6 +888,7 @@ export class TelemetryStore {
       cur.epClassic += d.epClassic;
       cur.profDemo += d.profDemo;
       cur.profPublic += d.profPublic;
+      cur.profInternal += d.profInternal;
       cur.fmtAes += d.fmtAes;
       cur.fmtX86 += d.fmtX86;
       return;
@@ -891,8 +901,8 @@ export class TelemetryStore {
           origin_ok, origin_err, rate_limited, failovers, latency_sum_ms, latency_count,
           lat_b0, lat_b1, lat_b2, lat_b3, lat_b4, lat_b5, lat_b6, lat_b7,
           ep_key, ep_m3u8, ep_lyrics, ep_status, ep_webplayback, ep_license, ep_classic,
-          prof_demo, prof_public, fmt_aes, fmt_x86
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          prof_demo, prof_public, prof_internal, fmt_aes, fmt_x86
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(granularity, bucket_ts) DO UPDATE SET
           total = total + excluded.total,
           edge_hits = edge_hits + excluded.edge_hits,
@@ -921,6 +931,7 @@ export class TelemetryStore {
           ep_classic = ep_classic + excluded.ep_classic,
           prof_demo = prof_demo + excluded.prof_demo,
           prof_public = prof_public + excluded.prof_public,
+          prof_internal = prof_internal + excluded.prof_internal,
           fmt_aes = fmt_aes + excluded.fmt_aes,
           fmt_x86 = fmt_x86 + excluded.fmt_x86`,
         granularity,
@@ -952,6 +963,7 @@ export class TelemetryStore {
         d.epClassic,
         d.profDemo,
         d.profPublic,
+        d.profInternal,
         d.fmtAes,
         d.fmtX86,
       );
@@ -976,7 +988,7 @@ export class TelemetryStore {
                 rate_limited, failovers, latency_sum_ms, latency_count,
                 lat_b0, lat_b1, lat_b2, lat_b3, lat_b4, lat_b5, lat_b6, lat_b7,
                 ep_key, ep_m3u8, ep_lyrics, ep_status, ep_webplayback, ep_license, ep_classic,
-                prof_demo, prof_public, fmt_aes, fmt_x86
+                prof_demo, prof_public, prof_internal, fmt_aes, fmt_x86
          FROM metrics_buckets
          WHERE granularity = ? AND bucket_ts >= ?
          ORDER BY bucket_ts ASC`,
@@ -1014,6 +1026,7 @@ export class TelemetryStore {
           epClassic: Number(r.ep_classic) || 0,
           profDemo: Number(r.prof_demo) || 0,
           profPublic: Number(r.prof_public) || 0,
+          profInternal: Number(r.prof_internal) || 0,
           fmtAes: Number(r.fmt_aes) || 0,
           fmtX86: Number(r.fmt_x86) || 0,
         });

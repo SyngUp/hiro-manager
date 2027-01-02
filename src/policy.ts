@@ -105,6 +105,17 @@ export const DEFAULT_PUBLIC_OUTPUT_FLAGS: OutputCapabilitiesConfig = Object.free
   classic: true,
 });
 
+export const INTERNAL_OUTPUT_FLAGS: OutputCapabilitiesConfig = Object.freeze({
+  aes128cbc: true,
+  x86: false,
+  defaultKeyFormat: "aes128cbc" as const,
+  keyFormats: ["aes128cbc" as const],
+  webPlayback: false,
+  license: false,
+  mvFairPlayKey: false,
+  classic: false,
+});
+
 export function parsePublicApiHosts(raw?: string): Set<string> {
   const set = new Set<string>();
   if (typeof raw !== "string" || !raw.trim()) return set;

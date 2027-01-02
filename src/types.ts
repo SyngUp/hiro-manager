@@ -2,7 +2,7 @@ export type KeyFormat = "aes128cbc" | "x86";
 export type SourceKind = "native" | "relay";
 export type RoutingStrategy = "round-robin" | "failover";
 export type SourceHealthStatus = "healthy" | "cooldown" | "degraded";
-export type AccessProfile = "demo" | "public";
+export type AccessProfile = "demo" | "public" | "internal";
 export type TgUserTier = "user" | "sponsor" | "unlimited";
 
 export interface SourceRateLimit {
@@ -134,6 +134,7 @@ export interface WorkerEnv {
   IP_PER_DAY?: string;
   IP_TOTAL_PER_DAY?: string;
   IP_CONCURRENCY?: string;
+  INTERNAL_IP_CONCURRENCY?: string;
   GLOBAL_CONCURRENCY?: string;
   GLOBAL_PER_MINUTE?: string;
   PUBLIC_API_HOSTS?: string;

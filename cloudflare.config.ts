@@ -1,5 +1,5 @@
 import { bindings, defineConfig, exports, triggers } from "cf/config";
-import * as entrypoint from "./src/worker.ts" with { type: "cf-worker" };
+import * as entrypoint from "./src/entrypoint.ts" with { type: "cf-worker" };
 
 const name = process.env.HIRO_MANAGER_WORKER || "hiro-manager";
 const domains = (process.env.HIRO_MANAGER_DOMAIN || "")
@@ -92,6 +92,7 @@ export default defineConfig({
       IP_PER_DAY: bindings.text(process.env.IP_PER_DAY || "500"),
       IP_TOTAL_PER_DAY: bindings.text(process.env.IP_TOTAL_PER_DAY || "2500"),
       IP_CONCURRENCY: bindings.text(process.env.IP_CONCURRENCY || "6"),
+      INTERNAL_IP_CONCURRENCY: bindings.text(process.env.INTERNAL_IP_CONCURRENCY || "2"),
       GLOBAL_CONCURRENCY: bindings.text(process.env.GLOBAL_CONCURRENCY || ""),
       GLOBAL_PER_MINUTE: bindings.text(process.env.GLOBAL_PER_MINUTE || ""),
       PUBLIC_API_HOSTS: bindings.text(process.env.PUBLIC_API_HOSTS || ""),
@@ -119,6 +120,7 @@ export default defineConfig({
     },
     exports: {
       HiroManager: exports.durableObject({ storage: "sqlite" }),
+      LyjwpageInternal: exports.worker(),
     },
   },
 });
