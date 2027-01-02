@@ -2313,6 +2313,34 @@ export function renderAdminHtml({
             </label>
           </div>
 
+          <div class="m3-item setting-slab">
+            <label class="setting-title" for="cfgDemoSessionRequired" data-i18n="demoSessionRequired">Require a Turnstile session for Demo</label>
+            <span class="switch">
+              <input id="cfgDemoSessionRequired" type="checkbox" />
+              <span class="slider"></span>
+            </span>
+          </div>
+
+          <div class="m3-item setting-slab">
+            <div>
+              <label class="setting-title" for="cfgDemoDpopRequired" data-i18n="demoDpopRequired">Require DPoP signatures</label>
+              <div id="demoDpopHelp" class="setting-desc" data-i18n="demoDpopHelp">For Demo sessions only. When off, log results without blocking.</div>
+            </div>
+            <span class="switch">
+              <input id="cfgDemoDpopRequired" type="checkbox" aria-describedby="demoDpopHelp" />
+              <span class="slider"></span>
+            </span>
+          </div>
+
+          <div class="m3-item setting-slab">
+            <div>
+              <div class="setting-title" id="demoEpoch"></div>
+              <div class="setting-desc" id="demoRevokeHelp" data-i18n="demoRevokeHelp">All Demo users will need to verify again.</div>
+            </div>
+            <button id="revokeDemoBtn" class="btn btn-danger-tonal btn-sm" style="min-width:108px" type="button"
+              aria-describedby="demoRevokeHelp" data-i18n="revokeDemo">Revoke all</button>
+          </div>
+
           <div class="m3-item slab-pad">
             <p class="sub-section-label" data-i18n="quotasSub">Demo 4D per-IP limits & auto-scaling global caps (leave global blank for auto)</p>
             <div class="grid-3" style="margin-bottom:16px">
@@ -2349,14 +2377,14 @@ export function renderAdminHtml({
               <div class="field">
                 <label class="field-label" for="cfgIpDay" data-i18n="ipDayLabel">Per-IP daily misses</label>
                 <div class="input-unit-wrap">
-                  <input id="cfgIpDay" class="num-input" type="number" min="1" />
+                  <input id="cfgIpDay" class="num-input" type="number" min="1" placeholder="500" />
                   <span class="input-unit" data-i18n="unitRpd">req/d</span>
                 </div>
               </div>
               <div class="field">
                 <label class="field-label" for="cfgIpTotalDay" data-i18n="ipTotalDayLabel">Per-IP daily total</label>
                 <div class="input-unit-wrap">
-                  <input id="cfgIpTotalDay" class="num-input" type="number" min="1" />
+                  <input id="cfgIpTotalDay" class="num-input" type="number" min="1" placeholder="2500" />
                   <span class="input-unit" data-i18n="unitRpd">req/d</span>
                 </div>
               </div>
@@ -2844,9 +2872,18 @@ const I18N = {
     originsLabel: "Allowed Origins",
     originsHelp: "Comma-separated origins; cache hits do not consume origin quotas below",
     enforceOriginTitle: "Reject public requests missing an Origin header",
+    demoSessionRequired: "Require a Turnstile session for Demo",
+    demoDpopRequired: "Require DPoP signatures",
+    demoDpopHelp: "For Demo sessions only. When off, log results without blocking.",
+    demoEpoch: "Demo session epoch #{epoch}",
+    demoRevokeHelp: "All Demo users will need to verify again.",
+    revokeDemo: "Revoke all",
+    confirmRevokeDemo: "Confirm",
+    revokedDemo: "Demo sessions revoked",
+    revokeDemoFail: "Could not revoke Demo sessions",
     quotasSub: "Global & per-IP origin-miss quotas (configure per-source limits in Sources)",
     ipMinLabel: "Per-IP per minute",
-    ipDayLabel: "Per-IP per day",
+    ipDayLabel: "Per-IP daily misses",
     ipConcLabel: "Per-IP concurrency",
     globalMinLabel: "Global per minute",
     globalConcLabel: "Global concurrency",
@@ -3252,9 +3289,18 @@ const I18N = {
     originsLabel: "允许的 Origin 列表",
     originsHelp: "逗号分隔的完整来源，命中缓存不消耗下方回源配额",
     enforceOriginTitle: "拒绝缺少 Origin 头的公网直连请求",
+    demoSessionRequired: "Demo 会话需通过 Turnstile 验证",
+    demoDpopRequired: "强制校验 DPoP 请求签名",
+    demoDpopHelp: "仅限 Demo 会话，关闭时只记录结果。",
+    demoEpoch: "Demo 会话代次 #{epoch}",
+    demoRevokeHelp: "Demo 用户需重新验证。",
+    revokeDemo: "全部撤销",
+    confirmRevokeDemo: "确认撤销",
+    revokedDemo: "已撤销全部 Demo 会话",
+    revokeDemoFail: "撤销 Demo 会话失败",
     quotasSub: "全局与单 IP 回源限流配额（单源独立限流请在「源池」页按源设置）",
     ipMinLabel: "单 IP 每分钟上限",
-    ipDayLabel: "单 IP 每日上限",
+    ipDayLabel: "单 IP 每日回源上限",
     ipConcLabel: "单 IP 并发上限",
     globalMinLabel: "全局每分钟上限",
     globalConcLabel: "全局回源并发上限",
@@ -4176,14 +4222,17 @@ function renderOverview(ov, opts = {}) {
         : t("globalAutoHint", { val: lim.globalConcurrency ?? 8, n: enabledN });
   }
 
+  $("demoEpoch").textContent = t("demoEpoch", { epoch: ov.access?.demoSessionEpoch ?? 1 });
   if (!opts.skipPolicyInputs) {
+    $("cfgDemoSessionRequired").checked = Boolean(ov.access?.demoSessionRequired);
+    $("cfgDemoDpopRequired").checked = Boolean(ov.access?.demoDpopRequired);
     $("cfgOrigins").value = ov.overrides?.allowedOrigins || ov.access?.allowedOrigins || "";
     $("cfgEnforceOrigin").checked = Boolean(ov.access?.enforceOrigin);
     $("cfgIpEdgeQps").value = lim.ipEdgeQps ?? 20;
     $("cfgIpOriginQps").value = lim.ipOriginQps ?? 10;
     $("cfgIpMin").value = lim.ipPerMinute ?? 120;
-    $("cfgIpDay").value = lim.ipPerDay ?? 2000;
-    $("cfgIpTotalDay").value = lim.ipTotalPerDay ?? 10000;
+    $("cfgIpDay").value = lim.ipPerDay ?? 500;
+    $("cfgIpTotalDay").value = lim.ipTotalPerDay ?? 2500;
     $("cfgIpConc").value = lim.ipConcurrency ?? 6;
     $("cfgGlobalConc").value = lim.globalConcurrencyMode === "manual" ? String(lim.globalConcurrency ?? "") : "";
     $("cfgGlobalMin").value = lim.globalPerMinuteMode === "manual" ? String(lim.globalPerMinute ?? "") : "";
@@ -5291,6 +5340,7 @@ function renderLogDetailHtml(rec) {
 
   const traceParts = [
     rec.cacheState || "",
+    d.dpopState ? "DPoP=" + d.dpopState : "",
     d.keyFormat ? "fmt=" + d.keyFormat : "",
     d.routingStrategy ? "strat=" + d.routingStrategy : "",
     d.cacheEpoch ? "epoch=#" + d.cacheEpoch : "",
@@ -6049,6 +6099,30 @@ function wireEvents() {
     });
   });
 
+  const revokeBtn = $("revokeDemoBtn");
+  let revokeTimer = null;
+  function armRevoke(armed) {
+    clearTimeout(revokeTimer);
+    revokeTimer = armed ? setTimeout(() => armRevoke(false), 3200) : null;
+    revokeBtn.dataset.i18n = armed ? "confirmRevokeDemo" : "revokeDemo";
+    revokeBtn.textContent = t(revokeBtn.dataset.i18n);
+    revokeBtn.classList.toggle("btn-danger-tonal", !armed);
+    revokeBtn.classList.toggle("btn-danger-confirm", armed);
+  }
+  revokeBtn.addEventListener("click", async () => {
+    if (!revokeTimer) return armRevoke(true);
+    armRevoke(false);
+    revokeBtn.disabled = true;
+    const res = await api("/_admin/demo-sessions/revoke", { method: "POST", body: "{}" });
+    revokeBtn.disabled = false;
+    if (res.ok && res.data?.ok) {
+      renderOverview(res.data.overview, { skipPolicyInputs: true });
+      setStatus("policyStatus", t("revokedDemo"), "ok", 2600);
+    } else {
+      setStatus("policyStatus", res.data?.msg || t("revokeDemoFail"), "err", 4000);
+    }
+  });
+
   $("policyForm").addEventListener("submit", (e) => {
     e.preventDefault();
     const parseOptPos = (elId) => {
@@ -6060,11 +6134,13 @@ function wireEvents() {
     const payload = {
       allowedOrigins: $("cfgOrigins").value.trim(),
       enforceOrigin: $("cfgEnforceOrigin").checked,
+      demoSessionRequired: $("cfgDemoSessionRequired").checked,
+      demoDpopRequired: $("cfgDemoDpopRequired").checked,
       ipEdgeQps: Number($("cfgIpEdgeQps").value) || 20,
       ipOriginQps: Number($("cfgIpOriginQps").value) || 10,
       ipPerMinute: Number($("cfgIpMin").value) || 120,
-      ipPerDay: Number($("cfgIpDay").value) || 2000,
-      ipTotalPerDay: Number($("cfgIpTotalDay").value) || 10000,
+      ipPerDay: Number($("cfgIpDay").value) || 500,
+      ipTotalPerDay: Number($("cfgIpTotalDay").value) || 2500,
       ipConcurrency: Number($("cfgIpConc").value) || 6,
       globalConcurrency: parseOptPos("cfgGlobalConc"),
       globalPerMinute: parseOptPos("cfgGlobalMin"),
@@ -6083,10 +6159,17 @@ function wireEvents() {
       publicSponsorRateMultiplier: Number($("cfgPubRateMult").value) || 2,
       publicMaxAccountsPerUser: Number($("cfgPubMaxAcc").value) || 3,
     };
+    // Keep inherited values nullable when saving unrelated settings.
+    for (const key of ["demoSessionRequired", "demoDpopRequired"]) {
+      if (payload[key] === state.overview?.access?.[key]) delete payload[key];
+    }
     optimisticMutate({
       statusId: "policyStatus",
       apply(ov) {
         ov.access = {
+          ...ov.access,
+          demoSessionRequired: payload.demoSessionRequired ?? ov.access?.demoSessionRequired,
+          demoDpopRequired: payload.demoDpopRequired ?? ov.access?.demoDpopRequired,
           allowedOrigins: payload.allowedOrigins,
           enforceOrigin: payload.enforceOrigin,
           publicApiHosts: payload.publicApiHosts,

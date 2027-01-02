@@ -61,6 +61,7 @@ import {
 import { compactKeyResponse } from "./transform.ts";
 import type {
   AccessProfile,
+  DpopState,
   DurableObjectAlarmStorageLike,
   EffectiveConfig,
   KeyFormat,
@@ -230,6 +231,7 @@ interface RequestMetaPayload {
   ray?: string;
   origin?: string;
   fetchSite?: string;
+  dpopState?: DpopState;
   userAgent?: string;
   method?: string;
   requestPath?: string;
@@ -248,6 +250,8 @@ function normalizeRequestMeta(raw: unknown, fallbackClientKey: string, fallbackP
     ...(typeof obj.asn === "number" ? { asn: obj.asn } : {}),
     ...(obj.ray ? { ray: String(obj.ray) } : {}),
     ...(obj.origin ? { origin: String(obj.origin) } : {}),
+    ...(obj.dpopState === "valid" || obj.dpopState === "missing" || obj.dpopState === "invalid"
+      ? { dpopState: obj.dpopState } : {}),
     ...(obj.fetchSite ? { fetchSite: String(obj.fetchSite) } : {}),
     ...(obj.userAgent ? { userAgent: String(obj.userAgent) } : {}),
     method: String(obj.method || "GET"),
@@ -753,6 +757,9 @@ export class HiroManagerCoordinator {
       access: {
         allowedOrigins: eff.allowedOrigins,
         enforceOrigin: eff.enforceOrigin,
+        demoSessionRequired: eff.demoSessionRequired,
+        demoDpopRequired: eff.demoDpopRequired,
+        demoSessionEpoch: eff.demoSessionEpoch,
         publicApiHosts: eff.publicApiHosts,
         publicApiBaseUrl: eff.publicApiBaseUrl,
         tgBotUsername: eff.tgBotUsername,
@@ -770,6 +777,9 @@ export class HiroManagerCoordinator {
       overrides: {
         allowedOrigins: eff.stored.allowedOrigins,
         enforceOrigin: eff.stored.enforceOrigin,
+        demoSessionRequired: eff.stored.demoSessionRequired,
+        demoDpopRequired: eff.stored.demoDpopRequired,
+        demoSessionEpoch: eff.stored.demoSessionEpoch,
         publicApiHosts: eff.stored.publicApiHosts,
         publicApiBaseUrl: eff.stored.publicApiBaseUrl,
         tgBotUsername: eff.stored.tgBotUsername,
@@ -990,6 +1000,9 @@ export class HiroManagerCoordinator {
       authEpoch: eff.authEpoch,
       allowedOrigins: eff.allowedOrigins,
       enforceOrigin: eff.enforceOrigin,
+      demoSessionRequired: eff.demoSessionRequired,
+      demoDpopRequired: eff.demoDpopRequired,
+      demoSessionEpoch: eff.demoSessionEpoch,
       publicApiHosts: eff.publicApiHosts,
       publicApiBaseUrl: eff.publicApiBaseUrl,
       tgBotUsername: eff.tgBotUsername,
@@ -1302,7 +1315,7 @@ export class HiroManagerCoordinator {
             routeKind,
             upstreamPath,
             accessProfile,
-            authKind: accessProfile === "public" ? "api-key" : "origin",
+            authKind: accessProfile === "public" ? "api-key" : reqMeta.dpopState ? "demo-session" : "origin",
             ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId } : {}),
             ...(authUserObj?.tgUsername ? { tgUsername: authUserObj.tgUsername } : {}),
             ...(authUserObj?.tgDisplayName ? { tgDisplayName: authUserObj.tgDisplayName } : {}),
@@ -3162,6 +3175,9 @@ export class HiroManagerCoordinator {
         "tgBotUsername",
         "allowedOrigins",
         "enforceOrigin",
+        "demoSessionRequired",
+        "demoDpopRequired",
+        "demoSessionEpoch",
         "ipEdgeQps",
         "ipOriginQps",
         "ipPerMinute",
@@ -3185,6 +3201,13 @@ export class HiroManagerCoordinator {
       const patch: Partial<Record<keyof StoredRuntimeConfig, unknown>> = {};
       for (const k of allowedKeys) {
         if (k in body) patch[k] = body[k];
+      }
+      // A stale config save must never restore a revoked generation.
+      if ("demoSessionEpoch" in patch && (
+        typeof patch.demoSessionEpoch !== "number" || !Number.isSafeInteger(patch.demoSessionEpoch) ||
+        patch.demoSessionEpoch < prev.demoSessionEpoch || patch.demoSessionEpoch >= Number.MAX_SAFE_INTEGER
+      )) {
+        return jsonReply(400, { ok: false, msg: "Invalid or stale demo session epoch" });
       }
       const nextPreview = { ...prev, ...patch };
       const cacheSensitiveChanged =
@@ -3245,6 +3268,19 @@ export class HiroManagerCoordinator {
         cacheInvalidated: cacheSensitiveChanged,
         overview,
       });
+    }
+
+    if (path === "/admin/demo-sessions/revoke" && method === "POST") {
+      const demoSessionEpoch = this.configStore.load().demoSessionEpoch + 1;
+      this.configStore.save({ demoSessionEpoch });
+      logAdmin({
+        action: "admin.demo-sessions.revoke",
+        status: 200,
+        summary: `Revoked all Demo sessions · Epoch #${demoSessionEpoch}`,
+        detail: { demoSessionEpoch },
+      });
+      const overview = await this.buildOverviewPayload();
+      return jsonReply(200, { ok: true, demoSessionEpoch, overview });
     }
 
     if (path === "/admin/cache/purge" && method === "POST") {

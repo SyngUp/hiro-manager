@@ -118,6 +118,12 @@ export interface WorkerEnv {
   ALLOW_CF_ACCESS?: string;
   ALLOWED_ORIGINS?: string;
   ENFORCE_ORIGIN?: string;
+  DEMO_SESSION_SECRET?: string;
+  DEMO_TURNSTILE_SECRET?: string;
+  DEMO_SESSION_REQUIRED?: string;
+  DEMO_DPOP_REQUIRED?: string;
+  DEMO_SESSION_TTL_SECONDS?: string;
+  DEMO_SESSION_MAX_AGE_SECONDS?: string;
   DO_INSTANCE_NAME?: string;
   DO_LOCATION_HINT?: string;
   IP_EDGE_QPS?: string;
@@ -221,6 +227,9 @@ export interface StoredRuntimeConfig {
   tgIssueRepoUrl: string;
   allowedOrigins: string;
   enforceOrigin: boolean | null;
+  demoSessionRequired: boolean | null;
+  demoDpopRequired: boolean | null;
+  demoSessionEpoch: number;
   ipEdgeQps: number | null;
   ipOriginQps: number | null;
   ipPerMinute: number | null;
@@ -245,7 +254,15 @@ export interface StoredRuntimeConfig {
   authEpoch: number;
 }
 
-export interface EffectiveConfig {
+export interface DemoSessionPolicy {
+  demoSessionRequired: boolean;
+  demoDpopRequired: boolean;
+  demoSessionEpoch: number;
+}
+
+export type DpopState = "valid" | "missing" | "invalid";
+
+export interface EffectiveConfig extends DemoSessionPolicy {
   routingStrategy: RoutingStrategy;
   defaultSourceId: string;
   output: OutputCapabilitiesConfig;
@@ -336,7 +353,7 @@ export interface StatusLimits {
   tier?: "demo" | TgUserTier;
 }
 
-export interface EdgeMeta {
+export interface EdgeMeta extends Partial<DemoSessionPolicy> {
   cacheEpoch: number;
   statusEpoch?: number;
   authEpoch?: number;

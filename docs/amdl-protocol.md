@@ -1,9 +1,10 @@
 # AMDL ↔ Remote Wrapper Integration Protocol (v1)
 
-This specification defines two backward-compatible protocol extensions implemented by `hiro-manager` for AMDL Desktop, CLI, and Browser WASM clients (via `amcore-hiro-go/wrapper` and `apple-music-downloader`):
+This specification defines three protocol extensions implemented by `hiro-manager` for AMDL Desktop, CLI, and Browser WASM clients (via `amcore-hiro-go/wrapper` and `apple-music-downloader`):
 
 1. **Deep-Link Connect (`amdl://wrapper/connect`)** — Domain-agnostic one-click remote wrapper onboarding with one-time short-lived ticket redemption (zero hardcoded domains in AMDL).
 2. **`GET /status` Limits Advertisement (`data.limits`)** — Server-declared caller concurrency & rate ceilings that AMDL hard-enforces across Desktop, CLI, and WASM (`demo.amdl.dev`).
+3. **[Demo sessions](#3-demo-sessions)** — Optional Turnstile verification and signed requests for the same-origin browser wrapper.
 
 ---
 
@@ -196,3 +197,35 @@ https://<demo-origin>/#wrapper-connect?server=<https-url>&token=<bearer-token>
    - Apply immediately whenever `GET /status` succeeds, and re-apply if the user changes local `MaxRequestsPerSecond` at runtime.
    - Expose effective server-enforced limits on `wrapper.Status` / AMDL `RemoteStatus` so Settings UI & Browser WASM (`demo.amdl.dev`) can transparently show active server limits (e.g. "Server limit: 8 concurrent · 10 req/s").
 4. **Tier transitions**: When a user upgrades (`user` → `sponsor`) or downgrades, the next periodic `/status` refresh updates the live semaphores and RPS limiter in place without dropping caches or restarting the backend.
+
+## 3. Demo sessions
+
+Both enforcement switches default to off. Configure `HIRO_MANAGER_ENABLE_DEMO_SESSION=true` and the two secrets before enabling sessions. The standalone API host keeps its existing API key contract and returns `404` for `/_session`.
+
+### 3.1 Mint and renew
+
+Send `POST <mount>/_session` from an allowed origin with `Sec-Fetch-Site: same-origin`, an explicit `Origin`, and a JSON body containing `turnstileToken` and optionally `dpopJwk`. Use the Turnstile action `demo-wrapper`. The Worker [checks the token with Siteverify](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/) and accepts the hostname of an allowed origin. A Worker isolate permits ten mint attempts per normalized IP in a rolling minute. Observe `Retry-After` on `429`.
+
+A successful response sets the HttpOnly cookie `amdl_demo_sess` at the mount path and returns `{ ok, expiresAt, maxExpiresAt, refreshAfterMs, dpopBound, dpopRequired }`. Expiry timestamps are Unix milliseconds. The refresh delay is relative to issuance. Use same-origin credentials on all requests. The session follows the exact IPv4 address or IPv6 /48 and origin across browser and WASM User-Agent changes. A successful wrapper request in the last third of the TTL can renew the cookie, including on a shared cache hit. Renewal keeps the original absolute deadline. Defaults are one hour sliding and six hours absolute.
+
+### 3.2 Signed requests
+
+Generate an ECDSA P-256 pair with WebCrypto and keep the private key non-extractable. Supply only the public EC JWK at mint time. The Worker stores the public coordinates and [RFC 7638 thumbprint](https://www.rfc-editor.org/rfc/rfc7638.html#section-3.2) inside the signed session. Use a fresh URL-safe nonce such as a UUID per request and sign the following UTF-8 string with ECDSA/SHA-256, without a trailing newline.
+
+```text
+v1
+<METHOD_UPPER>
+<url.pathname><url.search>
+<tsSec>
+<nonce>
+```
+
+The separators above are literal LF bytes. Include the mount prefix, original query order and percent encoding. Send `X-Demo-Proof: v1.<tsSec>.<nonce>.<signature>` with Unix seconds and unpadded base64url of the raw 64-byte signature. The accepted clock difference is at most 60 seconds. Replay detection is bounded and local to a Worker isolate.
+
+When session enforcement is active, `demoDpopRequired=false` records `dpopState` as `valid`, `missing` or `invalid` in request logs and Analytics Engine blob 14. Enable enforcement after clients support key binding. For a `401` with `X-Demo-Auth: dpop-clock-skew`, use `X-Server-Time` (Unix seconds) to correct the timestamp and sign a fresh proof. For `X-Demo-Auth: refresh`, obtain a fresh challenge and session. Limit retries to avoid refresh loops.
+
+### 3.3 Administration
+
+Authenticated `POST <mount>/_admin/config` accepts `demoSessionRequired` and `demoDpopRequired`. Send `null` to restore an environment default. The daily Demo defaults apply when no explicit IP quota is stored. Existing overrides remain in effect.
+
+Authenticated `POST <mount>/_admin/demo-sessions/revoke` increments `demoSessionEpoch` and records an audit event. The handling isolate discards its metadata immediately. Other isolates refresh within the existing ten-second metadata TTL. A policy refresh failure returns `503` for Demo APIs until metadata is available again.

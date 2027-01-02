@@ -1,5 +1,5 @@
 import type { StateStore } from "amcore-hiro-ts";
-import { parseBridgeUrl } from "./policy.ts";
+import { parseBridgeUrl, resolveDemoSessionPolicy } from "./policy.ts";
 import type {
   EffectiveConfig,
   KeyFormat,
@@ -70,6 +70,9 @@ export const DEFAULT_RUNTIME_CONFIG: Readonly<StoredRuntimeConfig> = Object.free
   tgIssueRepoUrl: "",
   allowedOrigins: "",
   enforceOrigin: null,
+  demoSessionRequired: null,
+  demoDpopRequired: null,
+  demoSessionEpoch: 1,
   ipEdgeQps: null,
   ipOriginQps: null,
   ipPerMinute: null,
@@ -337,6 +340,11 @@ export function sanitizeRuntimeConfig(
     tgIssueRepoUrl,
     allowedOrigins,
     enforceOrigin,
+    demoSessionRequired: "demoSessionRequired" in input
+      ? parseOptionalBool(input.demoSessionRequired) : base.demoSessionRequired,
+    demoDpopRequired: "demoDpopRequired" in input
+      ? parseOptionalBool(input.demoDpopRequired) : base.demoDpopRequired,
+    demoSessionEpoch: parseOptionalPosInt(input.demoSessionEpoch) ?? base.demoSessionEpoch,
     ipEdgeQps,
     ipOriginQps,
     ipPerMinute,
@@ -481,6 +489,7 @@ export function resolveEffectiveConfig(
     cacheEpoch: cfg.cacheEpoch,
     statusEpoch: cfg.statusEpoch,
     authEpoch: cfg.authEpoch,
+    ...resolveDemoSessionPolicy(env, cfg),
     allowedOrigins: cfg.allowedOrigins || String(env?.ALLOWED_ORIGINS || "https://demo.amdl.dev"),
     enforceOrigin:
       cfg.enforceOrigin !== null
@@ -494,8 +503,8 @@ export function resolveEffectiveConfig(
       ipEdgeQps: cfg.ipEdgeQps ?? envInt("IP_EDGE_QPS", 20),
       ipOriginQps: cfg.ipOriginQps ?? envInt("IP_ORIGIN_QPS", 10),
       ipPerMinute: cfg.ipPerMinute ?? envInt("IP_PER_MINUTE", 120),
-      ipPerDay: cfg.ipPerDay ?? envInt("IP_PER_DAY", 2000),
-      ipTotalPerDay: cfg.ipTotalPerDay ?? envInt("IP_TOTAL_PER_DAY", 10000),
+      ipPerDay: cfg.ipPerDay ?? envInt("IP_PER_DAY", 500),
+      ipTotalPerDay: cfg.ipTotalPerDay ?? envInt("IP_TOTAL_PER_DAY", 2500),
       ipConcurrency: cfg.ipConcurrency ?? envInt("IP_CONCURRENCY", 6),
       globalConcurrency: manualGlobalConc ?? autoGlobal.globalConcurrency,
       globalPerMinute: manualGlobalRpm ?? autoGlobal.globalPerMinute,

@@ -275,13 +275,14 @@ Exposes native Hiro's Classic `.m4p` (audio) and `.m4v` (music video) dispatch p
 | HTTP Status | Meaning |
 | ---: | --- |
 | `400` | Invalid query/body parameters, unsupported `drm-type`, disallowed `keyServer`/`keyCert` (SSRF blocked), disabled key format, or `kind=mv` with `format=x86` |
-| `403` | Request `Origin` not on `ALLOWED_ORIGINS`, cross-site browser request, or missing `Origin` when `ENFORCE_ORIGIN=true` |
+| `401` | Demo session or proof required. See [Demo sessions](docs/amdl-protocol.md#3-demo-sessions). Standalone API hosts require an API key. |
+| `403` | Disallowed origin, invalid Fetch Metadata or failed Turnstile challenge |
 | `404` | Track/asset unavailable in pool regions, endpoint disabled via `/admin` capability toggle, unknown path, or blocked `/token` |
-| `405` | `POST` to any public path other than `/license`, `GET`/`HEAD` to `/license`, or unsupported HTTP verb |
+| `405` | Unsupported HTTP method, e.g. `GET /license` or `GET /_session` |
 | `413` | `POST /license` request body exceeds `64 KiB` |
 | `429` | Per-IP, global, or all-candidate per-source rate/concurrency limit exhausted (includes `Retry-After`) |
 | `502` | Upstream/Apple error or fail-closed white-box template verification failure |
-| `503` | No enabled source available (or no enabled **native** account for `/key?kind=mv` and `/classic`) |
+| `503` | No enabled source available (or no enabled **native** account for `/key?kind=mv` and `/classic`), unavailable Demo policy or unavailable session verification |
 | `504` | Native or upstream bridge attempt timed out |
 
 ---
@@ -375,7 +376,7 @@ Input sources and output key formats are completely independent:
 
 - **Single-flight**: concurrent requests for the same canonical resource coalesce onto a single in-flight upstream/native call; coalesced callers spend **zero** origin-miss quota.
 - **Dual-layer Edge + DO 4D rate limits**:
-  - **Demo profile (same-origin, per IPv4 / IPv6 `/48`)**: Edge full QPS `20 req/s` (incl. L1/L2 & `/status`), DO origin QPS `10 req/s`, concurrency `6` (`max 8` waiters), origin RPM `120 / min`, persistent SQLite UTC daily misses `2000 / day`, daily total requests `10000 / day` (L1 hits flushed asynchronously in batches with zero synchronous DO overhead).
+  - **Demo profile (same-origin, per IPv4 / IPv6 `/48`)**: Edge full QPS `20 req/s` (incl. L1/L2 & `/status`), DO origin QPS `10 req/s`, concurrency `6` (`max 8` waiters), origin RPM `120 / min`, persistent SQLite UTC daily misses `500 / day`, daily total requests `2500 / day` (L1 hits flushed asynchronously in batches with zero synchronous DO overhead).
   - **Standalone API profile (`hm.amdl.dev`, keyed by Telegram user ID; key rotation preserves daily usage)**:
     - `user` (default): `20 req/s` edge QPS, `10 req/s` origin QPS, `8` concurrent, `120 / min` origin RPM, `2000 / day` origin misses (`POST /license` capped at `200 / day`, other endpoints share the miss pool), `10000 / day` total requests.
     - `sponsor` (active linked Apple Music account): `6000 / day` origin misses (3x; `POST /license` `600 / day`, 3x), `30000 / day` total requests (3x), `40 req/s` edge QPS (2x), `20 req/s` origin QPS (2x), `240 / min` origin RPM (2x), and up to `16` concurrent dynamically clamped to `min(16, max(8, floor(globalConcurrency * 0.5)))` within `globalConcurrency`.
@@ -421,10 +422,14 @@ Use `ADMIN_PASSWORD` for password sign-in or omit it for an Access-only deployme
 | `ADMIN_PASSWORD` | Secret | *(optional with Access)* | Admin console password & Bearer token |
 | `ALLOW_CF_ACCESS` | Text | `false` | Enable admin sign-in with a verified Cloudflare Access identity |
 | `ALLOWED_ORIGINS` | Text | `https://demo.amdl.dev` | Comma-separated allowed CORS origins (editable in `/admin`) |
-| `ENFORCE_ORIGIN` | Text | `true` | Reject public API calls missing an `Origin` header |
+| `ENFORCE_ORIGIN` | Text | `true` | Require allowed browser access for Demo. Same-origin GET/HEAD can omit Origin with `Sec-Fetch-Site: same-origin`. |
+| `HIRO_MANAGER_ENABLE_DEMO_SESSION` | Build env | `false` | Declare the two secrets before enabling [Demo sessions](docs/amdl-protocol.md#3-demo-sessions) in the admin console |
+| `DEMO_SESSION_SECRET` / `DEMO_TURNSTILE_SECRET` | Secret | *(required for sessions)* | Independent HMAC signing secret and Turnstile Siteverify secret |
+| `DEMO_SESSION_REQUIRED` / `DEMO_DPOP_REQUIRED` | Text | `false` / `false` | Require Demo sessions and, within them, signed requests. Runtime overrides take precedence. |
+| `DEMO_SESSION_TTL_SECONDS` / `DEMO_SESSION_MAX_AGE_SECONDS` | Text | `3600` / `21600` | Sliding and absolute session lifetimes |
 | `DO_INSTANCE_NAME` | Text | `hiro-manager` | Durable Object singleton name (leave empty for default) |
 | `DO_LOCATION_HINT` | Text | *(empty / auto)* | Optional Cloudflare DO location hint (`wnam`, `enam`, `weur`, `eeur`, `apac`, `oc`, `sam`, `afr`, `me`); omitted by default so Cloudflare places the DO automatically |
-| `IP_EDGE_QPS` / `IP_ORIGIN_QPS` / `IP_PER_MINUTE` / `IP_PER_DAY` / `IP_TOTAL_PER_DAY` / `IP_CONCURRENCY` | Text | `20` / `10` / `120` / `2000` / `10000` / `6` | Default Demo per-IP 4D rate limits (editable in `/admin`) |
+| `IP_EDGE_QPS` / `IP_ORIGIN_QPS` / `IP_PER_MINUTE` / `IP_PER_DAY` / `IP_TOTAL_PER_DAY` / `IP_CONCURRENCY` | Text | `20` / `10` / `120` / `500` / `2500` / `6` | Default Demo per-IP 4D rate limits (editable in `/admin`) |
 | `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` | Text | *(empty / auto)* | Leave empty for auto-scaling from enabled sources (`8–48` conc, `300–2400` RPM); set positive integers to lock manually |
 | `HIRO_MANAGER_WORKER` | Build env | `hiro-manager` | Optional Worker name override in `cloudflare.config.ts` |
 | `HIRO_MANAGER_DOMAIN` | Build env | *(empty)* | Optional comma-separated custom domain bindings in `cloudflare.config.ts` |

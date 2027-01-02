@@ -1,6 +1,8 @@
+import { fromBase64Url, parseCookies, toBase64Url } from "./cookies.ts";
 import type { WorkerEnv } from "./types.ts";
 
 const COOKIE_NAME = "hiro_manager_admin";
+const MOUNTED_COOKIE_NAME = "hiro_admin_session";
 const SESSION_TTL_SEC = 24 * 3600;
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
@@ -8,20 +10,6 @@ const DECODER = new TextDecoder();
 export type AdminAuthResult =
   | { ok: true; method: "cf-access" | "bearer" | "cookie"; user: string; exp?: number }
   | { ok: false; status: number; msg: string };
-
-function toBase64Url(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]!);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function fromBase64Url(str: string): Uint8Array {
-  const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
-  const bin = atob(padded);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
 
 async function hmacSign(secret: string, message: string): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey(
@@ -42,19 +30,6 @@ async function constantTimeEqualStrings(a: string, b: string): Promise<boolean> 
   let diff = 0;
   for (let i = 0; i < da.byteLength; i++) diff |= da[i]! ^ db[i]!;
   return diff === 0;
-}
-
-function parseCookies(cookieHeader: string): Map<string, string> {
-  const map = new Map<string, string>();
-  if (!cookieHeader) return map;
-  for (const part of cookieHeader.split(";")) {
-    const eq = part.indexOf("=");
-    if (eq <= 0) continue;
-    const k = part.slice(0, eq).trim();
-    const v = part.slice(eq + 1).trim();
-    if (k) map.set(k, v);
-  }
-  return map;
 }
 
 export function getAdminSecret(env?: Partial<WorkerEnv>): string {
@@ -94,7 +69,7 @@ export async function issueAdminCookie(
     (url.hostname === "127.0.0.1" || url.hostname === "localhost");
   const safePath = cookiePath && cookiePath.startsWith("/") ? cookiePath : "/";
   const attrs = [
-    `${COOKIE_NAME}=${token}`,
+    `${safePath === "/" ? COOKIE_NAME : MOUNTED_COOKIE_NAME}=${token}`,
     `Path=${safePath}`,
     "HttpOnly",
     "SameSite=Strict",
@@ -104,21 +79,17 @@ export async function issueAdminCookie(
   return attrs.join("; ");
 }
 
-export function clearAdminCookie(request: Request, cookiePath = "/"): string {
+export function clearAdminCookies(request: Request, cookiePath = "/"): string[] {
   const url = new URL(request.url);
   const isLocalHttp =
     url.protocol === "http:" &&
     (url.hostname === "127.0.0.1" || url.hostname === "localhost");
   const safePath = cookiePath && cookiePath.startsWith("/") ? cookiePath : "/";
-  const attrs = [
-    `${COOKIE_NAME}=`,
-    `Path=${safePath}`,
-    "HttpOnly",
-    "SameSite=Strict",
-    "Max-Age=0",
-  ];
-  if (!isLocalHttp) attrs.push("Secure");
-  return attrs.join("; ");
+  // Mounted logins used the root cookie name before the two paths were separated.
+  const names = safePath === "/" ? [COOKIE_NAME] : [MOUNTED_COOKIE_NAME, COOKIE_NAME];
+  return names.map((name) =>
+    `${name}=; Path=${safePath}; HttpOnly; SameSite=Strict; Max-Age=0${isLocalHttp ? "" : "; Secure"}`
+  );
 }
 
 export async function checkAdminAuth(
@@ -161,7 +132,7 @@ export async function checkAdminAuth(
   }
 
   const cookies = parseCookies(request.headers.get("cookie") || "");
-  const raw = cookies.get(COOKIE_NAME);
+  const raw = cookies.get(MOUNTED_COOKIE_NAME) || cookies.get(COOKIE_NAME);
   if (!raw) return { ok: false, status: 401, msg: "Admin sign-in required" };
 
   const dot = raw.indexOf(".");

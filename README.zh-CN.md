@@ -275,13 +275,14 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 | 状态码 | 触发场景 |
 | ---: | --- |
 | `400` | 参数非法、不支持的 `drm-type`、未过白名单的 `keyServer`/`keyCert`（SSRF 拦截）、禁用的密钥格式、或 `kind=mv` 请求 `x86` |
-| `403` | `Origin` 不在 `ALLOWED_ORIGINS` 白名单、跨站请求、或 `ENFORCE_ORIGIN=true` 时缺少 `Origin` |
+| `401` | Demo 会话或签名无效，参见 [Demo 会话协议](docs/amdl-protocol.md#3-demo-sessions)。独立 API 入口需提供有效 API Key。 |
+| `403` | 来源不在白名单、Fetch Metadata 不符合要求或 Turnstile 校验失败 |
 | `404` | 曲目/资产在源池地区不可用、对应扩展端点在 `/admin` 被禁用、未知路径或被拦截的 `/token` |
-| `405` | 向非 `/license` 路径发 `POST`、向 `/license` 发 `GET`/`HEAD`、或其他不支持的 HTTP 方法 |
+| `405` | 请求方法不支持，如 `GET /license` 或 `GET /_session` |
 | `413` | `POST /license` 请求体超过 `64 KiB` |
 | `429` | 触发单 IP、全局或全池单源限流/并发上限（附带 `Retry-After`） |
 | `502` | 上游/Apple 异常，或白盒模板 3-block 自校验 fail-closed 拒绝 |
-| `503` | 源池无可用源，或调用 `/key?kind=mv` / `/classic` 时无启用的**原生账号** |
+| `503` | 源池无可用源，或调用 `/key?kind=mv` / `/classic` 时无启用的**原生账号**，或 Demo 策略、会话验证服务不可用 |
 | `504` | 原生引擎或远程桥接单次尝试超时 |
 
 ---
@@ -375,7 +376,7 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 
 - **Single-Flight**：同一规范资源的并发回源自动合并为单次上游/原生请求，搭便车的并发请求**不消耗**回源配额。
 - **Edge + DO 双层四维限流**：
-  - **Demo 入口（同源免 Key，按 IPv4 / IPv6 `/48` 归户）**：Edge 全量 QPS `20 req/s`（含 L1/L2 与 `/status`）、DO 回源 QPS `10 req/s`、并发 `6`（排队上限 `8`）、分钟回源 `120 / min`、每日回源 `2000 / day`（SQLite UTC 日桶持久化）、每日总请求 `10000 / day`（L1 命中异步批量上报，不增加同步 DO 开销）。
+  - **Demo 入口（同源免 Key，按 IPv4 / IPv6 `/48` 归户）**：Edge 全量 QPS `20 req/s`（含 L1/L2 与 `/status`）、DO 回源 QPS `10 req/s`、并发 `6`（排队上限 `8`）、分钟回源 `120 / min`、每日回源 `500 / day`（SQLite UTC 日桶持久化）、每日总请求 `2500 / day`（L1 命中异步批量上报，不增加同步 DO 开销）。
   - **独立 API 入口（`hm.amdl.dev`，按 TG 用户 ID 归户，换 Key 不重置当日配额）**：
     - `user`（默认组）：全量 QPS `20 req/s`、回源 QPS `10 req/s`、并发 `8`、分钟回源 `120 / min`、每日回源 `2000 / day`（`POST /license` 独立上限 `200 / day`，其他端点共享回源池）、每日总请求 `10000 / day`。
     - `sponsor`（贡献有效订阅账号）：每日回源 `6000 / day`（3x，`POST /license` `600 / day` 3x）、每日总请求 `30000 / day`（3x）、全量 QPS `40 req/s`（2x）、回源 QPS `20 req/s`（2x）、分钟回源 `240 / min`（2x）、并发最高 `16`（按 `min(16, max(8, floor(globalConcurrency * 0.5)))` 且不超过全局并发动态钳制）。
@@ -421,10 +422,14 @@ Hiro Manager 的**基础接口面 100% 对齐 `wrapper-lite` / `native-lite`**�
 | `ADMIN_PASSWORD` | Secret | *（启用 Access 时可选）* | 控制台登录密码与 Bearer Token |
 | `ALLOW_CF_ACCESS` | Text | `false` | 允许通过 Cloudflare Access 已验证身份登录管理后台 |
 | `ALLOWED_ORIGINS` | Text | `https://demo.amdl.dev` | 逗号分隔的 CORS 白名单（可在 `/admin` 修改） |
-| `ENFORCE_ORIGIN` | Text | `true` | 是否拒绝缺少 `Origin` 头的公网直连请求 |
+| `ENFORCE_ORIGIN` | Text | `true` | Demo 要求浏览器来源符合白名单。同源 GET/HEAD 带 `Sec-Fetch-Site: same-origin` 时可省略 Origin。 |
+| `HIRO_MANAGER_ENABLE_DEMO_SESSION` | 构建变量 | `false` | 在后台开启 [Demo 会话](docs/amdl-protocol.md#3-demo-sessions) 前，设为 `true` 以声明两个密钥绑定 |
+| `DEMO_SESSION_SECRET` / `DEMO_TURNSTILE_SECRET` | Secret | *（启用会话时必填）* | 独立的 HMAC 签名密钥和 Turnstile Siteverify 密钥 |
+| `DEMO_SESSION_REQUIRED` / `DEMO_DPOP_REQUIRED` | Text | `false` / `false` | 强制 Demo 会话、强制会话内的请求签名。后台覆盖值优先。 |
+| `DEMO_SESSION_TTL_SECONDS` / `DEMO_SESSION_MAX_AGE_SECONDS` | Text | `3600` / `21600` | 会话滚动有效期和绝对有效期 |
 | `DO_INSTANCE_NAME` | Text | `hiro-manager` | Durable Object 单例名称（留空使用默认值） |
 | `DO_LOCATION_HINT` | Text | *（留空 / 自动）* | 可选 DO 区域提示（`wnam`、`enam`、`weur`、`eeur`、`apac`、`oc`、`sam`、`afr`、`me`）；默认留空由 Cloudflare 自动就近分配 |
-| `IP_EDGE_QPS` / `IP_ORIGIN_QPS` / `IP_PER_MINUTE` / `IP_PER_DAY` / `IP_TOTAL_PER_DAY` / `IP_CONCURRENCY` | Text | `20` / `10` / `120` / `2000` / `10000` / `6` | Demo 单 IP 四维限流默认值（可在 `/admin` 热调） |
+| `IP_EDGE_QPS` / `IP_ORIGIN_QPS` / `IP_PER_MINUTE` / `IP_PER_DAY` / `IP_TOTAL_PER_DAY` / `IP_CONCURRENCY` | Text | `20` / `10` / `120` / `500` / `2500` / `6` | Demo 单 IP 四维限流默认值（可在 `/admin` 热调） |
 | `GLOBAL_CONCURRENCY` / `GLOBAL_PER_MINUTE` | Text | *（留空 / 自动）* | 留空按启用源自动弹性拓展（并发 `8–48`、RPM `300–2400`）；填入正整数则手动锁定 |
 | `HIRO_MANAGER_WORKER` | 构建变量 | `hiro-manager` | `cloudflare.config.ts` 中的可选 Worker 名称覆盖 |
 | `HIRO_MANAGER_DOMAIN` | 构建变量 | *（留空）* | `cloudflare.config.ts` 中的可选自定义域名绑定（支持逗号分隔多域名） |

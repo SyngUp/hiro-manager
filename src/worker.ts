@@ -1,6 +1,6 @@
 import {
   checkAdminAuth,
-  clearAdminCookie,
+  clearAdminCookies,
   isAdminEnabled,
   issueAdminCookie,
   verifyAdminPassword,
@@ -12,6 +12,7 @@ import {
   injectStatusLimits,
   stripStatusLimits,
 } from "./connect-protocol.ts";
+import { authorizeDemo, mintDemoSession, type DemoAccess } from "./demo-session.ts";
 import type { EventLogInput } from "./event-log.ts";
 import { getAmdlFaviconIco, getAmdlFaviconPng } from "./favicon.ts";
 import { HiroManager } from "./manager-do.ts";
@@ -26,6 +27,7 @@ import {
   normalizeClientKey,
   parseWrapperRoute,
   resolveAccessProfile,
+  resolveDemoSessionPolicy,
   validateLicenseBody,
   type ParsedWrapperRoute,
   type WrapperRouteKind,
@@ -35,6 +37,7 @@ import { secondsUntilNextUtcDay, sha256Hex, utcDayKey } from "./tg-store.ts";
 import type {
   AccessProfile,
   CacheLike,
+  DpopState,
   DurableObjectNamespaceLike,
   DurableObjectStubLike,
   EdgeMeta,
@@ -142,6 +145,7 @@ interface EdgeRequestMeta {
   ray: string;
   origin: string;
   fetchSite: string;
+  dpopState?: DpopState;
   userAgent: string;
   method: string;
   requestPath: string;
@@ -289,6 +293,7 @@ function writeHiroAnalytics(
         clean(meta.host),
         clean(info.authTier),
         clean(info.userLabel),
+        clean(meta.dpopState),
       ],
       doubles: [
         Math.max(0, Math.round(info.status)),
@@ -980,7 +985,7 @@ https://&lt;key&gt;@${escapeHtmlBasic(host)}/status</pre>
   });
 }
 
-async function loadEdgeMeta(env: WorkerEnv, nowMs = Date.now()): Promise<EdgeMeta | null> {
+async function loadEdgeMeta(env: WorkerEnv, nowMs: number, canRetry = true): Promise<EdgeMeta | null> {
   if (!env.HIRO_MANAGER) return null;
   const ns = env.HIRO_MANAGER;
   const cached = edgeMetaByBinding.get(ns);
@@ -996,18 +1001,16 @@ async function loadEdgeMeta(env: WorkerEnv, nowMs = Date.now()): Promise<EdgeMet
     if (res.ok) {
       const data = (await res.json()) as EdgeMeta;
       if (data && typeof data === "object" && typeof data.cacheEpoch === "number") {
-        // Guard against stale in-flight /meta responses overwriting a newer invalidation.
-        if ((edgeMetaGenByBinding.get(ns) ?? 0) === startGen) {
-          edgeMetaByBinding.set(ns, {
-            value: data,
-            expiresAt: Date.now() + EDGE_META_TTL_MS,
-          });
-          // Sync isolate-local daily block caches with authoritative /meta snapshot so
-          // admin quota increases or sponsor upgrades take effect within one /meta TTL.
-          localDailyMissBlockedByBinding.delete(ns);
-          localDailyTotalBlockedByBinding.delete(ns);
-          localBannedClientsByBinding.delete(ns);
+        // A concurrent config change or revocation also invalidates this request's snapshot.
+        if ((edgeMetaGenByBinding.get(ns) ?? 0) !== startGen) {
+          return canRetry ? loadEdgeMeta(env, nowMs, false) : null;
         }
+        edgeMetaByBinding.set(ns, { value: data, expiresAt: nowMs + EDGE_META_TTL_MS });
+        // Sync isolate-local daily block caches with authoritative /meta snapshot so
+        // admin quota increases or sponsor upgrades take effect within one /meta TTL.
+        localDailyMissBlockedByBinding.delete(ns);
+        localDailyTotalBlockedByBinding.delete(ns);
+        localBannedClientsByBinding.delete(ns);
         return data;
       }
     }
@@ -1034,7 +1037,8 @@ function scopedL1CacheKey(
   return u.toString();
 }
 
-function buildClientResponse(opts: {
+async function buildClientResponse(opts: {
+  demoAccess?: DemoAccess;
   status: number;
   contentType: string | null;
   bodyText: string | null;
@@ -1043,12 +1047,18 @@ function buildClientResponse(opts: {
   cacheState: string;
   extraHeaders?: Record<string, string>;
   corsOpts?: { allowAuthorization?: boolean; allowAnyOrigin?: boolean };
-}): Response {
+}): Promise<Response> {
+  // Only the client response may carry session state, never the shared L1 entry.
+  const renewal = opts.status === 200 ? await opts.demoAccess?.renew?.() : undefined;
+  const scope = opts.demoAccess ? "private" : "public";
+  const ttl = opts.demoAccess ? Math.min(opts.browserTTL, opts.demoAccess.remainingSec) : opts.browserTTL;
+  const cacheControl = ttl > 0 ? `${scope}, max-age=${ttl}` : "no-store";
   return new Response(opts.bodyText, {
     status: opts.status,
     headers: {
       "content-type": opts.contentType || "application/json; charset=utf-8",
-      "cache-control": opts.browserTTL > 0 ? `public, max-age=${opts.browserTTL}` : "no-store",
+      "cache-control": renewal ? "private, no-store" : cacheControl,
+      ...(renewal ? { "set-cookie": renewal } : {}),
       "x-relay-cache": opts.cacheState,
       ...corsHeaders(opts.origin, opts.corsOpts),
       ...(opts.extraHeaders || {}),
@@ -1213,7 +1223,9 @@ async function handleAdminRoutes(
       ctx,
       true,
     );
-    return adminJson(200, { ok: true }, { "set-cookie": clearAdminCookie(request, cookiePath) });
+    const response = adminJson(200, { ok: true });
+    for (const cookie of clearAdminCookies(request, cookiePath)) response.headers.append("set-cookie", cookie);
+    return response;
   }
 
   const auth = await authenticate();
@@ -1276,6 +1288,7 @@ async function handleAdminRoutes(
     method !== "GET" &&
     (doPath === "/admin/config" ||
       doPath === "/admin/cache/purge" ||
+      doPath === "/admin/demo-sessions/revoke" ||
       doPath.startsWith("/admin/accounts/") ||
       doPath.startsWith("/admin/sources/") ||
       doPath.startsWith("/admin/relays/") ||
@@ -1311,6 +1324,8 @@ async function handleAdminRoutes(
 
 export interface HandleFetchDeps {
   cache?: CacheLike | null;
+  fetchImpl?: typeof globalThis.fetch;
+  now?: () => number;
 }
 
 export async function handleFetch(
@@ -1319,7 +1334,8 @@ export async function handleFetch(
   ctx?: ExecutionContextLike | null,
   deps: HandleFetchDeps = {},
 ): Promise<Response> {
-  const startedAt = Date.now();
+  const now = deps.now ?? Date.now;
+  const startedAt = now();
   const url = new URL(request.url);
   const { basePath, innerPath: pathname } = resolveMountedPath(url.pathname, env);
   const innerUrl = basePath ? new URL(`${url.origin}${pathname}${url.search}`) : url;
@@ -1343,7 +1359,7 @@ export async function handleFetch(
           path: pathname,
           status: verify.status,
           clientIp: meta.clientIp,
-          durationMs: Math.max(0, Date.now() - startedAt),
+          durationMs: Math.max(0, now() - startedAt),
           summary: `${verify.status} ${verify.msg}`,
           detail: { reason: verify.msg, clientIp: meta.clientIp, ray: meta.ray },
         },
@@ -1376,7 +1392,7 @@ export async function handleFetch(
     });
   }
 
-  const edgeMeta = await loadEdgeMeta(env);
+  const edgeMeta = await loadEdgeMeta(env, startedAt);
   const effectiveEnv: WorkerEnv = edgeMeta
     ? {
         ...env,
@@ -1417,7 +1433,7 @@ export async function handleFetch(
           path: meta.requestPath,
           status: 200,
           clientIp: meta.clientIp,
-          durationMs: Math.max(0, Date.now() - startedAt),
+          durationMs: Math.max(0, now() - startedAt),
           summary: `Served public API landing (${url.host})`,
           detail: { accessProfile, ...meta },
         },
@@ -1439,7 +1455,7 @@ export async function handleFetch(
         path: meta.requestPath,
         status: 302,
         clientIp: meta.clientIp,
-        durationMs: Math.max(0, Date.now() - startedAt),
+        durationMs: Math.max(0, now() - startedAt),
         summary: `Redirect ${basePath || "/"} → ${redirectTarget}`,
         detail: { target: redirectTarget, ...meta },
       },
@@ -1464,10 +1480,14 @@ export async function handleFetch(
     return handleAdminRoutes(request, env, innerUrl, ctx, basePath);
   }
 
+  if (pathname === "/_session" && (isPublicProfile || basePath !== normalizeMountPrefix(env.MOUNT_PREFIX))) {
+    return jsonResponse(404, { code: 404, msg: "Not found" });
+  }
+
   const meta = extractRequestMeta(request, url);
   const banExpiresAt = getEdgeBanExpiresAt(env, edgeMeta, meta.clientKey, startedAt);
   if (banExpiresAt !== null) {
-    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    const elapsedMs = Math.max(0, now() - startedAt);
     const retryAfterSec = banExpiresAt > 0 ? Math.max(1, Math.ceil((banExpiresAt - startedAt) / 1000)) : 0;
     writeHiroAnalytics(env, meta, {
       routeKind: "reject",
@@ -1522,6 +1542,18 @@ export async function handleFetch(
         ...(retryAfterSec > 0 ? { "retry-after": String(retryAfterSec) } : {}),
       },
     );
+  }
+
+  const demoContext = () => ({
+    request, url, basePath, env: effectiveEnv,
+    clientIp: meta.clientIp, clientKey: meta.clientKey,
+    policy: resolveDemoSessionPolicy(env, edgeMeta),
+    nowSec: Math.floor(startedAt / 1000),
+  });
+  if (pathname === "/_session" && method !== "OPTIONS") {
+    if (method !== "POST") return jsonResponse(405, { code: 405, msg: "Method not allowed" });
+    if (!edgeMeta && env.HIRO_MANAGER) return jsonResponse(503, { code: 503, msg: "Demo policy unavailable" });
+    return mintDemoSession(demoContext(), deps.fetchImpl ?? globalThis.fetch);
   }
 
   if (pathname === "/connect/redeem") {
@@ -1611,7 +1643,7 @@ export async function handleFetch(
         path: meta.requestPath,
         status: 405,
         clientIp: meta.clientIp,
-        durationMs: Math.max(0, Date.now() - startedAt),
+        durationMs: Math.max(0, now() - startedAt),
         summary: `Method ${method} not allowed`,
         detail: { reason: "Method not allowed", accessProfile, ...meta },
       },
@@ -1625,6 +1657,7 @@ export async function handleFetch(
     ? { allowAuthorization: true, allowAnyOrigin: true }
     : undefined;
 
+  let demoAccess: DemoAccess | undefined;
   let accessOrigin = "";
   let authUserId = "";
   let authUsername = "";
@@ -1649,7 +1682,7 @@ export async function handleFetch(
       edgeMeta?.publicLimits?.invalidKeyQps ?? parseEnvPositiveInt(env.PUBLIC_INVALID_KEY_QPS, 5);
     if (isInvalidKeyQpsExceeded(env, meta.clientKey, invalidKeyQps, startedAt)) {
       record429StrikeAndMaybeAutoBan(env, meta, "invalid-key-qps", ctx, startedAt);
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const elapsedMs = Math.max(0, now() - startedAt);
       recordEdgeHitInIsolate(env, "status", ctx, {
         kind: "rate-limited",
         accessProfile,
@@ -1701,7 +1734,7 @@ export async function handleFetch(
     const extracted = extractApiKeyFromRequest(request);
     if (!extracted.key) {
       recordInvalidKeyAttempt(env, meta.clientKey, startedAt);
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const elapsedMs = Math.max(0, now() - startedAt);
       writeHiroAnalytics(env, meta, {
         routeKind: "reject",
         cacheState: "NONE",
@@ -1739,7 +1772,7 @@ export async function handleFetch(
     const verified = await verifyPublicApiKey(env, extracted.key, authEpoch);
     if (!verified.ok) {
       recordInvalidKeyAttempt(env, meta.clientKey, startedAt);
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const elapsedMs = Math.max(0, now() - startedAt);
       writeHiroAnalytics(env, meta, {
         routeKind: "reject",
         cacheState: "NONE",
@@ -1788,7 +1821,7 @@ export async function handleFetch(
   } else {
     const access = checkRequestAccess(request, effectiveEnv);
     if (!access.ok) {
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const elapsedMs = Math.max(0, now() - startedAt);
       writeHiroAnalytics(env, meta, {
         routeKind: "reject",
         cacheState: "NONE",
@@ -1832,14 +1865,33 @@ export async function handleFetch(
         },
       });
     }
+    if (/^\/(status|m3u8|key|lyrics|webplayback|license|classic)$/.test(pathname)) {
+      // Never fall back to a disabled static switch or epoch 1 on a failed /meta refresh.
+      if (!edgeMeta && env.HIRO_MANAGER) return jsonResponse(503, { code: 503, msg: "Demo policy unavailable" });
+      const demo = demoContext();
+      if (demo.policy.demoSessionRequired) {
+        const auth = await authorizeDemo(demo, accessOrigin);
+        meta.dpopState = auth.dpopState;
+        if (!auth.ok) {
+          writeHiroAnalytics(env, meta, {
+            routeKind: pathname.slice(1), cacheState: "NONE", outcome: "auth-reject",
+            accessProfile, authTier: "demo-session", status: 401, latencyMs: now() - startedAt,
+          });
+          return auth.response;
+        }
+        demoAccess = auth;
+      }
+    }
   }
 
+  const authKind = isPublicProfile ? "api-key" : demoAccess ? "demo-session" : "origin";
+  const analyticsTier = isPublicProfile ? (authTier || "user") : authKind;
   const profileOutput = isPublicProfile
     ? (edgeMeta?.publicOutput ?? DEFAULT_PUBLIC_OUTPUT_FLAGS)
     : edgeMeta?.output;
   const route = parseWrapperRoute(innerUrl, profileOutput, method, accessProfile);
   if (!route.ok) {
-    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    const elapsedMs = Math.max(0, now() - startedAt);
     writeHiroAnalytics(env, meta, {
       routeKind: "reject",
       cacheState: "NONE",
@@ -1862,7 +1914,7 @@ export async function handleFetch(
         detail: {
           reason: route.msg,
           accessProfile,
-          authKind: isPublicProfile ? "api-key" : "origin",
+          authKind,
           ...(authUserId ? { userId: `tg:${authUserId}` } : {}),
           ...meta,
         },
@@ -1893,7 +1945,7 @@ export async function handleFetch(
     const rawBody = await request.text();
     const check = validateLicenseBody(rawBody);
     if (!check.ok) {
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const elapsedMs = Math.max(0, now() - startedAt);
       recordEdgeLogInIsolate(
         env,
         {
@@ -1941,7 +1993,7 @@ export async function handleFetch(
     : await checkAndRecordEdgeQps(env, quotaSubject, edgeQpsLimit, startedAt);
   if (!edgeQpsAllowed) {
     record429StrikeAndMaybeAutoBan(env, meta, "edge-qps", ctx, startedAt);
-    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    const elapsedMs = Math.max(0, now() - startedAt);
     recordEdgeHitInIsolate(env, route.kind, ctx, {
       kind: "rate-limited",
       region: route.region,
@@ -1955,7 +2007,7 @@ export async function handleFetch(
       outcome: "rate-limited",
       limitKind: "edge-qps",
       accessProfile,
-      authTier: isPublicProfile ? (authTier || "user") : "origin",
+      authTier: analyticsTier,
       userLabel: authUserLabel || (authUserId ? `tg:${authUserId}` : ""),
       status: 429,
       latencyMs: elapsedMs,
@@ -1979,7 +2031,7 @@ export async function handleFetch(
           edgeQpsLimit,
           ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
           accessProfile,
-          authKind: isPublicProfile ? "api-key" : "origin",
+          authKind,
           ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId, tier: authTier || undefined } : {}),
           ...(authUsername ? { tgUsername: authUsername } : {}),
           ...(authDisplayName ? { tgDisplayName: authDisplayName } : {}),
@@ -2012,7 +2064,7 @@ export async function handleFetch(
   if (blockedAtEdge) {
     record429StrikeAndMaybeAutoBan(env, meta, "daily-total", ctx, startedAt);
     const retryAfterSec = secondsUntilNextUtcDay(startedAt);
-    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    const elapsedMs = Math.max(0, now() - startedAt);
     recordEdgeHitInIsolate(env, route.kind, ctx, {
       kind: "rate-limited",
       region: route.region,
@@ -2026,7 +2078,7 @@ export async function handleFetch(
       outcome: "rate-limited",
       limitKind: "daily-total",
       accessProfile,
-      authTier: isPublicProfile ? (authTier || "user") : "origin",
+      authTier: analyticsTier,
       userLabel: authUserLabel || (authUserId ? `tg:${authUserId}` : ""),
       status: 429,
       latencyMs: elapsedMs,
@@ -2050,7 +2102,7 @@ export async function handleFetch(
           retryAfterSec,
           ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
           accessProfile,
-          authKind: isPublicProfile ? "api-key" : "origin",
+          authKind,
           ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId, tier: authTier || undefined } : {}),
           ...(authUsername ? { tgUsername: authUsername } : {}),
           ...(authDisplayName ? { tgDisplayName: authDisplayName } : {}),
@@ -2096,7 +2148,7 @@ export async function handleFetch(
       if (keyFmt) extraHeaders["x-relay-key-format"] = keyFmt;
       const sourceHdr = cached.headers.get("x-relay-source");
       if (sourceHdr) extraHeaders["x-relay-source"] = sourceHdr;
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const elapsedMs = Math.max(0, now() - startedAt);
       const adamId = (url.searchParams.get("adamId") || "").trim();
       const sourceIdOnly = sourceHdr ? sourceHdr.replace(/^(?:native|relay):/, "") : "";
       writeHiroAnalytics(env, meta, {
@@ -2107,7 +2159,7 @@ export async function handleFetch(
         region: route.region,
         keyFormat: keyFmt || route.targetKeyFormat || "",
         accessProfile,
-        authTier: isPublicProfile ? (authTier || "user") : "origin",
+        authTier: analyticsTier,
         userLabel: authUserLabel || (authUserId ? `tg:${authUserId}` : ""),
         status: cached.status,
         latencyMs: elapsedMs,
@@ -2139,7 +2191,7 @@ export async function handleFetch(
           detail: {
             routeKind: route.kind,
             accessProfile,
-            authKind: isPublicProfile ? "api-key" : "origin",
+            authKind,
             ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId, tier: authTier || undefined } : {}),
             ...(authUsername ? { tgUsername: authUsername } : {}),
             ...(authDisplayName ? { tgDisplayName: authDisplayName } : {}),
@@ -2157,6 +2209,7 @@ export async function handleFetch(
         ctx,
       );
       return buildClientResponse({
+        demoAccess,
         status: cached.status,
         contentType: cached.headers.get("content-type"),
         bodyText,
@@ -2187,7 +2240,7 @@ export async function handleFetch(
       dailyMissExhausted: true,
     });
     const retryAfterSec = secondsUntilNextUtcDay(startedAt);
-    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    const elapsedMs = Math.max(0, now() - startedAt);
     recordEdgeHitInIsolate(env, route.kind, ctx, {
       kind: "rate-limited",
       region: route.region,
@@ -2201,7 +2254,7 @@ export async function handleFetch(
       outcome: "rate-limited",
       limitKind,
       accessProfile,
-      authTier: isPublicProfile ? (authTier || "user") : "origin",
+      authTier: analyticsTier,
       userLabel: authUserLabel || (authUserId ? `tg:${authUserId}` : ""),
       status: 429,
       latencyMs: elapsedMs,
@@ -2227,7 +2280,7 @@ export async function handleFetch(
           retryAfterSec,
           ...(suppressed > 0 ? { suppressedCount: suppressed } : {}),
           accessProfile,
-          authKind: isPublicProfile ? "api-key" : "origin",
+          authKind,
           ...(authUserId ? { userId: `tg:${authUserId}`, tgUserId: authUserId, tier: authTier || undefined } : {}),
           ...(authUsername ? { tgUsername: authUsername } : {}),
           ...(authDisplayName ? { tgDisplayName: authDisplayName } : {}),
@@ -2279,20 +2332,7 @@ export async function handleFetch(
             challengeBytes: validatedLicense.challengeBytes,
           }
         : {}),
-      requestMeta: {
-        clientIp: meta.clientIp,
-        clientKey: meta.clientKey,
-        host: meta.host,
-        country: meta.country,
-        colo: meta.colo,
-        asn: meta.asn,
-        ray: meta.ray,
-        origin: meta.origin,
-        fetchSite: meta.fetchSite,
-        userAgent: meta.userAgent,
-        method: meta.method,
-        requestPath: meta.requestPath,
-      },
+      requestMeta: meta,
     }),
   });
 
@@ -2342,10 +2382,10 @@ export async function handleFetch(
     keyFormat: keyFmt || route.targetKeyFormat || "",
     limitKind: limitKindHdr,
     accessProfile,
-    authTier: isPublicProfile ? (authTier || "user") : "origin",
+    authTier: analyticsTier,
     userLabel: authUserLabel || (authUserId ? `tg:${authUserId}` : ""),
     status: doResponse.status,
-    latencyMs: Math.max(0, Date.now() - startedAt),
+    latencyMs: Math.max(0, now() - startedAt),
     attempts: Number(attemptsHdr) || 0,
     failover: failoverHdr === "1",
     responseBytes: bodyText.length,
@@ -2375,6 +2415,7 @@ export async function handleFetch(
   }
 
   return buildClientResponse({
+    demoAccess,
     status: doResponse.status,
     contentType,
     bodyText: method === "HEAD" ? null : bodyText,

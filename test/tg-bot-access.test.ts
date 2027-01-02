@@ -848,8 +848,8 @@ test("global auto-scaling computes dynamic caps from enabled sources, clamps bou
   assert.equal(defEff.limits.ipEdgeQps, 20);
   assert.equal(defEff.limits.ipOriginQps, 10);
   assert.equal(defEff.limits.ipPerMinute, 120);
-  assert.equal(defEff.limits.ipPerDay, 2000);
-  assert.equal(defEff.limits.ipTotalPerDay, 10000);
+  assert.equal(defEff.limits.ipPerDay, 500);
+  assert.equal(defEff.limits.ipTotalPerDay, 2500);
   assert.equal(defEff.limits.ipConcurrency, 6);
   assert.equal(defEff.limits.globalConcurrencyMode, "auto");
   assert.equal(defEff.publicLimits.userEdgeQps, 60);

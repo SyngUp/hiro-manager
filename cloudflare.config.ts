@@ -12,6 +12,8 @@ const logsR2Bucket = (process.env.HIRO_MANAGER_LOGS_R2_BUCKET || "").trim();
 const logsR2Jurisdiction = (process.env.HIRO_MANAGER_LOGS_R2_JURISDICTION || "").trim();
 const analyticsDataset = (process.env.HIRO_MANAGER_ANALYTICS_DATASET || "").trim();
 const enableTgBot = String(process.env.HIRO_MANAGER_ENABLE_TG_BOT || "").trim().toLowerCase() === "true";
+const enableDemoSession = [process.env.HIRO_MANAGER_ENABLE_DEMO_SESSION, process.env.DEMO_SESSION_REQUIRED]
+  .some((v) => v?.trim().toLowerCase() === "true");
 const allowCfAccess = String(process.env.ALLOW_CF_ACCESS || "false").trim().toLowerCase() === "true";
 const requireAdminPassword =
   String(process.env.HIRO_MANAGER_REQUIRE_ADMIN_PASSWORD || "").trim().toLowerCase() === "true" || !allowCfAccess;
@@ -69,14 +71,24 @@ export default defineConfig({
         process.env.ALLOWED_ORIGINS || "https://demo.amdl.dev",
       ),
       ENFORCE_ORIGIN: bindings.text(process.env.ENFORCE_ORIGIN || "true"),
+      DEMO_SESSION_REQUIRED: bindings.text(process.env.DEMO_SESSION_REQUIRED || "false"),
+      DEMO_DPOP_REQUIRED: bindings.text(process.env.DEMO_DPOP_REQUIRED || "false"),
+      DEMO_SESSION_TTL_SECONDS: bindings.text(process.env.DEMO_SESSION_TTL_SECONDS || "3600"),
+      DEMO_SESSION_MAX_AGE_SECONDS: bindings.text(process.env.DEMO_SESSION_MAX_AGE_SECONDS || "21600"),
+      ...(enableDemoSession
+        ? {
+            DEMO_SESSION_SECRET: bindings.secret(),
+            DEMO_TURNSTILE_SECRET: bindings.secret(),
+          }
+        : {}),
       MOUNT_PREFIX: bindings.text(process.env.MOUNT_PREFIX || ""),
       DO_INSTANCE_NAME: bindings.text(process.env.DO_INSTANCE_NAME || "hiro-manager-apac-ne"),
       DO_LOCATION_HINT: bindings.text(process.env.DO_LOCATION_HINT || "apac-ne"),
       IP_EDGE_QPS: bindings.text(process.env.IP_EDGE_QPS || "20"),
       IP_ORIGIN_QPS: bindings.text(process.env.IP_ORIGIN_QPS || "10"),
       IP_PER_MINUTE: bindings.text(process.env.IP_PER_MINUTE || "120"),
-      IP_PER_DAY: bindings.text(process.env.IP_PER_DAY || "2000"),
-      IP_TOTAL_PER_DAY: bindings.text(process.env.IP_TOTAL_PER_DAY || "10000"),
+      IP_PER_DAY: bindings.text(process.env.IP_PER_DAY || "500"),
+      IP_TOTAL_PER_DAY: bindings.text(process.env.IP_TOTAL_PER_DAY || "2500"),
       IP_CONCURRENCY: bindings.text(process.env.IP_CONCURRENCY || "6"),
       GLOBAL_CONCURRENCY: bindings.text(process.env.GLOBAL_CONCURRENCY || ""),
       GLOBAL_PER_MINUTE: bindings.text(process.env.GLOBAL_PER_MINUTE || ""),

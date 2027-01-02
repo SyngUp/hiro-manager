@@ -1,5 +1,13 @@
 import { isAllowedRadioCertUrl, isAllowedRadioKeyServer } from "amcore-hiro-ts";
-import type { AccessProfile, KeyFormat, OutputCapabilitiesConfig, UpstreamConfig, WorkerEnv } from "./types.ts";
+import type {
+  AccessProfile,
+  DemoSessionPolicy,
+  KeyFormat,
+  OutputCapabilitiesConfig,
+  StoredRuntimeConfig,
+  UpstreamConfig,
+  WorkerEnv,
+} from "./types.ts";
 
 export const PREFETCH_KEY_URI = "skd://itunes.apple.com/P000000000/s1/e1";
 export const PREFETCH_ADAM_ID = "0";
@@ -169,6 +177,17 @@ export function parseAllowedOrigins(raw?: string): Set<string> {
     }
   }
   return set;
+}
+
+export function resolveDemoSessionPolicy(
+  env?: Partial<WorkerEnv>,
+  overrides?: Partial<Pick<StoredRuntimeConfig, keyof DemoSessionPolicy>> | null,
+): DemoSessionPolicy {
+  return {
+    demoSessionRequired: overrides?.demoSessionRequired ?? (env?.DEMO_SESSION_REQUIRED?.trim().toLowerCase() === "true"),
+    demoDpopRequired: overrides?.demoDpopRequired ?? (env?.DEMO_DPOP_REQUIRED?.trim().toLowerCase() === "true"),
+    demoSessionEpoch: overrides?.demoSessionEpoch ?? 1,
+  };
 }
 
 export function isOriginEnforced(env?: Partial<WorkerEnv>): boolean {
