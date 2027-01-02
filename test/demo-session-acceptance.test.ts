@@ -557,7 +557,7 @@ test("L2 DPoP shadow mode allows old/unsigned clients while enforcement toggle v
     h.deps,
   );
   assert.equal(loginRes.status, 200);
-  const adminCookie = extractCookiePair(loginRes.headers.get("set-cookie"), "hiro_admin_session");
+  const adminCookie = extractCookiePair(loginRes.headers.get("set-cookie"), "hiro_manager_admin");
 
   const toggleRes = await handleFetch(
     new Request("https://demo.amdl.dev/wrapper/_admin/config", {

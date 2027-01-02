@@ -1,6 +1,6 @@
 import {
   checkAdminAuth,
-  clearAdminCookies,
+  clearAdminCookie,
   isAdminEnabled,
   issueAdminCookie,
   verifyAdminPassword,
@@ -1066,6 +1066,19 @@ async function buildClientResponse(opts: {
   });
 }
 
+function redirectNoStore(location: string): Response {
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "referrer-policy": "no-referrer",
+    },
+  });
+}
+
 function adminJson(status: number, body: unknown, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -1223,9 +1236,7 @@ async function handleAdminRoutes(
       ctx,
       true,
     );
-    const response = adminJson(200, { ok: true });
-    for (const cookie of clearAdminCookies(request, cookiePath)) response.headers.append("set-cookie", cookie);
-    return response;
+    return adminJson(200, { ok: true }, { "set-cookie": clearAdminCookie(request, cookiePath) });
   }
 
   const auth = await authenticate();
@@ -1461,16 +1472,7 @@ export async function handleFetch(
       },
       ctx,
     );
-    return new Response(null, {
-      status: 302,
-      headers: {
-        location: redirectTarget,
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        "x-frame-options": "DENY",
-        "referrer-policy": "no-referrer",
-      },
-    });
+    return redirectNoStore(redirectTarget);
   }
 
   if (pathname === "/admin" || pathname.startsWith("/_admin/")) {
@@ -1819,30 +1821,41 @@ export async function handleFetch(
     verifiedDailyTotalExceeded = verified.dailyTotalExceeded;
     verifiedDailyMissExceeded = verified.dailyMissExceeded;
   } else {
+    const isDemoApi = /^\/(status|m3u8|key|lyrics|webplayback|license|classic)$/.test(pathname);
     const access = checkRequestAccess(request, effectiveEnv);
     if (!access.ok) {
+      const publicApiUrl = isDemoApi && access.status === 403 ? effectiveEnv.PUBLIC_API_BASE_URL?.trim() : "";
+      const redirect = publicApiUrl &&
+        (method === "GET" || method === "HEAD") &&
+        request.headers.get("sec-fetch-mode")?.trim().toLowerCase() === "navigate" &&
+        request.headers.get("accept")?.toLowerCase().includes("text/html");
+      const status = redirect ? 302 : access.status;
+      const action = redirect ? "origin-redirect" : "origin-reject";
       const elapsedMs = Math.max(0, now() - startedAt);
       writeHiroAnalytics(env, meta, {
         routeKind: "reject",
         cacheState: "NONE",
-        outcome: "origin-reject",
-        status: access.status,
+        outcome: action,
+        status,
         latencyMs: elapsedMs,
       });
       recordEdgeLogInIsolate(
         env,
         {
           category: "edge",
-          level: "warn",
-          action: "origin-reject",
+          level: redirect ? "info" : "warn",
+          action,
           method,
           path: meta.requestPath,
-          status: access.status,
+          status,
           clientIp: meta.clientIp,
           durationMs: elapsedMs,
-          summary: `${access.status} ${access.msg}${meta.origin ? ` (${meta.origin})` : ""}`,
+          summary: redirect
+            ? `302 Redirect Demo navigation to ${publicApiUrl}`
+            : `${status} ${access.msg}${meta.origin ? ` (${meta.origin})` : ""}`,
           detail: {
             reason: access.msg,
+            ...(publicApiUrl ? { publicApiUrl } : {}),
             accessProfile,
             authKind: "origin",
             allowedOrigins: effectiveEnv.ALLOWED_ORIGINS,
@@ -1853,7 +1866,11 @@ export async function handleFetch(
         ctx,
         true,
       );
-      return jsonResponse(access.status, { code: access.status, msg: access.msg }, access.origin);
+      if (redirect) return redirectNoStore(publicApiUrl);
+      const msg = publicApiUrl
+        ? `${access.msg}. For AMDL Desktop or CLI, use ${publicApiUrl} with an API key.`
+        : access.msg;
+      return jsonResponse(status, { code: status, msg, ...(publicApiUrl ? { publicApiUrl } : {}) }, access.origin);
     }
     accessOrigin = access.origin;
     if (method === "OPTIONS") {
@@ -1865,7 +1882,7 @@ export async function handleFetch(
         },
       });
     }
-    if (/^\/(status|m3u8|key|lyrics|webplayback|license|classic)$/.test(pathname)) {
+    if (isDemoApi) {
       // Never fall back to a disabled static switch or epoch 1 on a failed /meta refresh.
       if (!edgeMeta && env.HIRO_MANAGER) return jsonResponse(503, { code: 503, msg: "Demo policy unavailable" });
       const demo = demoContext();

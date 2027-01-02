@@ -202,11 +202,13 @@ https://<demo-origin>/#wrapper-connect?server=<https-url>&token=<bearer-token>
 
 Both enforcement switches default to off. Configure `HIRO_MANAGER_ENABLE_DEMO_SESSION=true` and the two secrets before enabling sessions. The standalone API host keeps its existing API key contract and returns `404` for `/_session`.
 
+When the Demo origin check rejects a wrapper API request and a public API base URL is configured, direct HTML navigations receive a `302` to that URL. Desktop and CLI clients receive `403` with the URL in both `msg` and `publicApiUrl`. The Demo root still redirects to the admin console.
+
 ### 3.1 Mint and renew
 
 Send `POST <mount>/_session` from an allowed origin with `Sec-Fetch-Site: same-origin`, an explicit `Origin`, and a JSON body containing `turnstileToken` and optionally `dpopJwk`. Use the Turnstile action `demo-wrapper`. The Worker [checks the token with Siteverify](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/) and accepts the hostname of an allowed origin. A Worker isolate permits ten mint attempts per normalized IP in a rolling minute. Observe `Retry-After` on `429`.
 
-A successful response sets the HttpOnly cookie `amdl_demo_sess` at the mount path and returns `{ ok, expiresAt, maxExpiresAt, refreshAfterMs, dpopBound, dpopRequired }`. Expiry timestamps are Unix milliseconds. The refresh delay is relative to issuance. Use same-origin credentials on all requests. The session follows the exact IPv4 address or IPv6 /48 and origin across browser and WASM User-Agent changes. A successful wrapper request in the last third of the TTL can renew the cookie, including on a shared cache hit. Renewal keeps the original absolute deadline. Defaults are one hour sliding and six hours absolute.
+A successful response sets the HttpOnly cookie `amdl_demo_sess` at the mount path and returns `{ ok, expiresAt, maxExpiresAt, refreshAfterMs, dpopBound, dpopRequired }`. Omitting `dpopJwk` or sending `null` creates an unbound session (`dpopBound: false`). Expiry timestamps are Unix milliseconds. The refresh delay is relative to issuance. Use same-origin credentials on all requests. The session follows the exact IPv4 address or IPv6 /48 and origin across browser and WASM User-Agent changes. A successful wrapper request in the last third of the TTL can renew the cookie, including on a shared cache hit. Renewal keeps the original absolute deadline. Defaults are one hour sliding and six hours absolute.
 
 ### 3.2 Signed requests
 

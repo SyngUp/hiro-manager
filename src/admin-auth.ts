@@ -2,7 +2,6 @@ import { fromBase64Url, parseCookies, toBase64Url } from "./cookies.ts";
 import type { WorkerEnv } from "./types.ts";
 
 const COOKIE_NAME = "hiro_manager_admin";
-const MOUNTED_COOKIE_NAME = "hiro_admin_session";
 const SESSION_TTL_SEC = 24 * 3600;
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
@@ -69,7 +68,7 @@ export async function issueAdminCookie(
     (url.hostname === "127.0.0.1" || url.hostname === "localhost");
   const safePath = cookiePath && cookiePath.startsWith("/") ? cookiePath : "/";
   const attrs = [
-    `${safePath === "/" ? COOKIE_NAME : MOUNTED_COOKIE_NAME}=${token}`,
+    `${COOKIE_NAME}=${token}`,
     `Path=${safePath}`,
     "HttpOnly",
     "SameSite=Strict",
@@ -79,17 +78,21 @@ export async function issueAdminCookie(
   return attrs.join("; ");
 }
 
-export function clearAdminCookies(request: Request, cookiePath = "/"): string[] {
+export function clearAdminCookie(request: Request, cookiePath = "/"): string {
   const url = new URL(request.url);
   const isLocalHttp =
     url.protocol === "http:" &&
     (url.hostname === "127.0.0.1" || url.hostname === "localhost");
   const safePath = cookiePath && cookiePath.startsWith("/") ? cookiePath : "/";
-  // Mounted logins used the root cookie name before the two paths were separated.
-  const names = safePath === "/" ? [COOKIE_NAME] : [MOUNTED_COOKIE_NAME, COOKIE_NAME];
-  return names.map((name) =>
-    `${name}=; Path=${safePath}; HttpOnly; SameSite=Strict; Max-Age=0${isLocalHttp ? "" : "; Secure"}`
-  );
+  const attrs = [
+    `${COOKIE_NAME}=`,
+    `Path=${safePath}`,
+    "HttpOnly",
+    "SameSite=Strict",
+    "Max-Age=0",
+  ];
+  if (!isLocalHttp) attrs.push("Secure");
+  return attrs.join("; ");
 }
 
 export async function checkAdminAuth(
@@ -132,7 +135,7 @@ export async function checkAdminAuth(
   }
 
   const cookies = parseCookies(request.headers.get("cookie") || "");
-  const raw = cookies.get(MOUNTED_COOKIE_NAME) || cookies.get(COOKIE_NAME);
+  const raw = cookies.get(COOKIE_NAME);
   if (!raw) return { ok: false, status: 401, msg: "Admin sign-in required" };
 
   const dot = raw.indexOf(".");

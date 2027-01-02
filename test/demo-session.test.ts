@@ -127,10 +127,18 @@ test("mint enforces origin even with origin policy off, checks Turnstile result 
   }
 });
 
+test("an explicit null dpopJwk mints an unbound session just like an omitted key", async () => {
+  const h = setup();
+  const minted = await h.mint(null);
+  const cookie = cookieOf(minted);
+  assert.equal((await minted.json() as { dpopBound: boolean }).dpopBound, false);
+  assert.equal((await h.send("/status", { cookie })).status, 200);
+});
+
 test("invalid JWKs are rejected before consuming Turnstile, including private keys and off-curve coordinates", async () => {
   const h = setup();
   const { jwk } = await signer();
-  for (const key of [null, {}, { ...jwk, d: "" }, { ...jwk, kty: "RSA" }, { ...jwk, crv: "P-384" },
+  for (const key of [{}, { ...jwk, d: "" }, { ...jwk, kty: "RSA" }, { ...jwk, crv: "P-384" },
     { ...jwk, x: "!" }, { ...jwk, y: "a" }, { ...jwk, x: "A".repeat(43), y: "A".repeat(43) }]) {
     assert.equal((await h.mint(key)).status, 400);
   }
@@ -148,6 +156,49 @@ test("mint throttling shares the IPv6 /48 window and never feeds auto-ban", asyn
   h.advance(60);
   assert.equal((await h.mint()).status, 200);
   assert.ok(!h.calls.includes("/bans/auto"));
+});
+
+test("rejected Demo HTML navigations redirect to the public API while the root still opens admin", async () => {
+  const publicApiUrl = "https://hm.amdl.dev";
+  const h = setup({ PUBLIC_API_BASE_URL: publicApiUrl });
+  const nav = { "sec-fetch-site": "none", "sec-fetch-mode": " Navigate ", accept: "TEXT/HTML, */*" };
+  for (const method of ["GET", "HEAD"]) {
+    const res = await h.send("/m3u8?adamId=123", nav, undefined, method);
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get("location"), publicApiUrl);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(h.points.at(-1)?.doubles?.[0], 302);
+  }
+  const root = await h.send("/?lang=zh", nav);
+  assert.equal(root.status, 302);
+  assert.equal(root.headers.get("location"), "/wrapper/admin?lang=zh");
+  assert.equal((await h.send("/unknown", nav)).status, 403);
+  assert.equal((await h.send("/license", nav, "{}")).status, 403);
+  assert.equal((await h.send("/status", { ...nav, accept: "application/json" })).status, 403);
+  const logs = await (await h.admin("logs?category=edge")).json() as { items: { action: string; status: number }[] };
+  assert.equal(logs.items.filter((item) => item.action === "origin-redirect" && item.status === 302).length, 2);
+  assert.ok(!h.calls.includes("/relay"));
+});
+
+test("AMDL Desktop gets the effective public API URL in a Demo 403 only when configured", async () => {
+  const h = setup({ MOUNT_PREFIX: "", PUBLIC_API_HOSTS: "" });
+  const probe = { "sec-fetch-site": "", "user-agent": "AMDL/2.8.3 (desktop)", accept: "text/html" };
+  const unconfigured = await h.send("/status", probe);
+  assert.equal(unconfigured.status, 403);
+  assert.ok(!Object.hasOwn(await unconfigured.json() as object, "publicApiUrl"));
+  const publicApiUrl = "https://hm.amdl.dev";
+  assert.equal((await h.admin("config", { publicApiBaseUrl: publicApiUrl })).status, 200);
+  const root = await h.send("/", { ...probe, "sec-fetch-mode": "navigate" });
+  assert.equal(root.status, 302);
+  assert.equal(root.headers.get("location"), "/admin");
+  const res = await h.send("/status", probe);
+  assert.equal(res.status, 403);
+  const body = await res.json() as { code: number; msg: string; publicApiUrl: string };
+  assert.equal(body.code, 403);
+  assert.equal(body.publicApiUrl, publicApiUrl);
+  assert.ok(body.msg.includes(publicApiUrl));
+  assert.equal(h.points.at(-1)?.doubles?.[0], 403);
+  assert.ok(!h.calls.includes("/relay"));
 });
 
 test("only Demo wrapper APIs require cookies, before parsing or relaying, including HEAD and POST", async () => {
@@ -292,17 +343,17 @@ test("DPoP signs the complete mounted URL and method, is single-use even concurr
   assert.equal((await h.send("/status", { cookie, "x-demo-proof": future })).status, 401);
 });
 
-test("mounted admin logins still accept legacy cookies and logout clears both scoped names", async () => {
+test("mounted admin login and logout use the single canonical cookie at the mount path", async () => {
   const h = setup();
   const login = await h.send("/_admin/auth/login", { origin }, JSON.stringify({ password: h.env.ADMIN_PASSWORD }));
   const cookie = cookieOf(login);
-  assert.match(cookie, /^hiro_admin_session=/);
-  const legacy = cookie.replace("hiro_admin_session", "hiro_manager_admin");
-  assert.equal((await h.send("/_admin/overview", { cookie: legacy })).status, 200);
+  assert.match(cookie, /^hiro_manager_admin=/);
+  assert.match(login.headers.get("set-cookie")!, /Path=\/wrapper;/);
+  assert.equal((await h.send("/_admin/overview", { cookie })).status, 200);
   const logout = await h.send("/_admin/auth/logout", { cookie }, "{}");
   const cleared = logout.headers.getSetCookie();
-  assert.equal(cleared.length, 2);
-  assert.ok(cleared.every((c) => c.includes("Path=/wrapper;") && c.includes("Max-Age=0")));
+  assert.equal(cleared.length, 1);
+  assert.match(cleared[0]!, /^hiro_manager_admin=; Path=\/wrapper;.*Max-Age=0/);
 });
 
 test("a late /meta response cannot authorize a session after concurrent revocation", async () => {

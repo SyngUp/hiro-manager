@@ -170,7 +170,7 @@ export async function mintDemoSession(ctx: DemoContext, fetchImpl: typeof global
   if (typeof token !== "string" || !token.trim() || token.length > 2048) {
     return jsonResponse(400, { code: 400, msg: "Expected a Turnstile token" }, origin);
   }
-  const binding = body?.dpopJwk === undefined ? undefined : await bindPublicKey(body.dpopJwk);
+  const binding = body?.dpopJwk == null ? undefined : await bindPublicKey(body.dpopJwk);
   if (binding === null) {
     return jsonResponse(400, { code: 400, msg: "Expected a public EC P-256 JWK" }, origin);
   }
